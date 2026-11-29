@@ -13,7 +13,8 @@ LABEL = "local.brain"
 UNIT = "brain.service"
 # Services start with an almost empty environment, so the variables that move the agents'
 # directories or the index are carried over from the shell that installs the service.
-PASSED_ENV = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "BRAIN_DB", "XDG_DATA_HOME")
+PASSED_ENV = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "COPILOT_HOME", "BRAIN_DB",
+              "XDG_DATA_HOME")
 # Seconds between restarts, so a watcher failing on start doesn't spin.
 RESTART_DELAY = 30
 
@@ -180,7 +181,7 @@ def unit_quote(value: str, command: bool = False) -> str:
 def systemd_unit(command: list[str], env: dict[str, str]) -> str:
     lines = [
         "[Unit]",
-        "Description=brain: index Claude Code, Codex and Pi conversation history",
+        "Description=brain: index Claude Code, Codex, Pi and GitHub Copilot conversation history",
         "",
         "[Service]",
         "ExecStart=" + " ".join(unit_quote(a, command=True) for a in command),

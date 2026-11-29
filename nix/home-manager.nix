@@ -33,12 +33,16 @@ let
       # links (the README's `home.file` line) is left to it: the next switch would fail on it.
       unless = "[[ $(realpath -m ${lib.escapeShellArg "${dir}/extensions/brain-brief.ts"}) == ${builtins.storeDir}/* ]]";
     }
+    {
+      flag = "--copilot";
+      dir = cfg.environment.COPILOT_HOME or "${home}/.copilot";
+    }
   ];
   chooseAgent =
     agent:
     let
       used =
-        if config.programs.${agent.module}.enable or false then
+        if agent ? module && (config.programs.${agent.module}.enable or false) then
           "true"
         else
           "[[ -d ${lib.escapeShellArg agent.dir} ]]";
@@ -139,7 +143,7 @@ in
       };
       description = ''
         Environment variables for the watcher, such as CLAUDE_CONFIG_DIR,
-        CODEX_HOME, PI_CODING_AGENT_DIR, or BRAIN_DB. Use absolute paths;
+        CODEX_HOME, PI_CODING_AGENT_DIR, COPILOT_HOME, or BRAIN_DB. Use absolute paths;
         shell variables and tilde are not expanded. Values are stored in the
         Nix store and must not contain secrets. `installHooks` uses them too.
       '';
@@ -150,15 +154,17 @@ in
       default = false;
       example = true;
       description = ''
-        Whether to run `brain install` at every switch for Claude Code, Codex and Pi: each one
-        Home Manager configures, and each whose directory exists. It adds brain's SessionStart
-        hook to the agent's own settings, or Pi's extension, and changes nothing else in them;
+        Whether to run `brain install` at every switch for Claude Code, Codex, Pi and GitHub
+        Copilot CLI: each one Home Manager configures, and each whose directory exists. It adds
+        brain's session-start hook to the agent's own settings, or Pi's extension, and changes
+        nothing else in them;
         it prints only what it changed. The hooks name the profile's `brain`, so they stay as
         they are across updates, and so does Codex's trust in its hook.
 
         A settings file Home Manager links from the store cannot be changed: the switch carries
         on with a warning, and the hook is declared in Nix instead (see brain's README). Turning
-        this off leaves the hooks in place; `brain uninstall --claude --codex --pi` removes them.
+        this off leaves the hooks in place; `brain uninstall --claude --codex --pi --copilot`
+        removes them.
       '';
     };
   };
@@ -196,7 +202,7 @@ in
     # Respect an explicit user preference not to start services at activation.
     systemd.user.startServices = lib.mkDefault "sd-switch";
     systemd.user.services.brain = {
-      Unit.Description = "Index Claude Code, Codex and Pi conversation history";
+      Unit.Description = "Index Claude Code, Codex, Pi and GitHub Copilot conversation history";
       Service = {
         ExecStart = "${lib.getExe cfg.package} watch --interval ${toString cfg.pollInterval}";
         Environment = lib.mapAttrsToList (name: value: quoteEnvironment "${name}=${value}") cfg.environment;

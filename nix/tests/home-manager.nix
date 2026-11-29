@@ -238,8 +238,10 @@ let
         "if true; then brainHooks+=(--claude); fi"
         "if true; then brainHooks+=(--codex); fi"
         "if true && ! [[ $(realpath -m ${lib.escapeShellArg "/home/brain-test/.pi/agent/extensions/brain-brief.ts"}) == ${builtins.storeDir}/* ]]; then brainHooks+=(--pi); fi"
+        "if [[ -d ${lib.escapeShellArg "/home/brain-test/.copilot"} ]]; then brainHooks+=(--copilot); fi"
       ];
       expected = [
+        true
         true
         true
         true
@@ -307,7 +309,7 @@ pkgs.runCommand "brain-home-manager-check" { } ''
   # The step itself, as the activation script runs it, in a home of its own.
   export HOME=$PWD/home
   profile=$(sed "s|^/home/brain-test|$HOME|" <<< ${lib.escapeShellArg profileBin})
-  mkdir -p "$profile" "$HOME/.claude" "$HOME/.codex" "$HOME/.pi/agent/extensions"
+  mkdir -p "$profile" "$HOME/.claude" "$HOME/.codex" "$HOME/.pi/agent/extensions" "$HOME/.copilot"
   ln -s ${exe} "$profile/brain"
   # Pi's extension as the README's `home.file` line links it.
   ln -s ${brain}/share/brain/pi/brain-brief.ts "$HOME/.pi/agent/extensions/brain-brief.ts"
@@ -324,6 +326,7 @@ pkgs.runCommand "brain-home-manager-check" { } ''
   test -L "$HOME/.pi/agent/extensions/brain-brief.ts"
   grep -F "\"$profile/brain brief --hook\"" "$HOME/.claude/settings.json"
   grep -F "\"$profile/brain brief --hook\"" "$HOME/.codex/hooks.json"
+  grep -F "\"$profile/brain brief --hook\"" "$HOME/.copilot/hooks/brain.json"
 
   source ./hooks.sh > second.txt 2>&1
   test ! -s second.txt

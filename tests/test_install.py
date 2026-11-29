@@ -26,7 +26,7 @@ class Home(unittest.TestCase):
         self.home = Path(tmp.name).resolve() / "home"
         self.home.mkdir()
         env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": "",
-               "PI_CODING_AGENT_DIR": ""}
+               "PI_CODING_AGENT_DIR": "", "COPILOT_HOME": ""}
         for patcher in (
             mock.patch.dict(os.environ, env),
             mock.patch.object(install.service, "watch_command", lambda db: [
@@ -301,11 +301,12 @@ class CommandTest(Home):
             "claude   added the SessionStart hook in ~/.claude/settings.json",
             "codex    skipped: ~/.codex does not exist (brain install --codex sets it up anyway)",
             "pi       skipped: ~/.pi/agent does not exist (brain install --pi sets it up anyway)",
+            "copilot  skipped: ~/.copilot does not exist (brain install --copilot sets it up anyway)",
         ])
         self.assertFalse((self.home / ".codex").exists() or (self.home / ".pi").exists())
 
     def test_everything_at_once_then_check_then_remove(self):
-        for directory in (".claude", ".codex", ".pi/agent"):
+        for directory in (".claude", ".codex", ".pi/agent", ".copilot"):
             (self.home / directory).mkdir(parents=True)
         out, status = self.brain("install", "--check")
         self.assertEqual(status, 1)
@@ -314,6 +315,7 @@ class CommandTest(Home):
             "claude   not installed: no SessionStart hook in ~/.claude/settings.json",
             "codex    not installed: no SessionStart hook in ~/.codex/hooks.json",
             "pi       not installed: no ~/.pi/agent/extensions/brain-brief.ts",
+            "copilot  not installed: no sessionStart hook in ~/.copilot/hooks/brain.json",
             "",
             "brain install sets up what is missing",
         ])
@@ -327,10 +329,16 @@ class CommandTest(Home):
             "         turned hooks on in ~/.codex/config.toml",
             "         Codex runs a new hook only once you trust it: review it with /hooks in Codex",
             "pi       wrote ~/.pi/agent/extensions/brain-brief.ts",
+            "copilot  added the sessionStart hook in ~/.copilot/hooks/brain.json",
+            "         Copilot CLI loads a hook when it starts",
         ])
         hooks = {"hooks": {"SessionStart": [ENTRY]}}
         self.assertEqual(json.loads(self.settings.read_text()), hooks)
         self.assertEqual(json.loads((self.home / ".codex" / "hooks.json").read_text()), hooks)
+        copilot_hook = {"version": 1, "hooks": {"sessionStart": [
+            {"type": "command", "bash": COMMAND, "timeoutSec": 5}]}}
+        self.assertEqual(json.loads((self.home / ".copilot" / "hooks" / "brain.json").read_text()),
+                         copilot_hook)
 
         out, status = self.brain("install", "--check")
         self.assertEqual(status, 0)
@@ -339,14 +347,16 @@ class CommandTest(Home):
             "claude   installed: SessionStart hook in ~/.claude/settings.json",
             "codex    installed: SessionStart hook in ~/.codex/hooks.json",
             "pi       installed: ~/.pi/agent/extensions/brain-brief.ts",
+            "copilot  installed: sessionStart hook in ~/.copilot/hooks/brain.json",
         ])
 
-        out, status = self.brain("install", "--claude", "--codex", "--pi")
+        out, status = self.brain("install", "--claude", "--codex", "--pi", "--copilot")
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines(), [
             "claude   already has the SessionStart hook in ~/.claude/settings.json",
             "codex    already has the SessionStart hook in ~/.codex/hooks.json",
             "pi       already has ~/.pi/agent/extensions/brain-brief.ts",
+            "copilot  already has the sessionStart hook in ~/.copilot/hooks/brain.json",
         ])
 
         out, status = self.brain("uninstall")
@@ -356,6 +366,7 @@ class CommandTest(Home):
             "claude   removed the SessionStart hook from ~/.claude/settings.json",
             "codex    removed the SessionStart hook from ~/.codex/hooks.json",
             "pi       removed ~/.pi/agent/extensions/brain-brief.ts",
+            "copilot  removed the sessionStart hook from ~/.copilot/hooks/brain.json",
         ])
         self.assertEqual(json.loads(self.settings.read_text()), {})
         out, status = self.brain("uninstall", "--claude", "--pi")
@@ -413,15 +424,67 @@ class CommandTest(Home):
     def test_the_index_and_the_agents_own_directories_are_followed(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home / "cc"),
                                           "CODEX_HOME": str(self.home / "cx"),
-                                          "PI_CODING_AGENT_DIR": str(self.home / "p")}):
-            out, status = self.brain("--db", "/data/index.db", "install", "--claude", "--codex", "--pi")
+                                          "PI_CODING_AGENT_DIR": str(self.home / "p"),
+                                          "COPILOT_HOME": str(self.home / "cp")}):
+            out, status = self.brain("--db", "/data/index.db", "install", "--claude", "--codex",
+                                     "--pi", "--copilot")
         self.assertEqual(status, 0)
         command = f"{BRAIN} --db /data/index.db brief --hook"
         for path in (self.home / "cc" / "settings.json", self.home / "cx" / "hooks.json"):
             self.assertEqual(json.loads(path.read_text())["hooks"]["SessionStart"][0]["hooks"][0]["command"],
                              command)
+        self.assertEqual(json.loads((self.home / "cp" / "hooks" / "brain.json").read_text())
+                         ["hooks"]["sessionStart"][0]["bash"], command)
         self.assertTrue((self.home / "p" / "extensions" / "brain-brief.ts").exists())
         self.assertIn("~/cc/settings.json", out)
+        self.assertIn("~/cp/hooks/brain.json", out)
+
+
+class CopilotHookTest(Home):
+    def test_other_hooks_in_the_file_are_kept(self):
+        path = self.home / ".copilot" / "hooks" / "brain.json"
+        other = {"type": "command", "bash": "echo hi", "timeoutSec": 1}
+        self.put(path, json.dumps({"version": 1, "note": "kept", "hooks": {
+            "sessionEnd": [other], "sessionStart": [other]}}, indent=2) + "\n")
+        self.assertEqual(install.set_copilot_hook(path, COMMAND), "added")
+        data = json.loads(path.read_text())
+        self.assertEqual(data["note"], "kept")
+        self.assertEqual(data["hooks"]["sessionEnd"], [other])
+        self.assertEqual(data["hooks"]["sessionStart"],
+                         [other, {"type": "command", "bash": COMMAND, "timeoutSec": 5}])
+        self.assertEqual(install.set_copilot_hook(path, COMMAND), "kept")
+        path.write_text(path.read_text().replace(COMMAND, "/old/brain brief --hook"))
+        self.assertEqual(install.set_copilot_hook(path, COMMAND), "updated")
+        self.assertIn(COMMAND, path.read_text())
+        self.assertNotIn("/old/brain", path.read_text())
+        self.assertTrue(install.remove_copilot_hook(path))
+        data = json.loads(path.read_text())
+        self.assertEqual(data["hooks"], {"sessionEnd": [other], "sessionStart": [other]})
+        self.assertFalse(install.remove_copilot_hook(path))
+
+    def test_a_file_that_only_held_the_hook_is_removed(self):
+        out, status = self.brain("install", "--copilot")
+        self.assertEqual(status, 0)
+        path = self.home / ".copilot" / "hooks" / "brain.json"
+        self.assertTrue(path.is_file())
+        self.assertIn("Copilot CLI loads a hook when it starts", out)
+        out, status = self.brain("uninstall", "--copilot")
+        self.assertEqual(status, 0)
+        self.assertFalse(path.exists())
+        self.assertIn("removed the sessionStart hook", out)
+        self.assertEqual(self.brain("uninstall", "--copilot")[0].splitlines(),
+                         ["copilot  was not installed"])
+
+    def test_a_hook_file_brain_does_not_understand_is_left_alone(self):
+        path = self.home / ".copilot" / "hooks" / "brain.json"
+        original = '{"version": 2, "hooks": {"sessionStart": []}}\n'
+        self.put(path, original)
+        with self.assertRaises(install.CannotInstall):
+            install.set_copilot_hook(path, COMMAND)
+        self.assertEqual(path.read_text(), original)
+        with self.assertRaises(install.CannotInstall):
+            install.remove_copilot_hook(path)
+        self.assertEqual(path.read_text(), original)
 
 
 if __name__ == "__main__":

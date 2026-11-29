@@ -8,7 +8,7 @@ from pathlib import Path
 
 @dataclass(frozen=True, slots=True)
 class Session:
-    agent: str  # claude | codex | pi
+    agent: str  # claude | codex | pi | copilot
     session_id: str
     parent_id: str | None  # the session that spawned this one (subagents)
     cwd: str | None

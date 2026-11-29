@@ -1,6 +1,6 @@
 """Set `brain` up on this machine in one step: the background watcher (`brain.cli.service`), the
-SessionStart hook that starts each Claude Code and Codex session with `brain brief`, and the Pi
-extension that does the same.
+session-start hook that starts each Claude Code, Codex and GitHub Copilot session with `brain
+brief`, and the Pi extension that does the same.
 
 Each part can be installed, checked and removed alone. Installing twice changes nothing, and
 whatever else an agent's settings hold is left as it is. A settings file that cannot be written,
@@ -20,7 +20,7 @@ from pathlib import Path
 
 from brain.cli import service
 
-PARTS = ("service", "claude", "codex", "pi")
+PARTS = ("service", "claude", "codex", "pi", "copilot")
 # Only sessions someone starts: `brain brief --hook` also leaves out resumed and compacted ones.
 MATCHER = "^(startup|clear)$"
 EXTENSION = "brain-brief.ts"
@@ -47,6 +47,10 @@ def pi_dir() -> Path:
     return Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
 
 
+def copilot_dir() -> Path:
+    return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
+
+
 def claude_settings() -> Path:
     return claude_dir() / "settings.json"
 
@@ -61,6 +65,10 @@ def codex_config() -> Path:
 
 def pi_extension() -> Path:
     return pi_dir() / "extensions" / EXTENSION
+
+
+def copilot_hooks() -> Path:
+    return copilot_dir() / "hooks" / "brain.json"
 
 
 def tilde(path: Path) -> str:
@@ -144,13 +152,14 @@ def brief_hooks(data: dict) -> list[dict]:
             if isinstance(hook, dict) and is_brief_hook(hook.get("command"))]
 
 
-def write_settings(path: Path, data: dict, before: str, command: str | None = None) -> None:
+def write_settings(path: Path, data: dict, before: str, command: str | None = None,
+                   snippet=hook_snippet) -> None:
     """Write a settings file in the indentation it had, through a link if it is one, as dotfile
     managers keep them."""
     indent = re.search(r'\n([ \t]+)"', before)
     text = json.dumps(data, indent=indent.group(1) if indent else 2, ensure_ascii=False)
-    write_file(path, text + ("\n" if not before or before.endswith("\n") else ""),
-               f", add this to it:\n{hook_snippet(command)}" if command else "")
+    by_hand = f", add this to it:\n{snippet(command)}" if command else ""
+    write_file(path, text + ("\n" if not before or before.endswith("\n") else ""), by_hand)
 
 
 def write_file(path: Path, text: str, by_hand: str = "") -> None:
@@ -323,6 +332,98 @@ def uninstall_pi() -> bool:
     return True
 
 
+# --- GitHub Copilot CLI: a sessionStart hook in its own file --------------------------------------
+
+
+def copilot_snippet(command: str) -> str:
+    return json.dumps({"version": 1, "hooks": {"sessionStart": [copilot_entry(command)]}}, indent=2)
+
+
+def copilot_entry(command: str) -> dict:
+    return {"type": "command", "bash": command, "timeoutSec": 5}
+
+
+def copilot_hook_commands(hook: dict) -> list[str]:
+    """The shell commands in a Copilot hook that run `brain brief --hook`."""
+    return [hook[key] for key in ("bash", "command", "powershell") if is_brief_hook(hook.get(key))]
+
+
+def copilot_entries(data: dict) -> list | None:
+    """The sessionStart list, or None when the file is not in the shape Copilot requires."""
+    if data.get("version") not in (None, 1):
+        return None
+    hooks = data.get("hooks")
+    if hooks is None:
+        return []
+    if not isinstance(hooks, dict):
+        return None
+    entries = hooks.get("sessionStart", [])
+    return entries if isinstance(entries, list) else None
+
+
+def set_copilot_hook(path: Path, command: str) -> str:
+    """Make Copilot's hook file run `command` at the start of a session: 'added', 'updated' when
+    it ran another `brain`, or 'kept' when it ran this one already and nothing was written."""
+    data, before = read_settings(path)
+    entries = copilot_entries(data)
+    if entries is None:
+        raise CannotInstall(f"the hooks in {tilde(path)} are not in the shape brain knows; add "
+                            f"this to a new file in {tilde(path.parent)}:\n{copilot_snippet(command)}")
+    found = [hook for hook in entries if isinstance(hook, dict) and copilot_hook_commands(hook)]
+    if found and all(same_command(cmd, command) for hook in found
+                     for cmd in copilot_hook_commands(hook)):
+        return "kept"
+    for hook in found:
+        for key in ("bash", "command", "powershell"):
+            if is_brief_hook(hook.get(key)):
+                hook[key] = command
+    if not found:
+        data["version"] = 1
+        data.setdefault("hooks", {}).setdefault("sessionStart", []).append(copilot_entry(command))
+    elif data.get("version") is None:
+        data["version"] = 1
+    write_settings(path, data, before, command, copilot_snippet)
+    return "updated" if found else "added"
+
+
+def remove_copilot_hook(path: Path) -> bool:
+    """Take `brain brief --hook` out of Copilot's hook file, and nothing else: whether it was
+    there. A file that held nothing else is removed."""
+    data, before = read_settings(path)
+    entries = copilot_entries(data)
+    if entries is None:
+        raise CannotInstall(f"the hooks in {tilde(path)} are not in the shape brain knows; it is "
+                            "left as it is")
+    if not entries:
+        return False
+    found = [hook for hook in entries if isinstance(hook, dict) and copilot_hook_commands(hook)]
+    if not found:
+        return False
+    data["hooks"]["sessionStart"] = [hook for hook in entries if not any(hook is f for f in found)]
+    if not data["hooks"]["sessionStart"]:
+        del data["hooks"]["sessionStart"]
+    if not data["hooks"]:
+        del data["hooks"]
+    if set(data) <= {"version"} and not path.is_symlink():
+        try:
+            path.unlink()
+        except OSError as e:
+            raise CannotInstall(f"cannot remove {tilde(path)}: {e.strerror}") from e
+        return True
+    write_settings(path, data, before)
+    return True
+
+
+def copilot_state(path: Path, command: str) -> str:
+    """'installed', 'stale' when the hook runs another `brain`, or 'missing'."""
+    entries = copilot_entries(read_settings(path)[0])
+    found = [hook for hook in entries or [] if isinstance(hook, dict) and copilot_hook_commands(hook)]
+    if entries is None or not found:
+        return "missing" if entries is not None else "stale"
+    return "installed" if all(same_command(cmd, command) for hook in found
+                              for cmd in copilot_hook_commands(hook)) else "stale"
+
+
 # --- The commands ---------------------------------------------------------------------------------
 
 
@@ -334,7 +435,8 @@ def chosen(args) -> tuple[list[str], bool]:
 
 def absent(part: str) -> Path | None:
     """The directory of an agent that is not used here, so its part is left out unless named."""
-    directory = {"claude": claude_dir, "codex": codex_dir, "pi": pi_dir}.get(part)
+    directory = {"claude": claude_dir, "codex": codex_dir, "pi": pi_dir,
+                 "copilot": copilot_dir}.get(part)
     return directory() if directory and not directory().is_dir() else None
 
 
@@ -369,6 +471,12 @@ def install_part(part: str, db: Path | None) -> tuple[bool, str]:
     if part == "claude":
         change = set_hook(claude_settings(), command)
         return change != "kept", f"{VERB[change]} the SessionStart hook in {tilde(claude_settings())}"
+    if part == "copilot":
+        change = set_copilot_hook(copilot_hooks(), command)
+        text = f"{VERB[change]} the sessionStart hook in {tilde(copilot_hooks())}"
+        if change != "kept":
+            text += "\nCopilot CLI loads a hook when it starts"
+        return change != "kept", text
     change = set_hook(codex_hooks(), command)
     changed = change != "kept"
     text = f"{VERB[change]} the SessionStart hook in {tilde(codex_hooks())}"
@@ -389,6 +497,9 @@ def uninstall_part(part: str) -> tuple[bool, str]:
         return True, quiet(service.uninstall)
     if part == "pi":
         removed, text = uninstall_pi(), f"removed {tilde(pi_extension())}"
+    elif part == "copilot":
+        removed = remove_copilot_hook(copilot_hooks())
+        text = f"removed the sessionStart hook from {tilde(copilot_hooks())}"
     else:
         path = claude_settings() if part == "claude" else codex_hooks()
         removed, text = remove_hook(path), f"removed the SessionStart hook from {tilde(path)}"
@@ -402,6 +513,9 @@ def check_part(part: str, db: Path | None) -> tuple[bool, str]:
     if part == "pi":
         state = pi_state(extension_text(brain_command(None)[0]))
         where = tilde(pi_extension())
+    elif part == "copilot":
+        state = copilot_state(copilot_hooks(), hook_command(db))
+        where = f"sessionStart hook in {tilde(copilot_hooks())}"
     else:
         path = claude_settings() if part == "claude" else codex_hooks()
         state = hook_state(path, hook_command(db))

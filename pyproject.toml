@@ -1,7 +1,7 @@
 [project]
 name = "brain"
 version = "0.2.0"
-description = "Local full-text search over Claude Code, Codex and Pi conversation history"
+description = "Local full-text search over Claude Code, Codex, Pi and GitHub Copilot conversation history"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = ["prompt-toolkit>=3.0.52,<4"]
