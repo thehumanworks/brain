@@ -1,0 +1,274 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/thehumanworks/brain/tests/schemas/copilot.schema.json",
+  "title": "GitHub Copilot CLI session events and the brain sessionStart hook",
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "required": ["type", "id", "timestamp", "parentId", "data"],
+      "additionalProperties": true,
+      "properties": {
+        "type": {"type": "string", "minLength": 1},
+        "id": {"type": "string", "minLength": 1},
+        "timestamp": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+        },
+        "parentId": {"type": ["string", "null"]},
+        "data": {"type": "object"}
+      }
+    },
+    "userMessage": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {"const": "user.message"},
+            "data": {
+              "type": "object",
+              "required": ["content"],
+              "additionalProperties": true,
+              "properties": {
+                "content": {"type": "string"},
+                "transformedContent": {"type": "string"},
+                "attachments": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "properties": {
+                      "path": {"type": "string"},
+                      "filePath": {"type": "string"},
+                      "file_path": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "assistantMessage": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {"const": "assistant.message"},
+            "data": {
+              "type": "object",
+              "required": ["content"],
+              "additionalProperties": true,
+              "properties": {
+                "content": {"type": "string"},
+                "reasoningText": {"type": "string"},
+                "reasoningOpaque": {"type": "string"},
+                "toolRequests": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["toolCallId", "name"],
+                    "additionalProperties": true,
+                    "properties": {
+                      "toolCallId": {"type": "string", "minLength": 1},
+                      "name": {"type": "string", "minLength": 1},
+                      "arguments": {"type": "object"},
+                      "type": {"type": "string"}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "assistantReasoning": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {"const": "assistant.reasoning"},
+            "data": {
+              "type": "object",
+              "required": ["content"],
+              "additionalProperties": true,
+              "properties": {"content": {"type": "string"}}
+            }
+          }
+        }
+      ]
+    },
+    "toolStart": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {"const": "tool.execution_start"},
+            "data": {
+              "type": "object",
+              "required": ["toolCallId", "toolName"],
+              "additionalProperties": true,
+              "properties": {
+                "toolCallId": {"type": "string", "minLength": 1},
+                "toolName": {"type": "string", "minLength": 1},
+                "arguments": {"type": "object"}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "toolComplete": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {"enum": ["tool.execution_complete", "tool.execution_end"]},
+            "data": {
+              "type": "object",
+              "required": ["toolCallId", "success"],
+              "additionalProperties": true,
+              "properties": {
+                "toolCallId": {"type": "string", "minLength": 1},
+                "toolName": {"type": "string"},
+                "success": {"type": "boolean"},
+                "result": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {
+                    "content": {"type": "string"},
+                    "detailedContent": {"type": "string"},
+                    "contents": {"type": "array"}
+                  }
+                },
+                "error": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {"message": {"type": "string"}}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "sessionBoundary": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {"enum": ["session.start", "session.resume"]},
+            "data": {
+              "type": "object",
+              "additionalProperties": true,
+              "properties": {
+                "sessionId": {"type": "string"},
+                "customTitle": {"type": "string"},
+                "context": {
+                  "type": "object",
+                  "additionalProperties": true,
+                  "properties": {"cwd": {"type": "string", "minLength": 1}}
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "systemMessage": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {"const": "system.message"},
+            "data": {
+              "type": "object",
+              "required": ["content"],
+              "additionalProperties": true,
+              "properties": {"content": {"type": "string"}}
+            }
+          }
+        }
+      ]
+    },
+    "ignored": {
+      "allOf": [
+        {"$ref": "#/$defs/envelope"},
+        {
+          "properties": {
+            "type": {
+              "enum": ["assistant.turn_start", "assistant.turn_end", "session.shutdown"]
+            },
+            "data": {"type": "object"}
+          }
+        }
+      ]
+    },
+    "event": {
+      "oneOf": [
+        {"$ref": "#/$defs/userMessage"},
+        {"$ref": "#/$defs/assistantMessage"},
+        {"$ref": "#/$defs/assistantReasoning"},
+        {"$ref": "#/$defs/toolStart"},
+        {"$ref": "#/$defs/toolComplete"},
+        {"$ref": "#/$defs/sessionBoundary"},
+        {"$ref": "#/$defs/systemMessage"},
+        {"$ref": "#/$defs/ignored"}
+      ]
+    },
+    "hookEntry": {
+      "type": "object",
+      "required": ["type", "bash", "timeoutSec"],
+      "additionalProperties": true,
+      "properties": {
+        "type": {"const": "command"},
+        "bash": {"type": "string", "minLength": 1},
+        "timeoutSec": {"type": "integer", "minimum": 1, "maximum": 30}
+      }
+    },
+    "hookFile": {
+      "type": "object",
+      "required": ["version", "hooks"],
+      "additionalProperties": true,
+      "properties": {
+        "version": {"const": 1},
+        "hooks": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "sessionStart": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/hookEntry"}
+            }
+          }
+        }
+      }
+    },
+    "hookInput": {
+      "type": "object",
+      "required": ["cwd", "source"],
+      "additionalProperties": true,
+      "properties": {
+        "cwd": {"type": "string", "minLength": 1},
+        "source": {"enum": ["startup", "resume", "new", "clear", "compact"]},
+        "sessionId": {"type": "string"},
+        "session_id": {"type": "string"},
+        "timestamp": {"type": "integer"},
+        "hook_event_name": {"const": "SessionStart"},
+        "initialPrompt": {"type": "string"},
+        "agentId": {"type": "string"},
+        "agent_id": {"type": "string"}
+      }
+    },
+    "hookOutput": {
+      "type": "object",
+      "required": ["additionalContext"],
+      "additionalProperties": false,
+      "properties": {
+        "additionalContext": {"type": "string", "minLength": 1}
+      }
+    }
+  },
+  "$ref": "#/$defs/event"
+}

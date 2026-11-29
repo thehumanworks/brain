@@ -343,9 +343,25 @@ def copilot_entry(command: str) -> dict:
     return {"type": "command", "bash": command, "timeoutSec": 5}
 
 
+def copilot_ran(hook: dict) -> str | None:
+    """The command Copilot CLI runs on Unix: `bash` when it is set, otherwise `command`.
+
+    An explicit `bash` wins over `command`, so a `command` that runs `brain` does not count
+    while `bash` runs something else."""
+    bash = hook.get("bash")
+    if isinstance(bash, str) and bash.strip():
+        return bash
+    command = hook.get("command")
+    if isinstance(command, str) and command.strip():
+        return command
+    return None
+
+
 def copilot_hook_commands(hook: dict) -> list[str]:
-    """The shell commands in a Copilot hook that run `brain brief --hook`."""
-    return [hook[key] for key in ("bash", "command", "powershell") if is_brief_hook(hook.get(key))]
+    """The shell command in a Copilot hook that runs `brain brief --hook`, if that is the one
+    Copilot would actually run."""
+    ran = copilot_ran(hook)
+    return [ran] if ran and is_brief_hook(ran) else []
 
 
 def copilot_entries(data: dict) -> list | None:

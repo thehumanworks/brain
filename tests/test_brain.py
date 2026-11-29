@@ -311,6 +311,41 @@ class BrainTest(Fixture):
         self.assertEqual(found.commits, [Commit("abc1234", "main", "Raise the limit")])
         self.assertEqual(found.prompts, 1)
 
+    def test_copilot_noise_result_arriving_later_is_still_dropped(self):
+        # The name is on the request. The result is appended after that prefix was indexed,
+        # and it carries only the tool call id.
+        sid = "later-intent"
+        rel = f"copilot/session-state/{sid}/events.jsonl"
+        self.write(rel, jsonl(
+            copilot("session.start", {"context": {"cwd": "/work/app"}}, id="s"),
+            copilot("user.message", {"content": "raise the limit"}, id="u",
+                    ts="2026-10-28T10:00:01Z"),
+            copilot("assistant.message", {
+                "content": "Raised the limit.",
+                "toolRequests": [{"toolCallId": "t9", "name": "report_intent",
+                                  "arguments": {"intent": "done"}}],
+            }, id="a", ts="2026-10-28T10:01:00Z"),
+        ))
+        self.brain.index()
+        self.write(rel, jsonl(copilot(
+            "tool.execution_complete",
+            {"toolCallId": "t9", "success": True, "result": {"content": "done"}},
+            id="r", ts="2026-10-28T10:02:00Z")), append=True)
+        self.brain.index()
+        self.assertNotIn("done", self.texts(sid))
+        found = self.brain.brief(sid)
+        self.assertEqual(found.outcome, "Raised the limit.")
+        self.assertTrue(found.finished)
+
+    def test_copilot_empty_content_does_not_hide_the_full_result(self):
+        from brain.sources import parse_copilot
+        parsed = parse_copilot(copilot("tool.execution_complete", {
+            "toolCallId": "t1", "success": True,
+            "result": {"content": "", "detailedContent": "   ",
+                       "contents": [{"type": "text", "text": "full limiter log"}]},
+        }), 0)
+        self.assertEqual([m.text for m in parsed.messages], ["full limiter log"])
+
     def test_pi_session(self):
         self.write("pi/sessions/--work-site--/2026-10-28T10-00-00-000Z_01a0d077.jsonl", jsonl(
             {"type": "session", "version": 3, "id": "01a0d077", "cwd": "/work/site"},

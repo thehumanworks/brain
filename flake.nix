@@ -98,7 +98,11 @@
           default = pkgs.mkShell {
             inputsFrom = [ self.packages.${system}.brain ];
             packages = [
-              (pkgs.python314.withPackages (ps: [ ps.prompt-toolkit ]))
+              (pkgs.python314.withPackages (ps: [
+                ps.prompt-toolkit
+                ps.hypothesis
+                ps.jsonschema
+              ]))
               pkgs.uv
               pkgs.nixfmt
             ];

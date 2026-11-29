@@ -9,6 +9,7 @@ import json
 import os
 import re
 from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -286,6 +287,29 @@ def parse_pi(rec: dict, offset: int) -> Parsed:
 # session did, and a result after the reply would hide that reply from a brief.
 NOISE_TOOLS = {"report_intent"}
 
+# toolCallId → name, for the file being indexed. A result is often appended on a later run and
+# then carries no tool name of its own; the prefix already indexed still has the request.
+_COPILOT_TOOLS: ContextVar[dict[str, str] | None] = ContextVar("copilot_tools", default=None)
+
+
+def _remember_tool(tool_id, name) -> None:
+    tools = _COPILOT_TOOLS.get()
+    if tools is None or not isinstance(tool_id, str) or not tool_id:
+        return
+    if isinstance(name, str) and name:
+        tools[tool_id] = name
+
+
+def _tool_name(data: dict) -> str | None:
+    name = data.get("toolName") or data.get("name")
+    if isinstance(name, str) and name:
+        return name
+    tools = _COPILOT_TOOLS.get()
+    tool_id = data.get("toolCallId")
+    if tools is not None and isinstance(tool_id, str):
+        return tools.get(tool_id)
+    return None
+
 
 def copilot_text(value) -> str:
     if isinstance(value, str):
@@ -308,23 +332,30 @@ def copilot_cwd(data: dict) -> str | None:
 
 
 def copilot_result(data: dict) -> str:
-    """What a tool returned. Copilot keeps the full text in `detailedContent` and a shorter
-    copy, the one the model saw, in `content`. A failure's message is kept as well."""
+    """What a tool returned. The full text is `detailedContent` when Copilot kept one; `content`
+    is the shorter copy the model saw, and `contents` is the structured form of either. A
+    failure's message is kept as well. An empty string does not hide a later, non-empty copy."""
     result = data.get("result")
     text = ""
     if isinstance(result, str):
         text = result
     elif isinstance(result, dict):
-        detailed, content = result.get("detailedContent"), result.get("content")
-        if isinstance(detailed, str) and detailed.strip():
-            text = detailed
-        elif isinstance(content, str) or isinstance(content, list):
-            text = copilot_text(content)
-        elif isinstance(result.get("contents"), list):
-            text = content_text(result["contents"])
+        for value in (result.get("detailedContent"), result.get("content")):
+            found = copilot_text(value)
+            if found.strip():
+                text = found
+                break
+        else:
+            if isinstance(result.get("contents"), list):
+                text = content_text(result["contents"])
     error = data.get("error")
-    err = error.get("message") if isinstance(error, dict) else error if isinstance(error, str) else ""
-    if isinstance(err, str) and err.strip() and err not in text:
+    if isinstance(error, dict):
+        err = error.get("message") if isinstance(error.get("message"), str) else ""
+    elif isinstance(error, str):
+        err = error
+    else:
+        err = ""
+    if err.strip() and err not in text:
         text = f"{text}\n{err}".strip() if text.strip() else err
     return text
 
@@ -381,9 +412,13 @@ def parse_copilot(rec: dict, offset: int) -> Parsed:
             return Parsed()
         return message(source_id, ts, "system", "context", text)
 
-    # `tool.execution_start` repeats the request `assistant.message` already carried.
+    # The start carries the name; the completion often does not. Remember it, and don't index
+    # the start: the request is already on `assistant.message`.
+    if kind == "tool.execution_start":
+        _remember_tool(data.get("toolCallId"), data.get("toolName") or data.get("name"))
+        return Parsed()
     if kind in ("tool.execution_complete", "tool.execution_end"):
-        if (data.get("toolName") or data.get("name")) in NOISE_TOOLS:
+        if _tool_name(data) in NOISE_TOOLS:
             return Parsed()
         return message(source_id, ts, "tool", "tool_result", copilot_result(data))
 
@@ -401,6 +436,7 @@ def parse_copilot(rec: dict, offset: int) -> Parsed:
         if not isinstance(req, dict):
             continue
         name = req.get("name") or "tool"
+        _remember_tool(req.get("toolCallId"), name)
         if name in NOISE_TOOLS:
             continue
         args = req.get("arguments") if "arguments" in req else req.get("input")
@@ -422,9 +458,34 @@ WANTED = {
     "codex": (b'"response_item"', b'"session_meta"', b'"turn_context"'),
     "pi": None,
     "copilot": (b'"user.message"', b'"assistant.message"', b'"assistant.reasoning"',
-                b'"tool.execution_complete"', b'"tool.execution_end"', b'"session.start"',
-                b'"session.resume"', b'"system.message"'),
+                b'"tool.execution_start"', b'"tool.execution_complete"', b'"tool.execution_end"',
+                b'"session.start"', b'"session.resume"', b'"system.message"'),
 }
+
+
+def _replay_copilot_tools(blob: bytes) -> None:
+    """Remember tool names in a prefix that is already indexed.
+
+    A result line can be appended on a later run. It often has only the tool call id, so the
+    name has to be read again from the request that came before the checkpoint."""
+    if _COPILOT_TOOLS.get() is None:
+        return
+    start = 0
+    while start < len(blob):
+        end = blob.find(b"\n", start)
+        if end == -1:
+            break
+        line = blob[start:end + 1]
+        offset = start
+        start = end + 1
+        if not any(needle in line for needle in WANTED["copilot"]):
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            parse_copilot(rec, offset)
 
 
 # --- Discovery --------------------------------------------------------------------------------

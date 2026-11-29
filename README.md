@@ -640,8 +640,9 @@ test enforces, along with the SDK never importing the CLI.
 
 The development shell uses Python 3.14 and imports `src/` from the checkout, and includes
 `uv` and the Nix formatter. No dependencies are installed into the host system.
-`nix flake check` builds the package, runs the unit tests (including SQLite FTS5 and zstd
-coverage), and smoke-tests the installed CLI with an isolated home directory. TUI tests
+`nix flake check` builds the package, runs the unit tests (including SQLite FTS5, zstd,
+Hypothesis state-machine and JSON Schema coverage), and smoke-tests the installed CLI with an
+isolated home directory. TUI tests
 use actual key sequences through prompt_toolkit's pipe input and real SQLite/FTS fixtures:
 search-to-message navigation, wrapped-paragraph scrolling, paging, filters, refresh, error
 recovery, stale-request races, read-only access, and headless CLI compatibility. A POSIX
@@ -660,8 +661,9 @@ remember that Nix flakes only include files known to Git.
 Without Nix:
 
 ```sh
-uv run python -m unittest discover -s tests -v
+uv run --extra test python -m unittest discover -s tests -v
 ```
 
 Requires Python 3.14+ (for `compression.zstd`) and `prompt-toolkit` 3.x. Both the Python
-package metadata and Nix package declare the terminal dependency.
+package metadata and Nix package declare the terminal dependency. The `test` extra adds
+Hypothesis and JSON Schema, which the Copilot transition and event-schema tests import.

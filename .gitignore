@@ -1,6 +1,7 @@
 __pycache__/
 *.egg-info/
 .venv/
+.hypothesis/
 dist/
 /result
 /result-*
