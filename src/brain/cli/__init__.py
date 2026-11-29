@@ -22,7 +22,7 @@ TOOL_KINDS = ("tool_call", "tool_result")
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="brain",
-        description="Search your Claude Code, Codex and Pi conversation history.",
+        description="Search your Claude Code, Codex, Pi and GitHub Copilot conversation history.",
     )
     parser.add_argument("--db", type=Path, help="index file (default: $BRAIN_DB or "
                         "~/.local/share/brain/index.db)")
@@ -75,8 +75,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("-n", "--limit", type=int, default=3, help="how many sessions (default 3)")
     p.add_argument("--exclude", action="append", default=[], metavar="SESSION",
                    help="leave out this session id, as well as the one this runs in")
-    p.add_argument("--hook", action="store_true", help="run as a Claude Code or Codex "
-                   "SessionStart hook: read the session from stdin, and never fail")
+    p.add_argument("--hook", action="store_true", help="run as a Claude Code, Codex or "
+                   "Copilot session-start hook: read the session from stdin, and never fail")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_brief)
 
@@ -89,7 +89,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_service)
 
     p = sub.add_parser("install", help="set brain up here: the background service, the "
-                       "session-start hook for Claude Code and Codex, and the Pi extension")
+                       "session-start hook for Claude Code, Codex and Copilot, and the Pi extension")
     add_parts(p, "set up")
     p.add_argument("--check", action="store_true", help="change nothing: say what is set up, "
                    "and exit with status 1 if a part is not")
@@ -123,6 +123,8 @@ def add_parts(p: argparse.ArgumentParser, verb: str) -> None:
                    "~/.codex/hooks.json")
     p.add_argument("--pi", action="store_true", help=f"{verb} Pi's extension, in "
                    "~/.pi/agent/extensions")
+    p.add_argument("--copilot", action="store_true", help=f"{verb} GitHub Copilot CLI's "
+                   "sessionStart hook, in ~/.copilot/hooks/brain.json")
 
 
 def add_filters(p: argparse.ArgumentParser, role: bool = False) -> None:
@@ -218,8 +220,8 @@ def cmd_index(args) -> None:
 
 def cmd_watch(args) -> None:
     with Brain(args.db) as brain:
-        log(f"watching Claude Code, Codex and Pi transcripts every {args.interval:g}s "
-            "(Ctrl-C to stop)")
+        log(f"watching Claude Code, Codex, Pi and GitHub Copilot transcripts every "
+            f"{args.interval:g}s (Ctrl-C to stop)")
         for result in brain.watch(args.interval):
             for err in result.errors:
                 log(f"error: {err}")
@@ -316,19 +318,24 @@ def cmd_brief(args) -> None:
 
 
 def hook_brief(args) -> None:
-    """The brief as a SessionStart hook prints it: Claude Code and Codex add a hook's output to
-    the new session's context. A hook must not get in the way of starting a session, so any
-    failure prints nothing."""
+    """The brief as a session-start hook prints it. Claude Code and Codex add a hook's stdout to
+    the new session. Copilot CLI reads a JSON object and takes `additionalContext` from it. A
+    hook must not get in the way of starting a session, so any failure prints nothing."""
     if os.environ.get("PI_CODING_AGENT"):
         return  # Pi adds the brief itself, also when it runs Claude Code as its model
     if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
         return  # `claude -p` and Agent SDK runs: scripts, not someone starting work
     try:
         event = json.loads(sys.stdin.read() or "{}")
-        if event.get("source") not in (None, "startup", "clear"):
+        # Copilot's camelCase payload (`sessionStart`), or the VS Code-compatible one. A
+        # subagent's hook carries an agent id; the session the user is starting does not.
+        copilot = "sessionId" in event or event.get("hook_event_name") == "SessionStart"
+        if event.get("agentId") or event.get("agent_id"):
+            return
+        if event.get("source") not in (None, "startup", "clear", "new"):
             return  # resumed or compacted: the session has its context already
         path = event.get("cwd") or "."
-        exclude = [event.get("session_id"), *args.exclude]
+        exclude = [event.get("session_id") or event.get("sessionId"), *args.exclude]
         briefs = []
         try:
             with Brain(args.db, readonly=True, timeout=2) as brain:
@@ -337,7 +344,9 @@ def hook_brief(args) -> None:
             pass  # no index, or one that is busy: a handover can be named without it
         left = handovers(path, exclude=exclude)
         if briefs or left:
-            print(brief_text(project_root(path), briefs, left))
+            text = brief_text(project_root(path), briefs, left)
+            # One line: Copilot rejects a hook whose stdout is not a single JSON value.
+            print(json.dumps({"additionalContext": text}, ensure_ascii=False) if copilot else text)
     except Exception:
         pass
 
@@ -415,7 +424,7 @@ def cmd_stats(args) -> None:
     with Brain(args.db) as brain:
         stats = brain.stats()
     for a in stats.agents:
-        print(f"{a.agent:6} {a.sessions:6} sessions {a.messages:9} messages  "
+        print(f"{a.agent:7} {a.sessions:6} sessions {a.messages:9} messages  "
               f"{when(a.first, '%Y-%m-%d')} → {when(a.last)}")
     print(f"index  {tilde(str(stats.path))}  {stats.size / 1e6:.0f} MB")
 

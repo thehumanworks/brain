@@ -16,7 +16,8 @@ from compression import zstd
 from pathlib import Path
 
 from brain.models import IndexResult
-from brain.sources import PARSERS, WANTED, SourceFile, codex_root, discover
+from brain.sources import (PARSERS, WANTED, SourceFile, _COPILOT_TOOLS, _replay_copilot_tools,
+                           codex_root, discover)
 
 # Messages written per transaction: bounds memory on a first read of a large transcript and how
 # long a search waits for the write lock.
@@ -69,42 +70,55 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> 
     parse, wanted = PARSERS[src.agent], WANTED[src.agent]
     stat = (st.st_size, st.st_mtime_ns)
     added = 0
-    with open_bytes(src.path) as f:
-        pos, last = 0, b""
-        if cp and cp["offset"]:
-            f.seek(cp["offset"] - cp["last_len"])
-            tail = f.read(cp["last_len"])
-            if digest(tail) == cp["last_hash"]:
-                pos, last = cp["offset"], tail
-            else:
+    # Copilot's tool results name the call by id. The id's tool was indexed on an earlier run,
+    # so the prefix is read again for that map and nothing else.
+    token = _COPILOT_TOOLS.set({}) if src.agent == "copilot" else None
+    try:
+        with open_bytes(src.path) as f:
+            pos, last = 0, b""
+            if cp and cp["offset"]:
+                f.seek(cp["offset"] - cp["last_len"])
+                tail = f.read(cp["last_len"])
+                if digest(tail) == cp["last_hash"]:
+                    pos, last = cp["offset"], tail
+                else:
+                    f.seek(0)
+                    result.rereads += 1
+            if token is not None and pos:
                 f.seek(0)
-                result.rereads += 1
+                prefix = f.read(pos)
+                f.seek(pos)
+                _replay_copilot_tools(prefix)
 
-        rows, meta = [], {}
-        for line in f:
-            if not line.endswith(b"\n"):
-                break  # still being written: picked up once it is finished
-            offset = pos
-            pos += len(line)
-            last = line
-            if wanted and not any(w in line for w in wanted):
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            parsed = parse(rec, offset)
-            for k, v in parsed.meta.items():
-                if v and (k not in meta or k in ("title", "custom_title")):
-                    meta[k] = v
-            for m in parsed.messages:
-                rows.append((src.agent, src.session_id, message_key(m), m.ts, m.role, m.kind, m.text))
-            if len(rows) >= BATCH:
-                added += write(db, src, rows, meta, pos, last, stat)
-                rows, meta = [], {}
-        added += write(db, src, rows, meta, pos, last, stat)
+            rows, meta = [], {}
+            for line in f:
+                if not line.endswith(b"\n"):
+                    break  # still being written: picked up once it is finished
+                offset = pos
+                pos += len(line)
+                last = line
+                if wanted and not any(w in line for w in wanted):
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                parsed = parse(rec, offset)
+                for k, v in parsed.meta.items():
+                    if v and (k not in meta or k in ("title", "custom_title")):
+                        meta[k] = v
+                for m in parsed.messages:
+                    rows.append((src.agent, src.session_id, message_key(m), m.ts, m.role, m.kind,
+                                 m.text))
+                if len(rows) >= BATCH:
+                    added += write(db, src, rows, meta, pos, last, stat)
+                    rows, meta = [], {}
+            added += write(db, src, rows, meta, pos, last, stat)
+    finally:
+        if token is not None:
+            _COPILOT_TOOLS.reset(token)
 
     if added:
         result.files += 1

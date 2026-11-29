@@ -28,10 +28,11 @@ CODEX_REQUEST = "## My request for Codex:"  # Codex Desktop puts attachments bef
 # its own: copies of the Pi session, which call Pi's tools through an MCP server.
 BRIDGE_TOOL = r"mcp\_\_custom-tools\_\_%"
 
-# Writing a file: Claude Code's and Pi's tools, with the file among their first arguments, and
-# Codex's patches (inside its `exec` scripts, their newlines are still escaped).
-EDIT = re.compile(r"(?:Edit|MultiEdit|Write|NotebookEdit|edit|write)\n(?:[^\n]*\n){0,3}?"
-                  r"(?:file_path|notebook_path|path): ([^\n]+)")
+# Writing a file: Claude Code's and Pi's tools, Copilot's edit and create, with the file among
+# their first arguments, and Codex's patches (inside its `exec` scripts, their newlines are
+# still escaped).
+EDIT = re.compile(r"(?:Edit|MultiEdit|Write|NotebookEdit|edit|write|create|str_replace)\n"
+                  r"(?:[^\n]*\n){0,3}?(?:file_path|notebook_path|path): ([^\n]+)")
 PATCH = re.compile(r"\*\*\* (?:(?:Update|Add|Delete) File|Move to): (.+?)(?=\\n|\"|$)", re.M)
 
 # `git commit` output: "[main 1a2b3c4] Subject" over " 3 files changed, …".
@@ -40,7 +41,8 @@ COMMIT = re.compile(r"\[([^\]\n]+?)(?: \(root-commit\))? ([0-9a-f]{7,40})\] ([^\
 # A quiet `git commit -q` prints nothing, so its subject comes from the call: the first -m, or
 # the first line of a message read from a heredoc (-F -). Only shell calls count; a file being
 # written can hold `git commit` too.
-SHELL_TOOLS = ("Bash", "bash", "exec", "exec_command", "shell", "local_shell_call")
+SHELL_TOOLS = ("Bash", "bash", "exec", "exec_command", "shell", "local_shell_call", "powershell",
+               "PowerShell")
 COMMIT_CALL = re.compile(r"git (?:-C \S+ )?commit\b(?:[^\n]*?-m ?(['\"])(.+?)(?<!\\)\1|[^\n]*?"
                          r"<<-? ?['\"]?(\w+)['\"]?(?:\n|\\n)(.+?)(?=\n|\\n))")
 

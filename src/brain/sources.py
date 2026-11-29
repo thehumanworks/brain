@@ -9,6 +9,7 @@ import json
 import os
 import re
 from collections.abc import Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -226,6 +227,9 @@ def parse_codex(rec: dict, offset: int) -> Parsed:
 # The custom message brain's Pi extension starts a session with: a brief of earlier sessions,
 # which indexed would repeat their words in every session that follows.
 BRIEF_TYPE = "brain-brief"
+# The lines `brain brief` itself starts with. Copilot keeps a hook's additional context in the
+# transcript; indexed, the next brief would quote the one before it.
+BRIEF_TEXT = ("Earlier sessions in ", "Handover from an earlier session:")
 
 
 def parse_pi(rec: dict, offset: int) -> Parsed:
@@ -277,7 +281,174 @@ def parse_pi(rec: dict, offset: int) -> Parsed:
     return parsed
 
 
-PARSERS = {"claude": parse_claude, "codex": parse_codex, "pi": parse_pi}
+# --- GitHub Copilot CLI -----------------------------------------------------------------------
+
+# A tool Copilot asks the model to call so it can show a status line. It is not work the
+# session did, and a result after the reply would hide that reply from a brief.
+NOISE_TOOLS = {"report_intent"}
+
+# toolCallId → name, for the file being indexed. A result is often appended on a later run and
+# then carries no tool name of its own; the prefix already indexed still has the request.
+_COPILOT_TOOLS: ContextVar[dict[str, str] | None] = ContextVar("copilot_tools", default=None)
+
+
+def _remember_tool(tool_id, name) -> None:
+    tools = _COPILOT_TOOLS.get()
+    if tools is None or not isinstance(tool_id, str) or not tool_id:
+        return
+    if isinstance(name, str) and name:
+        tools[tool_id] = name
+
+
+def _tool_name(data: dict) -> str | None:
+    name = data.get("toolName") or data.get("name")
+    if isinstance(name, str) and name:
+        return name
+    tools = _COPILOT_TOOLS.get()
+    tool_id = data.get("toolCallId")
+    if tools is not None and isinstance(tool_id, str):
+        return tools.get(tool_id)
+    return None
+
+
+def copilot_text(value) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return content_text(value)
+    return ""
+
+
+def own_brief(text: str) -> bool:
+    return text.lstrip().startswith(BRIEF_TEXT)
+
+
+def copilot_cwd(data: dict) -> str | None:
+    ctx = data.get("context")
+    if isinstance(ctx, dict) and isinstance(ctx.get("cwd"), str) and ctx["cwd"]:
+        return ctx["cwd"]
+    cwd = data.get("cwd")
+    return cwd if isinstance(cwd, str) and cwd else None
+
+
+def copilot_result(data: dict) -> str:
+    """What a tool returned. The full text is `detailedContent` when Copilot kept one; `content`
+    is the shorter copy the model saw, and `contents` is the structured form of either. A
+    failure's message is kept as well. An empty string does not hide a later, non-empty copy."""
+    result = data.get("result")
+    text = ""
+    if isinstance(result, str):
+        text = result
+    elif isinstance(result, dict):
+        for value in (result.get("detailedContent"), result.get("content")):
+            found = copilot_text(value)
+            if found.strip():
+                text = found
+                break
+        else:
+            if isinstance(result.get("contents"), list):
+                text = content_text(result["contents"])
+    error = data.get("error")
+    if isinstance(error, dict):
+        err = error.get("message") if isinstance(error.get("message"), str) else ""
+    elif isinstance(error, str):
+        err = error
+    else:
+        err = ""
+    if err.strip() and err not in text:
+        text = f"{text}\n{err}".strip() if text.strip() else err
+    return text
+
+
+def attachment_paths(data: dict) -> list[str]:
+    found = []
+    for item in data.get("attachments") or []:
+        if not isinstance(item, dict):
+            continue
+        path = next((item[key] for key in ("path", "filePath", "file_path")
+                     if isinstance(item.get(key), str) and item[key]), None)
+        if path:
+            found.append(path)
+    return found
+
+
+def parse_copilot(rec: dict, offset: int) -> Parsed:
+    kind = rec.get("type")
+    data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
+    source_id = rec.get("id") or f"@{offset}"
+    ts = iso_ms(rec.get("timestamp")) or iso_ms(data.get("startTime")) or iso_ms(data.get("resumeTime"))
+
+    if kind in ("session.start", "session.resume"):
+        meta = {}
+        if cwd := copilot_cwd(data):
+            meta["cwd"] = cwd
+        title = data.get("customTitle")
+        if isinstance(title, str) and title.strip():
+            meta["custom_title"] = title.strip()
+        return Parsed(meta=meta)
+
+    if kind == "user.message":
+        # `content` is what was typed. `transformedContent` wraps it in instructions and the
+        # current time, which would drown the prompt in a search.
+        text = copilot_text(data.get("content"))
+        if own_brief(text):
+            return Parsed()
+        paths = attachment_paths(data)
+        if not text.strip() and paths:
+            text = "\n".join(paths)
+            paths = []
+        parsed = message(source_id, ts, "user", "text", text)
+        if paths:
+            parsed.messages += message(f"{source_id}#files" if parsed.messages else source_id, ts,
+                                       "system", "context", "\n".join(paths)).messages
+        return parsed
+
+    if kind == "assistant.reasoning":
+        return message(source_id, ts, "assistant", "thinking", copilot_text(data.get("content")))
+
+    if kind == "system.message":
+        text = copilot_text(data.get("content") if data.get("content") is not None else data.get("message"))
+        if own_brief(text):
+            return Parsed()
+        return message(source_id, ts, "system", "context", text)
+
+    # The start carries the name; the completion often does not. Remember it, and don't index
+    # the start: the request is already on `assistant.message`.
+    if kind == "tool.execution_start":
+        _remember_tool(data.get("toolCallId"), data.get("toolName") or data.get("name"))
+        return Parsed()
+    if kind in ("tool.execution_complete", "tool.execution_end"):
+        if _tool_name(data) in NOISE_TOOLS:
+            return Parsed()
+        return message(source_id, ts, "tool", "tool_result", copilot_result(data))
+
+    if kind != "assistant.message":
+        return Parsed()
+
+    # One event holds the reply: its thinking, its text and the tools it asked for, as Pi
+    # writes a reply. `reasoningOpaque` is encrypted and is left out, as Codex's is.
+    blocks = []
+    if thinking := copilot_text(data.get("reasoningText")).strip():
+        blocks.append(("thinking", thinking))
+    if content := copilot_text(data.get("content")).strip():
+        blocks.append(("text", content))
+    for req in data.get("toolRequests") or []:
+        if not isinstance(req, dict):
+            continue
+        name = req.get("name") or "tool"
+        _remember_tool(req.get("toolCallId"), name)
+        if name in NOISE_TOOLS:
+            continue
+        args = req.get("arguments") if "arguments" in req else req.get("input")
+        blocks.append(("tool_call", call_text(name, args)))
+    parsed = Parsed()
+    for n, (what, text) in enumerate(blocks):
+        parsed.messages += message(source_id if n == 0 else f"{source_id}#{n}", ts, "assistant",
+                                   what, text).messages
+    return parsed
+
+
+PARSERS = {"claude": parse_claude, "codex": parse_codex, "pi": parse_pi, "copilot": parse_copilot}
 AGENTS = tuple(PARSERS)
 
 # Cheap byte tests that let us skip decoding lines no parser wants. A false positive costs a
@@ -286,7 +457,35 @@ WANTED = {
     "claude": (b'"user"', b'"assistant"', b'-title"'),
     "codex": (b'"response_item"', b'"session_meta"', b'"turn_context"'),
     "pi": None,
+    "copilot": (b'"user.message"', b'"assistant.message"', b'"assistant.reasoning"',
+                b'"tool.execution_start"', b'"tool.execution_complete"', b'"tool.execution_end"',
+                b'"session.start"', b'"session.resume"', b'"system.message"'),
 }
+
+
+def _replay_copilot_tools(blob: bytes) -> None:
+    """Remember tool names in a prefix that is already indexed.
+
+    A result line can be appended on a later run. It often has only the tool call id, so the
+    name has to be read again from the request that came before the checkpoint."""
+    if _COPILOT_TOOLS.get() is None:
+        return
+    start = 0
+    while start < len(blob):
+        end = blob.find(b"\n", start)
+        if end == -1:
+            break
+        line = blob[start:end + 1]
+        offset = start
+        start = end + 1
+        if not any(needle in line for needle in WANTED["copilot"]):
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            parse_copilot(rec, offset)
 
 
 # --- Discovery --------------------------------------------------------------------------------
@@ -302,6 +501,10 @@ def codex_root() -> Path:
 
 def pi_root() -> Path:
     return Path(os.environ.get("PI_CODING_AGENT_DIR") or Path.home() / ".pi" / "agent")
+
+
+def copilot_root() -> Path:
+    return Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot")
 
 
 def discover() -> Iterator[SourceFile]:
@@ -328,6 +531,22 @@ def discover() -> Iterator[SourceFile]:
 
     for path in pi_paths():
         yield SourceFile("pi", path, path.stem.rsplit("_", 1)[-1])
+
+    yield from copilot_sources()
+
+
+def copilot_sources() -> Iterator[SourceFile]:
+    """Copilot CLI's sessions. Since 1.0.11 each is `session-state/<id>/events.jsonl`; before
+    that, `session-state/<id>.jsonl`. A session that has both keeps the directory, which is the
+    one Copilot still writes."""
+    root = copilot_root() / "session-state"
+    seen = set()
+    for path in root.glob("*/events.jsonl"):
+        seen.add(path.parent.name)
+        yield SourceFile("copilot", path, path.parent.name)
+    for path in root.glob("*.jsonl"):
+        if path.stem not in seen and path.stem != "events":
+            yield SourceFile("copilot", path, path.stem)
 
 
 def pi_paths() -> list[Path]:

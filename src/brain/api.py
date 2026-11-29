@@ -41,7 +41,8 @@ def since_ms(value: Since | None) -> int | None:
 
 
 class Brain:
-    """Every Claude Code, Codex and Pi conversation on this machine, in one SQLite index.
+    """Every Claude Code, Codex, Pi and GitHub Copilot conversation on this machine, in one
+    SQLite index.
 
     `path` defaults to $BRAIN_DB or ~/.local/share/brain/index.db, the `brain` command's own
     index. A writable index is created when missing. `readonly=True` opens an existing index

@@ -1,5 +1,5 @@
 {
-  description = "Local full-text search over Claude Code, Codex and Pi conversation history";
+  description = "Local full-text search over Claude Code, Codex, Pi and GitHub Copilot conversation history";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -74,15 +74,16 @@
 
             # The installed package carries the Pi extension, and sets the agents up with
             # its own full path.
-            brain install --claude --codex --pi
-            brain install --check --claude --codex --pi
+            brain install --claude --codex --pi --copilot
+            brain install --check --claude --codex --pi --copilot
             grep -F '"command": "${brain}/bin/brain brief --hook"' "$HOME/.claude/settings.json"
             grep -F '"command": "${brain}/bin/brain brief --hook"' "$HOME/.codex/hooks.json"
             grep -Fx 'hooks = true' "$HOME/.codex/config.toml"
             grep -F '|| "${brain}/bin/brain";' "$HOME/.pi/agent/extensions/brain-brief.ts"
             cmp "$HOME/.pi/agent/extensions/brain-brief.ts" ${brain}/share/brain/pi/brain-brief.ts
-            brain uninstall --claude --codex --pi
-            ! brain install --check --claude --codex --pi
+            grep -F '"bash": "${brain}/bin/brain brief --hook"' "$HOME/.copilot/hooks/brain.json"
+            brain uninstall --claude --codex --pi --copilot
+            ! brain install --check --claude --codex --pi --copilot
             touch "$out"
           '';
         }
@@ -97,7 +98,11 @@
           default = pkgs.mkShell {
             inputsFrom = [ self.packages.${system}.brain ];
             packages = [
-              (pkgs.python314.withPackages (ps: [ ps.prompt-toolkit ]))
+              (pkgs.python314.withPackages (ps: [
+                ps.prompt-toolkit
+                ps.hypothesis
+                ps.jsonschema
+              ]))
               pkgs.uv
               pkgs.nixfmt
             ];

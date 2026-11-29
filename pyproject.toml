@@ -1,10 +1,16 @@
 [project]
 name = "brain"
 version = "0.2.0"
-description = "Local full-text search over Claude Code, Codex and Pi conversation history"
+description = "Local full-text search over Claude Code, Codex, Pi and GitHub Copilot conversation history"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = ["prompt-toolkit>=3.0.52,<4"]
+
+[project.optional-dependencies]
+test = [
+  "hypothesis>=6.130",
+  "jsonschema>=4.23",
+]
 
 [project.scripts]
 brain = "brain.cli:main"

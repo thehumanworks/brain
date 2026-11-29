@@ -25,7 +25,11 @@ python314Packages.buildPythonApplication {
   dependencies = [ python314Packages.prompt-toolkit ];
 
   doCheck = true;
-  nativeCheckInputs = [ git ];
+  nativeCheckInputs = [
+    git
+    python314Packages.hypothesis
+    python314Packages.jsonschema
+  ];
   checkPhase = ''
     runHook preCheck
     PYTHONPATH="src:$PYTHONPATH" python -m unittest discover -s tests -v
