@@ -76,10 +76,11 @@ class Brain:
 
     # --- Keeping it current -------------------------------------------------------------------
 
-    def index(self, progress: Callable[[int, int, IndexResult], None] | None = None) -> IndexResult:
-        """Add what every agent wrote since the last run. `progress(done, total, result)` is
-        called every 100 transcripts."""
-        return indexer.index_all(self.db, progress)
+    def index(self, progress: Callable[[int, int, IndexResult], None] | None = None, *,
+              recheck: bool = False) -> IndexResult:
+        """Add new lines. With `recheck`, read every available file from the start without
+        erasing the archive. `progress(done, total, result)` runs every 100 transcripts."""
+        return indexer.index_all(self.db, progress, recheck=recheck)
 
     def watch(self, interval: float = 5) -> Iterator[IndexResult]:
         """Index now and every `interval` seconds from then on, yielding each run's result."""

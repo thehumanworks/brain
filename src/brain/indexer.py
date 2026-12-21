@@ -16,6 +16,7 @@ from compression import zstd
 from pathlib import Path
 
 from brain.models import IndexResult
+from brain.project import common_cwd
 from brain.sources import PARSERS, WANTED, SourceFile, codex_root, discover
 
 # Messages written per transaction: bounds memory on a first read of a large transcript and how
@@ -39,7 +40,7 @@ def open_bytes(path: Path):
     return zstd.open(path, "rb") if path.suffix == ".zst" else open(path, "rb")
 
 
-def index_all(db: sqlite3.Connection, progress=None) -> IndexResult:
+def index_all(db: sqlite3.Connection, progress=None, *, recheck: bool = False) -> IndexResult:
     """Index every transcript; `progress(done, total, result)` is called every 100 files."""
     started = time.monotonic()
     result = IndexResult()
@@ -48,23 +49,23 @@ def index_all(db: sqlite3.Connection, progress=None) -> IndexResult:
         if progress and n % 100 == 0:
             progress(n, len(sources), result)
         try:
-            index_file(db, src, result)
+            index_file(db, src, result, recheck=recheck)
         except (OSError, EOFError, zstd.ZstdError) as e:
             result.errors.append(f"{src.path}: {e}")
     try:
-        index_codex_titles(db, result)
+        index_codex_titles(db, result, recheck=recheck)
     except OSError as e:
         result.errors.append(f"codex titles: {e}")
     result.seconds = time.monotonic() - started
     return result
 
 
-def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> None:
+def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult, *, recheck=False) -> None:
     try:
         st = src.path.stat()
     except FileNotFoundError:
         return  # gone since discovery
-    cp = db.execute("SELECT * FROM checkpoints WHERE key = ?", (src.key,)).fetchone()
+    cp = None if recheck else db.execute("SELECT * FROM checkpoints WHERE key = ?", (src.key,)).fetchone()
     if cp and (cp["path"], cp["size"], cp["mtime_ns"]) == (str(src.path), st.st_size, st.st_mtime_ns):
         return
 
@@ -114,7 +115,9 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> 
                 meta["gap"] = True
                 continue
             for k, v in parsed.meta.items():
-                if v and (k not in meta or k in ("title", "custom_title")):
+                if k == "cwd" and v:
+                    meta[k] = common_cwd(meta.get(k), v)
+                elif v and (k not in meta or k in ("title", "custom_title")):
                     meta[k] = v
             rows.extend(messages)
             if len(rows) >= BATCH:
@@ -137,12 +140,13 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
     times = [r[3] for r in rows if r[3] is not None]
     db.execute("BEGIN IMMEDIATE")
     try:
-        if src.agent == "codex":
+        previous = db.execute("SELECT cwd FROM sessions WHERE agent = ? AND session_id = ?",
+                              (src.agent, src.session_id)).fetchone()
+        cwd = common_cwd(previous[0] if previous else None, meta.get("cwd"))
+        if src.agent == "codex" and previous is None:
             # A title can arrive before its session. Invalidate in the same commit
             # that creates the session, so a crash before the title pass is harmless.
-            db.execute("DELETE FROM checkpoints WHERE key = 'codex:titles' AND NOT EXISTS "
-                       "(SELECT 1 FROM sessions WHERE agent = 'codex' AND session_id = ?)",
-                       (src.session_id,))
+            db.execute("DELETE FROM checkpoints WHERE key = 'codex:titles'")
         added = db.executemany(
             "INSERT OR IGNORE INTO messages (agent, session_id, source_id, ts, role, kind, text, dialogue) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -169,7 +173,7 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
                 path = excluded.path,
                 recall_state = CASE WHEN sessions.recall_state = -1 THEN -1 ELSE excluded.recall_state END,
                 parent_id = coalesce(sessions.parent_id, excluded.parent_id),
-                cwd = coalesce(sessions.cwd, excluded.cwd),
+                cwd = excluded.cwd,
                 title = coalesce(excluded.title, sessions.title),
                 custom_title = coalesce(excluded.custom_title, sessions.custom_title),
                 started_at = min(coalesce(sessions.started_at, excluded.started_at),
@@ -182,7 +186,7 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
                 "session_id": src.session_id,
                 "parent_id": meta.get("parent_id") or src.parent_id,
                 "path": str(src.path),
-                "cwd": meta.get("cwd"),
+                "cwd": cwd,
                 "title": meta.get("title"),
                 "custom_title": meta.get("custom_title"),
                 "recall_state": -1 if meta.get("gap") else int(stat[0] >= 0),
@@ -208,7 +212,7 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
     return added
 
 
-def index_codex_titles(db: sqlite3.Connection, result: IndexResult) -> None:
+def index_codex_titles(db: sqlite3.Connection, result: IndexResult, *, recheck=False) -> None:
     """Codex keeps thread names in an index file separate from its transcripts."""
     path = codex_root() / "session_index.jsonl"
     try:
@@ -217,7 +221,7 @@ def index_codex_titles(db: sqlite3.Connection, result: IndexResult) -> None:
         return
     stat = (str(path), st.st_size, st.st_mtime_ns)
     cp = db.execute("SELECT path, size, mtime_ns FROM checkpoints WHERE key = 'codex:titles'").fetchone()
-    if cp and tuple(cp) == stat:
+    if not recheck and cp and tuple(cp) == stat:
         return
     titles, invalid = {}, 0
     with open(path, "rb") as f:

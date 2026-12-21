@@ -15,18 +15,21 @@ class DialogueTest(Fixture):
         self.top = self.root.resolve()
         self.cwd = str(self.top)
 
+    def claude(self, *args):
+        return claude(*args, cwd=self.cwd)
+
     def ask(self, text="invoice webhooks"):
         return recall(text, path=self.top, db=self.brain.path)
 
     def test_mixed_claude_text_never_scores_as_a_reply_or_prompt(self):
         self.write(CLAUDE, jsonl(
-            claude("u", "user", "Check the status", cwd=self.cwd),
-            claude("a", "assistant", [{"type": "text", "text": "I'll run a check."},
+            self.claude("u", "user", "Check the status"),
+            self.claude("a", "assistant", [{"type": "text", "text": "I'll run a check."},
                                        {"type": "tool_use", "name": "Bash",
                                         "input": {"command": "echo invoice webhooks"}}]),
-            claude("b", "user", [{"type": "text", "text": "Check this"},
+            self.claude("b", "user", [{"type": "text", "text": "Check this"},
                                  {"type": "tool_result", "content": "avatar cache"}]),
-            claude("c", "assistant", "The unrelated task completed.")))
+            self.claude("c", "assistant", "The unrelated task completed.")))
         self.brain.index()
         self.assertTrue(self.hits("invoice webhooks"))
         self.assertTrue(self.hits("avatar cache"))
@@ -64,9 +67,9 @@ class DialogueTest(Fixture):
 
     def test_unsettled_scans_and_detected_gaps_cannot_supply_context(self):
         transcript = self.write(CLAUDE, jsonl(
-            claude("u", "user", "invoice webhooks", cwd=self.cwd),
-            claude("a", "assistant", "Webhooks are safe to replay."),
-            claude("next", "user", "Something new")))
+            self.claude("u", "user", "invoice webhooks"),
+            self.claude("a", "assistant", "Webhooks are safe to replay."),
+            self.claude("next", "user", "Something new")))
         src = SourceFile("claude", transcript, "a")
         with patch.object(indexer, "BATCH", 2):
             scan(self.brain, src, 1)
@@ -75,7 +78,7 @@ class DialogueTest(Fixture):
             scan(self.brain, src, None)
         self.assertIsNotNone(self.ask())
         self.write(CLAUDE, jsonl({"type": "user", "message": ["invalid"]},
-                                 claude("b", "assistant", "This reply belongs to someone else.")), append=True)
+                                 self.claude("b", "assistant", "This reply belongs to someone else.")), append=True)
         with patch.object(indexer, "BATCH", 1):
             self.assertTrue(self.brain.index().errors)
         self.assertIsNone(self.ask("Something new"))
@@ -84,10 +87,10 @@ class DialogueTest(Fixture):
 
     def test_upgrade_rechecks_originals_without_renumbering_or_resurrecting_missing_history(self):
         self.write(CLAUDE, jsonl(
-            claude("u", "user", "invoice webhooks", cwd=self.cwd),
-            claude("a", "assistant", "A delivery key prevented replays."),
-            claude("new", "user", "What next?"),
-            claude("mix", "assistant", [{"type": "text", "text": "Which service?"},
+            self.claude("u", "user", "invoice webhooks"),
+            self.claude("a", "assistant", "A delivery key prevented replays."),
+            self.claude("new", "user", "What next?"),
+            self.claude("mix", "assistant", [{"type": "text", "text": "Which service?"},
                                          {"type": "tool_use", "name": "Read",
                                           "input": {"path": "avatar cache"}}])))
         deleted = self.write(CODEX, jsonl(

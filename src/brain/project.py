@@ -47,6 +47,28 @@ def project_root(path: str | Path = ".") -> Path:
     return checkout(path)[1]
 
 
+def common_cwd(first: str | None, incoming: str | None) -> str | None:
+    """Accumulate evidence for one session. NULL means unknown, '' means conflicting.
+
+    Sessions are the smallest unit we can safely scope. Retain the first reported
+    directory only while every other reported location agrees on the project.
+    """
+    if first is None or first == incoming:
+        return incoming
+    if incoming is None:
+        return first
+    if not first or not incoming:
+        return ""
+    try:
+        left, right = Path(first), Path(incoming)
+        if (left.is_absolute() and right.is_absolute() and left.is_dir() and right.is_dir()
+                and project_root(left) == project_root(right)):
+            return first
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 def project_cwds(db: sqlite3.Connection, root: Path) -> list[str]:
     """Exact indexed directories belonging to this project. Never infer a move by name."""
     if not root.is_dir():
