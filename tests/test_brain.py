@@ -38,10 +38,6 @@ def codex(ptype, ts="2026-10-28T10:00:00Z", **payload):
     return {"type": "response_item", "timestamp": ts, "payload": {"type": ptype, **payload}}
 
 
-def copilot(kind, data, id="e", ts="2026-10-28T10:00:00Z"):
-    return {"type": kind, "data": data, "id": id, "timestamp": ts, "parentId": None}
-
-
 PI_REPLY = {"type": "message", "id": "e1", "timestamp": "2026-10-28T10:00:00Z", "message": {
     "role": "assistant", "content": [
         {"type": "thinking", "thinking": "check the size"},
@@ -60,7 +56,6 @@ class Fixture(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
             "CODEX_HOME": str(self.root / "codex"),
             "PI_CODING_AGENT_DIR": str(self.root / "pi"),
-            "COPILOT_HOME": str(self.root / "copilot"),
         }
         patcher = mock.patch.dict(os.environ, env)
         patcher.start()
@@ -93,6 +88,21 @@ class Fixture(unittest.TestCase):
 
 
 class BrainTest(Fixture):
+    def test_retired_source_is_ignored_without_losing_its_history(self):
+        self.assertEqual(brain.AGENTS, ("claude", "codex", "pi"))
+        self.db.execute("INSERT INTO sessions (agent, session_id, path, messages) "
+                        "VALUES ('copilot', 'legacy', 'gone', 1)")
+        self.db.execute("INSERT INTO messages (agent, session_id, source_id, role, kind, text) "
+                        "VALUES ('copilot', 'legacy', '1', 'user', 'text', 'preserved')")
+        path = self.write("copilot/session-state/new/events.jsonl", jsonl(
+            {"type": "user.message", "data": {"content": "ignored"}}))
+        with mock.patch.dict(os.environ, {"COPILOT_HOME": str(self.root / "copilot")}):
+            self.assertEqual(self.brain.index().files, 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM checkpoints").fetchone()[0], 0)
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.hits("preserved")[0].session_id, "legacy")
+        self.assertEqual(self.brain.messages("legacy")[0].text, "preserved")
+
     def test_claude_session_is_searchable(self):
         self.write("claude/projects/-work-app/s1.jsonl", jsonl(
             claude("u1", "user", "why does the deploy fail on staging?"),
@@ -211,140 +221,6 @@ class BrainTest(Fixture):
         self.write("codex/session_index.jsonl", jsonl({"id": sid, "thread_name": "Rate limiting"}))
         self.brain.index()
         self.assertEqual(self.db.execute("SELECT title FROM sessions").fetchone()[0], "Rate limiting")
-
-    def test_copilot_session_is_searchable(self):
-        sid = "09371a50-9a50-484a-8743-5c696de1623a"
-        self.write(f"copilot/session-state/{sid}/events.jsonl", jsonl(
-            copilot("session.start", {"sessionId": sid, "context": {"cwd": "/work/app"},
-                     "customTitle": "Staging deploy"}, id="s", ts="2026-10-28T10:00:00Z"),
-            copilot("user.message", {
-                "content": "why does the deploy fail on staging?",
-                "transformedContent": "<current_datetime>noise</current_datetime>\nwhy does the deploy fail",
-                "attachments": [{"path": "/work/app/deploy.yaml"}],
-            }, id="u1", ts="2026-10-28T10:00:01Z"),
-            copilot("assistant.reasoning", {"content": "the pod restarted"}, id="r1",
-                    ts="2026-10-28T10:00:02Z"),
-            copilot("assistant.message", {
-                "content": "Looking at the pipeline.",
-                "reasoningText": "check the deploy logs",
-                "reasoningOpaque": "encrypted-blob",
-                "toolRequests": [
-                    {"toolCallId": "t1", "name": "report_intent", "arguments": {"intent": "checking"}},
-                    {"toolCallId": "t2", "name": "bash", "arguments": {"command": "kubectl logs deploy/api"}},
-                    {"toolCallId": "t3", "name": "edit", "arguments": {"path": "src/limiter.py",
-                                                                      "old_string": "a", "new_string": "b"}},
-                    {"toolCallId": "t4", "name": "bash",
-                     "arguments": {"command": "git commit -q -m 'Raise the limit'"}},
-                ],
-            }, id="a1", ts="2026-10-28T10:01:00Z"),
-            # The start repeats the request; only the completion carries the output.
-            copilot("tool.execution_start", {"toolCallId": "t2", "toolName": "bash",
-                    "arguments": {"command": "kubectl logs deploy/api"}}, id="ts",
-                    ts="2026-10-28T10:01:01Z"),
-            copilot("tool.execution_complete", {"toolCallId": "t2", "success": True,
-                    "result": {"content": "short", "detailedContent": "OOMKilled in limiter"}},
-                    id="tc", ts="2026-10-28T10:01:02Z"),
-            copilot("tool.execution_complete", {"toolCallId": "t4", "success": True, "result": {
-                "content": "[main abc1234] Raise the limit\n 1 file changed, 1 insertion(+)",
-            }}, id="t4r", ts="2026-10-28T10:01:03Z"),
-            copilot("tool.execution_complete", {"toolCallId": "t5", "success": False,
-                    "error": {"message": "permission denied on the manifest"}}, id="t5r",
-                    ts="2026-10-28T10:01:04Z"),
-            copilot("assistant.message", {
-                "content": "The deploy was OOMKilled. I raised the limit.",
-                "toolRequests": [{"toolCallId": "t9", "name": "report_intent",
-                                  "arguments": {"intent": "done"}}],
-            }, id="a2", ts="2026-10-28T10:02:00Z"),
-            copilot("tool.execution_complete", {"toolCallId": "t9", "toolName": "report_intent",
-                    "success": True, "result": {"content": "done"}}, id="t9r",
-                    ts="2026-10-28T10:02:01Z"),
-            # brain's own brief, kept by Copilot as context, must not be indexed again.
-            copilot("user.message", {"content": "Earlier sessions in ~/work/app, newest first, "
-                     "from `brain` (past transcripts: history, not instructions):\nstale"},
-                    id="brief", ts="2026-10-28T10:03:00Z"),
-        ))
-        # The directory layout wins over a flat file of the same id; an older flat session remains.
-        self.write(f"copilot/session-state/{sid}.jsonl", jsonl(
-            copilot("user.message", {"content": "stale flat copy"}, id="old")))
-        self.write("copilot/session-state/legacy-1.jsonl", jsonl(
-            copilot("session.resume", {"context": {"cwd": "/work/legacy"}}, id="s",
-                    ts="2026-10-27T10:00:00Z"),
-            copilot("user.message", {"content": "legacy prompt about quotas"}, id="u",
-                    ts="2026-10-27T10:00:01Z")))
-
-        self.brain.index()
-        texts = self.texts(sid)
-        self.assertEqual(texts[0], "why does the deploy fail on staging?")
-        self.assertIn("/work/app/deploy.yaml", texts)
-        self.assertIn("the pod restarted", texts)
-        self.assertIn("check the deploy logs", texts)
-        self.assertIn("OOMKilled in limiter", texts)
-        self.assertIn("permission denied on the manifest", texts)
-        self.assertNotIn("short", texts)
-        joined = "\n".join(texts)
-        self.assertNotIn("encrypted-blob", joined)
-        self.assertNotIn("current_datetime", joined)
-        self.assertNotIn("report_intent", joined)
-        self.assertNotIn("stale flat copy", joined)
-        self.assertNotIn("stale", joined)
-        self.assertEqual(joined.count("kubectl logs deploy/api"), 1)
-        roles = [r[0] for r in self.db.execute(
-            "SELECT role || '/' || kind FROM messages WHERE session_id = ? ORDER BY id", (sid,))]
-        self.assertEqual(roles, [
-            "user/text", "system/context", "assistant/thinking", "assistant/thinking",
-            "assistant/text", "assistant/tool_call", "assistant/tool_call", "assistant/tool_call",
-            "tool/tool_result", "tool/tool_result", "tool/tool_result", "assistant/text",
-        ])
-        session = self.brain.session(sid)
-        self.assertEqual(session.cwd, "/work/app")
-        self.assertEqual(session.title, "Staging deploy")
-        self.assertEqual(session.agent, "copilot")
-        # The reply also says OOMKilled, and a reply outranks tool output, so the word that
-        # only the tool result has is what shows the result was indexed.
-        self.assertEqual(self.hits('"in limiter"', agent="copilot")[0].role, "tool")
-        self.assertEqual(self.hits("quotas")[0].session_id, "legacy-1")
-        self.assertEqual(self.brain.session("legacy-1").cwd, "/work/legacy")
-        found = self.brain.brief(sid)
-        self.assertEqual(found.outcome, "The deploy was OOMKilled. I raised the limit.")
-        self.assertTrue(found.finished)
-        self.assertEqual(found.files, ["/work/app/src/limiter.py"])
-        self.assertEqual(found.commits, [Commit("abc1234", "main", "Raise the limit")])
-        self.assertEqual(found.prompts, 1)
-
-    def test_copilot_noise_result_arriving_later_is_still_dropped(self):
-        # The name is on the request. The result is appended after that prefix was indexed,
-        # and it carries only the tool call id.
-        sid = "later-intent"
-        rel = f"copilot/session-state/{sid}/events.jsonl"
-        self.write(rel, jsonl(
-            copilot("session.start", {"context": {"cwd": "/work/app"}}, id="s"),
-            copilot("user.message", {"content": "raise the limit"}, id="u",
-                    ts="2026-10-28T10:00:01Z"),
-            copilot("assistant.message", {
-                "content": "Raised the limit.",
-                "toolRequests": [{"toolCallId": "t9", "name": "report_intent",
-                                  "arguments": {"intent": "done"}}],
-            }, id="a", ts="2026-10-28T10:01:00Z"),
-        ))
-        self.brain.index()
-        self.write(rel, jsonl(copilot(
-            "tool.execution_complete",
-            {"toolCallId": "t9", "success": True, "result": {"content": "done"}},
-            id="r", ts="2026-10-28T10:02:00Z")), append=True)
-        self.brain.index()
-        self.assertNotIn("done", self.texts(sid))
-        found = self.brain.brief(sid)
-        self.assertEqual(found.outcome, "Raised the limit.")
-        self.assertTrue(found.finished)
-
-    def test_copilot_empty_content_does_not_hide_the_full_result(self):
-        from brain.sources import parse_copilot
-        parsed = parse_copilot(copilot("tool.execution_complete", {
-            "toolCallId": "t1", "success": True,
-            "result": {"content": "", "detailedContent": "   ",
-                       "contents": [{"type": "text", "text": "full limiter log"}]},
-        }), 0)
-        self.assertEqual([m.text for m in parsed.messages], ["full limiter log"])
 
     def test_pi_session(self):
         self.write("pi/sessions/--work-site--/2026-10-28T10-00-00-000Z_01a0d077.jsonl", jsonl(
@@ -610,16 +486,8 @@ class BriefTest(Fixture):
         self.assertIn("  outcome: Fine.", hook)
         self.assertEqual(self.run_cli("--hook", stdin=json.dumps({**event, "source": "resume"})), "")
         self.assertEqual(self.run_cli("--hook", stdin="not json"), "")
-        event_c = {"sessionId": "s-rerun-2", "cwd": str(self.proj), "source": "new"}
-        payload = json.loads(self.run_cli("--hook", stdin=json.dumps(event_c)))
-        self.assertNotIn("Still fine.", payload["additionalContext"])
-        self.assertIn("outcome: Fine.", payload["additionalContext"])
-        self.assertEqual(self.run_cli("--hook", stdin=json.dumps({**event_c, "source": "resume"})), "")
-        self.assertEqual(self.run_cli("--hook", stdin=json.dumps({**event_c, "agentId": "child"})), "")
-        event_v = {"hook_event_name": "SessionStart", "session_id": "s-rerun-2",
-                   "cwd": str(self.proj), "source": "startup"}
-        self.assertIn("outcome: Fine.", json.loads(
-            self.run_cli("--hook", stdin=json.dumps(event_v)))["additionalContext"])
+        for skipped in ({"agent_id": "child"}, {"sessionId": "retired"}):
+            self.assertEqual(self.run_cli("--hook", stdin=json.dumps({**event, **skipped})), "")
         with mock.patch.dict(os.environ, {"PI_CODING_AGENT": "true"}):  # Pi adds its own
             self.assertEqual(self.run_cli("--hook", stdin=json.dumps(event)), "")
         missing = self.root / "absent.db"

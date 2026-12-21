@@ -28,7 +28,6 @@ python314Packages.buildPythonApplication {
   nativeCheckInputs = [
     git
     python314Packages.hypothesis
-    python314Packages.jsonschema
   ];
   checkPhase = ''
     runHook preCheck
