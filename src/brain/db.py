@@ -72,6 +72,19 @@ def default_path() -> Path:
     return data / "brain" / "index.db"
 
 
+def index_format(path: str | Path | None = None) -> int | None:
+    """Read an existing index's format, including newer versions, without migrating it."""
+    file = (Path(path) if path is not None else default_path()).resolve()
+    try:
+        if file.stat().st_size == 0:
+            return None
+    except FileNotFoundError:
+        return None
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        db.execute("BEGIN")
+        return _format(db, file) or None
+
+
 def _format(db: sqlite3.Connection, path: Path) -> int:
     """Read the version and schema in the caller's transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]

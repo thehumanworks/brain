@@ -6,6 +6,7 @@ whatever else an agent's settings hold is left as it is. A settings file that ca
 such as one a Nix store path stands behind, is reported with what to add to it by hand."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ import re
 import shlex
 import shutil
 import sys
+import tempfile
 import tomllib
 from importlib import resources
 from pathlib import Path
@@ -127,6 +129,12 @@ def same_command(a: str, b: str) -> bool:
 
 def read_settings(path: Path) -> tuple[dict, str]:
     """A settings file's contents and its text; an empty one where there is no file."""
+    def unique(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("duplicate settings key")
+        return values
+
     try:
         text = path.read_text()
     except FileNotFoundError:
@@ -134,8 +142,8 @@ def read_settings(path: Path) -> tuple[dict, str]:
     except OSError as e:
         raise CannotInstall(f"cannot read {tilde(path)}: {e.strerror}") from e
     try:
-        data = json.loads(text) if text.strip() else {}
-    except json.JSONDecodeError as e:
+        data = json.loads(text, object_pairs_hook=unique) if text.strip() else {}
+    except ValueError as e:
         raise CannotInstall(f"{tilde(path)} is not valid JSON ({e}); it is left as it is") from e
     if not isinstance(data, dict):
         raise CannotInstall(f"{tilde(path)} does not hold a JSON object; it is left as it is")
@@ -158,21 +166,23 @@ def write_settings(path: Path, data: dict, before: str, command: str | None = No
     indent = re.search(r'\n([ \t]+)"', before)
     text = json.dumps(data, indent=indent.group(1) if indent else 2, ensure_ascii=False)
     write_file(path, text + ("\n" if not before or before.endswith("\n") else ""),
-               f", add this to it:\n{hook_snippet(command)}" if command else "")
+               f", add this to it:\n{hook_snippet(command)}" if command else "", expected=before or None)
 
 
-def write_file(path: Path, text: str, by_hand: str = "") -> None:
+def write_file(path: Path, text: str, by_hand: str = "", *, expected: str | None = None) -> None:
     target = path.resolve() if path.is_symlink() else path
-    temporary = target.with_name(target.name + ".brain-new")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary.write_text(text)
-        if target.exists():
-            shutil.copymode(target, temporary)
-        os.replace(temporary, target)
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            temporary = Path(tmp) / "new"
+            temporary.touch(mode=0o600)
+            temporary.write_text(text)
+            if target.exists():
+                shutil.copymode(target, temporary)
+            if expected is not None and target.read_text() != expected:
+                raise CannotInstall(f"{tilde(path)} changed during the update. Left it unchanged.")
+            os.replace(temporary, target)
     except OSError as e:
-        with contextlib.suppress(OSError):
-            temporary.unlink(missing_ok=True)
         raise CannotInstall(f"cannot write {tilde(path)} ({e.strerror}). If another tool keeps "
                             f"that file{by_hand or ', change it there'}") from e
 
@@ -349,6 +359,92 @@ def uninstall_pi() -> bool:
     except OSError as e:
         raise CannotInstall(f"cannot remove {tilde(path)}: {e.strerror}") from e
     return True
+
+
+# --- Only the exact templates shipped before first-prompt hooks --------------------------------
+
+# SHA-256 of v0.2.0's packaged extension before substituting the executable.
+LEGACY_PI = "b56922a7a1b3515144a754d92c1f4c01e6a7aa6f19d8f577acd81ab5f915795c"
+
+
+def _owned(command: object, program: Path) -> bool:
+    args = words(command)
+    if not args or args[0] != str(program) or shlex.join(args) != command:
+        return False
+    return args[1:] == ["brief", "--hook"] or (
+        len(args) == 5 and args[1] == "--db" and Path(args[2]).is_absolute()
+        and args[3:] == ["brief", "--hook"])
+
+
+def _legacy(path: Path, program: Path, name: str, write: bool) -> bool:
+    if path.is_symlink() or not path.is_file() or not (path.stat().st_mode & 0o222):
+        return False
+    if name == "Pi":
+        before = path.read_text()
+        pin = f"|| {json.dumps(str(program))};"
+        template = before.replace(pin, EXTENSION_NAME)
+        if pin not in before or hashlib.sha256(template.encode()).hexdigest() != LEGACY_PI:
+            return False
+        if write:
+            write_file(path, extension_text(str(program)), expected=before)
+        return True
+
+    data, before = read_settings(path)
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    if name == "retired Copilot hook":
+        entries = hooks.get("sessionStart")
+        if data.get("version") != 1 or not isinstance(entries, list):
+            return False
+        kept = [entry for entry in entries if not (
+            isinstance(entry, dict) and _owned(entry.get("bash"), program) and
+            entry == {"type": "command", "bash": entry["bash"], "timeoutSec": 5})]
+        if len(kept) == len(entries):
+            return False
+        if kept:
+            hooks["sessionStart"] = kept
+        else:
+            del hooks["sessionStart"]
+        if data == {"version": 1, "hooks": {}}:
+            if write:
+                if path.read_text() != before:
+                    raise CannotInstall(f"{tilde(path)} changed during the update. Left it unchanged.")
+                path.unlink()
+            return True
+    else:
+        found = brief_hooks(data, "SessionStart")
+        if (len(found) != 1 or data.get("disableAllHooks") or brief_hooks(data, "UserPromptSubmit")
+                or (name == "Codex" and not codex_hooks_on(codex_config()))):
+            return False
+        command = found[0]["command"]
+        entry = hook_entry(command)
+        old = dict(entry, matcher=LEGACY_MATCHER)
+        prompts = hooks.setdefault("UserPromptSubmit", [])
+        if not _owned(command, program) or old not in hooks["SessionStart"] or not isinstance(prompts, list):
+            return False
+        hooks["SessionStart"][hooks["SessionStart"].index(old)] = entry
+        prompts.append(entry)
+    if write:
+        write_settings(path, data, before)
+    return True
+
+
+def legacy_hooks(program: Path, *, write: bool = False) -> tuple[str, ...]:
+    """Never install an absent hook or change an agent's enablement or trust settings."""
+    if program.name != "brain" or not program.is_absolute():
+        return ()
+    retired = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "hooks/brain.json"
+    changed = []
+    for name, path in (("Claude Code", claude_settings()), ("Codex", codex_hooks()),
+                       ("Pi", pi_extension()), ("retired Copilot hook", retired)):
+        try:
+            if _legacy(path, program, name, write):
+                changed.append(name)
+        except (CannotInstall, OSError, UnicodeError) as exc:
+            if write:
+                print(f"Skipped {name} ({exc})", file=sys.stderr)
+    return tuple(changed)
 
 
 # --- The commands ---------------------------------------------------------------------------------
