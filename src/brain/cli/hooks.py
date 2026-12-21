@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from brain import TaskMatch, default_path, recall
-from brain.cli.recall import reference
+from brain.cli.recall import DEFAULT_BYTES, encode
 
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 LIFETIME = 24 * 60 * 60
@@ -76,11 +78,14 @@ def run(args) -> None:
         is_task = isinstance(found, TaskMatch)
         if not ID.fullmatch(found.task if is_task else found.session_id):
             return
-        cmd = reference(found, db=args.db)
+        if len(encode(replace(found, matched=())).encode()) + 1 > DEFAULT_BYTES:
+            return  # never offer a follow-up that cannot fit its own output budget
+        cmd = shlex.join(["brain", *(["--db", str(args.db)] if args.db else []),
+                          "recall", "--open", found.ref, "--json"])
         if not cmd.isprintable() or "`" in cmd:
             return
         label = "task checkpoint" if is_task else "past reply"
-        hint = f"Brain found an unverified {label} in this project. Optional lookup\n{cmd} --json"
+        hint = f"Brain found an unverified {label} in this project. Optional lookup\n{cmd}"
         output = json.dumps({"hookSpecificOutput": {
             "hookEventName": "UserPromptSubmit", "additionalContext": hint,
         }}, separators=(",", ":"))

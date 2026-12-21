@@ -7,7 +7,7 @@ import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -60,11 +60,14 @@ class FirstPromptTest(Fixture):
         self.assertNotIn("a-new-session", str(ticket))
         hint = self.hint(self.hook(self.send))
         cmd = shlex.split(hint.splitlines()[-1])
-        self.assertEqual(cmd[3:7], ["show", "earlier", "--agent", "claude"])
-        self.assertEqual(cmd[-4:], ["-C", "0", "--no-tools", "--json"])
-        with redirect_stdout(io.StringIO()) as out:
+        self.assertEqual(cmd[3:5], ["recall", "--open"])
+        self.assertRegex(cmd[5], r"^r\.\d+\.\d+\.[0-9a-f]{24}$")
+        self.assertEqual(cmd[-1], "--json")
+        self.assertNotIn("earlier", hint)
+        with chdir(self.top), redirect_stdout(io.StringIO()) as out:
             main(cmd[1:])
-        message, = json.loads(out.getvalue())["messages"]
+        message = json.loads(out.getvalue())
+        self.assertEqual(message["session_id"], "earlier")
         self.assertIn("Private transcript", message["text"])
         self.assertFalse(ticket.exists())
         self.assertEqual(self.hook(self.send), "")
@@ -115,8 +118,13 @@ class FirstPromptTest(Fixture):
         store.save("delivery", goal="Handle invoice webhooks", progress="Private", next_step="Check")
         self.hook(dict(self.start, source="clear"), db=path)
         hint = self.hint(self.hook(self.send, db=path))
-        self.assertEqual(shlex.split(hint.splitlines()[-1]),
-                         ["brain", "--db", str(path), "resume", "delivery", "--revision", "1", "--json"])
+        cmd = shlex.split(hint.splitlines()[-1])
+        self.assertEqual(cmd[:5], ["brain", "--db", str(path), "recall", "--open"])
+        self.assertRegex(cmd[5], r"^t\.[0-9a-f]{24}$")
+        self.assertNotIn("delivery", hint)
+        with chdir(self.top), redirect_stdout(io.StringIO()) as out:
+            main(cmd[1:])
+        self.assertEqual(json.loads(out.getvalue())["task"], "delivery")
         self.assertFalse(path.exists())
         self.hook(self.start)
         with patch.object(Checkpoints, "latest", side_effect=sqlite3.OperationalError("busy")):
@@ -125,6 +133,13 @@ class FirstPromptTest(Fixture):
     def test_unsafe_identifier_never_enters_context(self):
         self.db.execute("UPDATE sessions SET session_id = 'odd name $(x)'")
         self.db.execute("UPDATE messages SET session_id = 'odd name $(x)'")
+        self.assertIsNotNone(brain.recall(self.send["prompt"], path=self.top, db=self.brain.path))
+        self.hook(self.start)
+        self.assertEqual(self.hook(self.send), "")
+
+    def test_suppress_pointer_when_lookup_itself_would_exceed_the_budget(self):
+        record = Checkpoints(self.top, db=self.brain.path)
+        record.save("task", goal="invoice webhooks", progress="🐕" * 390, next_step="Check")
         self.assertIsNotNone(brain.recall(self.send["prompt"], path=self.top, db=self.brain.path))
         self.hook(self.start)
         self.assertEqual(self.hook(self.send), "")
@@ -159,7 +174,7 @@ class FirstPromptTest(Fixture):
         with ThreadPoolExecutor(max_workers=6) as pool:
             replies = [r for r in pool.map(submit, range(6)) if r]
         self.assertEqual(len(replies), 1)
-        self.assertIn("show earlier", self.hint(replies[0]))
+        self.assertIn("recall --open", self.hint(replies[0]))
 
     def test_installed_pi_extension_against_real_cli(self):
         if not shutil.which("node"):

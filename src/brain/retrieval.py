@@ -1,5 +1,6 @@
 """Select one piece of project evidence, or abstain. No recency fallback."""
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from brain.api import Brain
 from brain.brief import CODEX_REQUEST, NOT_PROMPT, bridged, current_sessions
-from brain.checkpoints import Checkpoints
+from brain.checkpoints import Checkpoint, Checkpoints
 from brain.db import default_path
 from brain.project import project_cwds, project_root
 from brain.sources import AGENTS
@@ -37,6 +38,7 @@ class ReplyMatch:
     ts: int | None
     text: str
     matched: tuple[str, ...]
+    ref: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +49,29 @@ class TaskMatch:
     ts: int
     text: str
     matched: tuple[str, ...]
+    ref: str
+
+
+def _fingerprint(*parts) -> str:
+    """An equality check for a citation, never an authorization mechanism."""
+    return hashlib.blake2s(json.dumps(parts).encode(), digest_size=12).hexdigest()
+
+
+def _task_ref(project: str, c: Checkpoint) -> str:
+    return "t." + _fingerprint(project, c.task, c.revision, c.recorded_at, c.status,
+                               c.goal, c.progress, c.next_step, c.head, c.files)
+
+
+def _open_task(store: Checkpoints, c: Checkpoint, matched: tuple[str, ...],
+               excluded: set[str]) -> TaskMatch | None:
+    if c.status == "done" or (c.source and c.source.partition(":")[2] in excluded):
+        return None
+    checked = store.resume(c.task)
+    ref = _task_ref(store.project, c)
+    if _task_ref(store.project, checked) != ref or checked.head_changed or checked.changed_files:
+        return None
+    return TaskMatch(c.task, c.revision, c.status, c.recorded_at,
+                     f"{c.progress} Next: {c.next_step}", matched, ref)
 
 
 def _terms(task: str) -> dict[str, bool]:
@@ -87,19 +112,21 @@ def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> 
             answer = mid if dialogue else None
 
 
-def _excerpt(text: str, matched: tuple[str, ...]) -> str:
-    """Keep the neighborhood of the first matching term in long replies."""
-    text = " ".join(text.split())
-    if len(text) <= 320:
-        return text
-    start = min((m.start() for t in matched if (m := re.search(re.escape(t), text, re.I))),
-                default=0)
-    left = max(0, min(start - 80, len(text) - 316))
-    return ("… " if left else "") + text[left:left+316] + (" …" if left + 316 < len(text) else "")
+def _cite(project: str, reply: ReplyMatch, left: int | None = None) -> ReplyMatch:
+    """Keep the same neighborhood on lookup without storing the user's query."""
+    text = " ".join(reply.text.split())
+    if left is None:
+        start = min((m.start() for t in reply.matched if (m := re.search(re.escape(t), text, re.I))),
+                    default=0)
+        left = max(0, min(start - 80, len(text) - 316)) if len(text) > 320 else 0
+    key = _fingerprint(project, reply.agent, reply.session_id, reply.id, reply.ts, reply.text, left)
+    if len(text) > 320:
+        text = ("… " if left else "") + text[left:left+316] + (" …" if left + 316 < len(text) else "")
+    return replace(reply, text=text, ref=f"r.{reply.id}.{left}.{key}")
 
 
 def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
-             exclude: set[str]) -> Iterator[ReplyMatch]:
+             exclude: set[str], *, anchor: int | None = None) -> Iterator[ReplyMatch]:
     if db.execute("PRAGMA user_version").fetchone()[0] < 4:
         return
     cwds = project_cwds(db, project_root(path))
@@ -107,18 +134,24 @@ def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
         return
     # Only dialogue from eligible sessions can consume the candidate budget. FTS
     # supplies candidates. The same explicit evidence rule scores every source.
+    if anchor is None:
+        source = "messages_fts JOIN messages m ON m.id = messages_fts.rowid"
+        condition, order = "messages_fts MATCH ?", "ORDER BY rank, m.id DESC"
+        value = " OR ".join(f'"{t}"' for t in terms)
+    else:
+        source = "messages m"
+        condition, order, value = "m.id = ? AND m.role = 'assistant'", "", anchor
     rows = db.execute(
-        r"""SELECT m.agent, m.session_id, m.id
-            FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+        f"""SELECT m.agent, m.session_id, m.id
+            FROM {source}
             JOIN sessions s USING (agent, session_id)
-            WHERE messages_fts MATCH ? AND m.kind = 'text' AND m.role IN ('user', 'assistant')
+            WHERE {condition} AND m.kind = 'text' AND m.role IN ('user', 'assistant')
               AND m.dialogue = 1 AND s.recall_state = 1
               AND s.parent_id IS NULL AND s.cwd IN (SELECT value FROM json_each(?))
               AND m.session_id NOT IN (SELECT value FROM json_each(?))
               AND m.agent IN (SELECT value FROM json_each(?))
-            ORDER BY rank, m.id DESC""",
-        (" OR ".join(f'"{t}"' for t in terms), json.dumps(cwds), json.dumps(sorted(exclude)),
-         json.dumps(AGENTS)),
+            {order}""",
+        (value, json.dumps(cwds), json.dumps(sorted(exclude)), json.dumps(AGENTS)),
     )
     candidates = defaultdict(set)
     mirrors = set()
@@ -143,7 +176,8 @@ def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
             ts, reply = db.execute("SELECT ts, text FROM messages WHERE id = ?", (answer,)).fetchone()
             if len(reply.strip()) < 16 or request.split() == reply.split():
                 continue
-            if matched := _match(terms, request + "\n" + reply):
+            matched = _match(terms, request + "\n" + reply) if anchor is None else ()
+            if matched or answer == anchor:
                 yield ReplyMatch(agent, session, answer, ts, reply, matched)
 
 
@@ -170,13 +204,7 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
         c, matched = tasks[0]
         if len(tasks) > 1 and len(tasks[1][1]) == len(matched):
             return None
-        if c.status == "done" or (c.source and c.source.partition(":")[2] in excluded):
-            return None
-        checked = store.resume(c.task)
-        if checked.revision != c.revision or checked.head_changed or checked.changed_files:
-            return None
-        return TaskMatch(c.task, c.revision, c.status, c.recorded_at,
-                         f"{c.progress} Next: {c.next_step}", matched)
+        return _open_task(store, c, matched, excluded)
 
     index = Path(db) if db is not None else default_path()
     if not index.exists():
@@ -195,4 +223,26 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
     if any(len(r.matched) == len(top.matched) and r.text != top.text for r in winners[1:]):
         return None
     # Disagreement after the first 320 characters still matters.
-    return replace(top, text=_excerpt(top.text, top.matched))
+    return _cite(store.project, top)
+
+
+def open_reference(ref: str, *, path: str | Path = ".", db: str | Path | None = None,
+                   exclude: Iterable[str | None] = ()) -> TaskMatch | ReplyMatch | None:
+    """Resolve one citation in the receiving project. A stale reference never falls back."""
+    store = Checkpoints(path, db=db)
+    excluded = set(filter(None, exclude)) | set(current_sessions())
+    if re.fullmatch(r"t\.[0-9a-f]{24}", ref):
+        for c in store.latest():
+            if _task_ref(store.project, c) == ref:
+                return _open_task(store, c, (), excluded)
+        return None
+    match = re.fullmatch(r"r\.([0-9]{1,19})\.([0-9]{1,6})\.[0-9a-f]{24}", ref)
+    index = Path(db) if db is not None else default_path()
+    if not match or not index.exists() or int(match[1]) >= 1 << 63:
+        return None
+    with Brain(index, readonly=True, timeout=0.2) as reader, reader.snapshot():
+        for reply in _replies(reader.db, path, {}, excluded, anchor=int(match[1])):
+            cited = _cite(store.project, reply, int(match[2]))
+            if cited.ref == ref:
+                return cited
+    return None
