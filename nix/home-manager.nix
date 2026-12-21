@@ -99,7 +99,7 @@ in
             Home Manager no longer writes the agents' settings for brain's hooks. Set
             `programs.brain.installHooks = true;` instead: at every switch it runs
             `brain install`, which adds the hook to each agent's own settings and leaves the rest
-            of them alone. See "Agent hooks with Home Manager" in Brain's docs/setup.md.
+            of them alone. See "Agent hooks with Home Manager" in brain's README.
           ''
         )
         [

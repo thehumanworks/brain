@@ -38,7 +38,8 @@ the same stale state. A crash could make a partial scan look complete.
 | Keep the archive recoverable | [Resume after a crash](https://github.com/thehumanworks/brain/pull/4) and [isolate damaged records](https://github.com/thehumanworks/brain/pull/10). A forced stop at 2,000 of 5,001 rows recovered all 5,001 on retry. | Historical rewrites can preserve old rows. A known gap disables automatic recall for that session. |
 | Decide ownership before ranking | [Verify linked worktrees](https://github.com/thehumanworks/brain/pull/5), [exclude mixed projects](https://github.com/thehumanworks/brain/pull/12) and [check the receiving checkout's HEAD](https://github.com/thehumanworks/brain/pull/24). | Moved checkouts can miss. Reusing the same path for a different repository remains ambiguous. |
 | Let two harnesses hand off safely | [Append a revision](https://github.com/thehumanworks/brain/pull/7), [check its state machine](https://github.com/thehumanworks/brain/pull/14) and [route explicit IDs](https://github.com/thehumanworks/brain/pull/20). | One shared local journal. Revision checks protect the record. They grant no lock on code. Evidence is still a writer’s claim. |
-| Keep each answer with its own request | [Verify original blocks](https://github.com/thehumanworks/brain/pull/11), [respect turn order](https://github.com/thehumanworks/brain/pull/19) and [detect skipped prompts](https://github.com/thehumanworks/brain/pull/25). A format 5 upgrade preserved all 60,000 test messages. | One reread on upgrade. A rewritten session with conflicting order stays in manual history only. |
+| Keep each answer with its own request | [Verify original blocks](https://github.com/thehumanworks/brain/pull/11), [respect turn order](https://github.com/thehumanworks/brain/pull/19) and [detect skipped prompts](https://github.com/thehumanworks/brain/pull/25). | One reread on upgrade. A rewritten session with conflicting order stays in manual history only. |
+| Preserve work across versions | [Snapshot both stores](https://github.com/thehumanworks/brain/pull/29), [offer one command](https://github.com/thehumanworks/brain/pull/30), [refresh existing hooks](https://github.com/thehumanworks/brain/pull/31) and [honor old Home Manager choices](https://github.com/thehumanworks/brain/pull/32). Four historical writers retained all 240,003 original messages, including sessions with missing or truncated sources. | Snapshot space, one scan and a pause for an active Brain-managed watcher. Package and database changes commit independently. |
 | Withhold contested answers | [Compare terms](https://github.com/thehumanworks/brain/pull/8), [check rival turns](https://github.com/thehumanworks/brain/pull/16) and [check sessions outside the first 64 hits](https://github.com/thehumanworks/brain/pull/26). | More reads on common queries. A 65th session can still be missed. A past reply can be outdated. |
 | Make context optional | [Wait for the first prompt](https://github.com/thehumanworks/brain/pull/9), [recheck on open](https://github.com/thehumanworks/brain/pull/13) and [quote the strongest passage](https://github.com/thehumanworks/brain/pull/17). | At most 512 bytes for a hint and 1,024 by default for the lookup. The agent makes a second call. |
 | Keep deliberate inspection cheap | [Read a bounded message window](https://github.com/thehumanworks/brain/pull/6), [check reader types](https://github.com/thehumanworks/brain/pull/22) and [read the relevant turns](https://github.com/thehumanworks/brain/pull/27). A single hit in 2,000 rows sent three rows to Python. | SQLite can still scan rows to locate boundaries. Widely spaced hits can span the whole session. |
@@ -95,13 +96,12 @@ and time to the first passing check alongside completion.
   replaces a one-off Pi workflow about uncommitted TUI changes. The
   [scroll tests](https://github.com/thehumanworks/brain/pull/28) wait for a rendered conversation.
 - **Keep the task journal separate.** Rebuilding a search index must never erase
-  a handoff. Back up both stores. [Private creation modes](https://github.com/thehumanworks/brain/pull/18)
+  a handoff. [Private creation modes](https://github.com/thehumanworks/brain/pull/18)
   protect new files on POSIX. Existing permissions stay unchanged.
 - **Keep Python and SQLite.** The failure cases were about scope, evidence and
-  transaction boundaries. The fixes need no new runtime dependency. The production
-  tree grew by about 690 lines overall, mainly in [task state](../src/brain/checkpoints.py) and
-  [selection](../src/brain/retrieval.py). The [contracts](contracts.md) make that
-  cost and the limits of each guarantee reviewable.
+  transaction boundaries. The fixes need no new runtime dependency. Most of the
+  added complexity sits in [task state](../src/brain/checkpoints.py), [selection](../src/brain/retrieval.py)
+  and updates. The [contracts](contracts.md) record the limits of each guarantee.
 
 ## What other tools taught me
 

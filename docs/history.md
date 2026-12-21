@@ -24,7 +24,7 @@ hidden by `--no-tools` remains visible at the anchor. Missing or foreign anchors
 fail without printing the transcript. For IDs shared by several agents use `--agent`.
 
 Search, list, show and stats use a read-only index connection. Run `brain index`
-once to create or upgrade the index. Add `--json` to search, list, show or brief.
+once to create an index. Add `--json` to search, list, show or brief.
 On search and list, `--here` limits results to the same [project](#briefs) as
 the current checkout. Leave it off for the full archive. `--project` is a literal
 substring filter useful for old paths.
@@ -175,10 +175,14 @@ rereads available files even if their size and timestamps are unchanged. Use it 
 a missed rewrite. Rechecks retain historical rows. A known gap still excludes
 that session from automatic recall.
 
-A deleted transcript leaves its indexed history behind. A new index can recover
-only files that remain. Keep the original index and separately back up the task journal.
-Format 1 upgrades reread available Pi replies to split their blocks. Format 3 marks
-interrupted batches. Format 4 requires evidence from original dialogue records.
-[Format 5](https://github.com/thehumanworks/brain/pull/25) also checks for previously
-missed requests and verifies the order of old records during a full reread.
+A deleted transcript leaves its indexed history behind. Rebuilding from scratch
+can recover only files that remain. Checkpoints live in a separate task journal.
+
+Before a format change Brain saves checked copies of the index and any journal in
+a private `<index>.v<old>-<suffix>/` directory alongside the index. Keep space
+for these copies and a full scan. The snapshots contain the same sensitive history.
+A failed backup leaves the old format in place. Each store has its own transaction.
+[Format 5](https://github.com/thehumanworks/brain/pull/25) keeps the original
+message IDs and text, then checks available transcripts for missed prompts and
+out-of-order replies. Only verified sessions can supply automatic replies.
 See [recovery](contracts.md#transcript-recovery) and [eligibility](contracts.md#dialogue-eligibility).

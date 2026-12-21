@@ -1,6 +1,6 @@
 # Installing Brain
 
-Use [the agent guide](../README.md) for the handoff workflow and upgrade order.
+Use [the agent guide](../README.md) for the handoff workflow.
 Choose [uv](#uv), [Nix](#nix) or [Home Manager](#background-indexing-with-home-manager).
 Then decide which [hooks](#first-prompt-hooks) to use.
 
@@ -18,6 +18,10 @@ uv tool install git+https://github.com/thehumanworks/brain
 
 If the command is missing, run `uv tool update-shell` and open a new shell.
 
+The terminal browser can offer `brain self-update` once a day. Set
+`BRAIN_NO_UPDATE_CHECK=1` to disable offers. Agent hooks, background scans and
+machine-readable commands never make this check.
+
 ### Run directly from GitHub with uvx
 
 ```sh
@@ -26,6 +30,7 @@ uvx --python 3.14 git+https://github.com/thehumanworks/brain index
 uvx git+https://github.com/thehumanworks/brain search rate limiting --here
 uvx git+https://github.com/thehumanworks/brain watch --interval 30
 uvx --refresh git+https://github.com/thehumanworks/brain --help
+uvx --isolated git+https://github.com/thehumanworks/brain self-update  # older uv tool installs
 uvx "git+https://github.com/thehumanworks/brain@<commit-or-tag>" --help
 ```
 
@@ -193,8 +198,9 @@ Home Manager user configuration. Replace any hand-written watcher. If you used
 | `programs.brain.environment` | `{}` | Environment variables for custom transcript paths or `BRAIN_DB`. |
 | `programs.brain.installHooks` | `false` | Run `brain install` for Claude Code, Codex and Pi at every switch. |
 
-Former `services.brain.*` names still work with a warning. Environment values
-are literal. Use absolute paths and keep secrets out of the Nix store.
+Existing per-agent options keep their selections. An explicit `installHooks = false;`
+disables the activation step. Former `services.brain.*` names still work with a warning.
+Use literal, absolute paths in `environment` and keep secrets out of the Nix store.
 
 The user service starts at login, scans immediately and polls without overlapping
 scans. It runs at low CPU and I/O priority and restarts after 30 seconds on exit.
@@ -262,9 +268,3 @@ Pi can use a declarative extension link. `installHooks` leaves this link alone.
 home.file.".pi/agent/extensions/brain-brief.ts".source =
   "${config.programs.brain.package}/share/brain/pi/brain-brief.ts";
 ```
-
-**Migrating from 0.2.0** • Replace `enableClaudeIntegration`, `enableCodexIntegration`
-and `enablePiIntegration` with `installHooks = true;`. Settings managed only by
-the old options disappear at the switch. Restore any Home Manager backups first.
-Run `brain install --check` to detect old store paths. A switch with `installHooks`
-or an explicit reinstallation refreshes those paths.

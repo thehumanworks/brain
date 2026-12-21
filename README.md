@@ -14,10 +14,8 @@ Hand off    →  save progress and evidence   →  compare changes on resume
 
 ## Start locally
 
-For an existing installation, read [the upgrade steps](#upgrading) first.
-
 ```sh
-uv tool install --editable .         # from a checkout, with Python 3.14+
+uv tool install git+https://github.com/thehumanworks/brain
 brain index                          # read available transcripts once
 brain install --check                # show integration status without changing settings
 ```
@@ -27,6 +25,11 @@ brain install --check                # show integration status without changing 
 To select individual parts, use `--service`, `--claude`, `--codex` or `--pi`.
 Review both hook commands in Codex with `/hooks`. If you use Home Manager,
 follow its [setup guide](docs/setup.md#background-indexing-with-home-manager).
+
+**Already installed?** Run `brain self-update` or accept the update offered in
+the terminal browser. Use `--check` for a preview or `--local` to stay offline.
+Brain updates unpinned uv and Nix profile installs from the official main branch.
+Pinned and declarative packages keep their own update policy.
 
 ## Pick up a task
 
@@ -83,8 +86,8 @@ brain checkpoint invoices --expect 1 --status done \
 
 The task journal sits beside the index (`index.db.tasks` by default, `.tasks` appended to
 the resolved `--db` or `BRAIN_DB`). It needs no index or repository writes. Both agents must
-use the same journal and project root on the same machine. Back it up separately. Rebuilding
-the index cannot recover checkpoints. Keep secrets out of both.
+use the same journal and project root on the same machine. Rebuilding the index
+cannot recover checkpoints. Keep secrets out of both.
 
 [State machine, invariants and checks](docs/contracts.md#task-checkpoints)
 
@@ -108,20 +111,6 @@ For a persistent agent instruction file, this is enough.
   Use `--expect` with the revision you read. On conflict, re-read and reconcile.
 ```
 
-## Upgrading
-
-1. If you used GitHub Copilot, run `brain uninstall --copilot` with the old binary
-   first. Alternatively remove only the Brain entry from `$COPILOT_HOME/hooks/brain.json`
-   (default `~/.copilot/hooks/brain.json`). Existing history remains available in
-   unfiltered search and `show`.
-2. Stop old writers. Back up the index and its separate task journal.
-   Upgrade the watcher and CLI together. Run `brain index` once. Checking the
-   available original transcripts can take longer on that first pass.
-   Older binaries cannot open the upgraded index.
-3. Restart the updated watcher. Refresh the hooks for the harnesses you use with
-   `brain install --claude --codex --pi` or your Home Manager configuration.
-   Confirm with `brain install --check` and review new Codex hooks in `/hooks`.
-
 ## What it reads
 
 | Agent | Transcripts | Moved with |
@@ -138,9 +127,10 @@ and can be rebuilt from the transcripts that remain on disk.
 ## How it keeps up
 
 `brain watch` polls for complete lines. Restarting resumes from committed offsets.
-Upgrades from format 2 or later preserve message IDs and text. Missing originals,
-mixed tool content and detected gaps can limit automatic recall while leaving
-history searchable. See [maintenance and recovery](docs/history.md#index-maintenance).
+The first writer to an older index takes a private snapshot of the index and
+any task journal before changing formats. Missing originals, mixed tool content
+and detected gaps can limit automatic recall while leaving history searchable.
+See [maintenance and recovery](docs/history.md#index-maintenance).
 
 ## Development
 
