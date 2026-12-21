@@ -89,7 +89,7 @@ def recent(db: sqlite3.Connection, path: str | Path, limit: int,
         # A title seen already is a rerun, such as a scheduled task's: only the latest counts.
         if (session.agent not in AGENTS or session.session_id in exclude
                 or (session.title and session.title in titles)
-                or bridged(db, session)):
+                or bridged(db, session.agent, session.session_id)):
             continue
         found = brief(db, session, root)
         if found.prompts and (found.outcome or found.files or found.commits):
@@ -98,12 +98,12 @@ def recent(db: sqlite3.Connection, path: str | Path, limit: int,
     return briefs
 
 
-def bridged(db: sqlite3.Connection, s: Session) -> bool:
-    """Whether `s` is Claude Code's copy of a Pi session: it called Pi's tools."""
-    return s.agent == "claude" and db.execute(
+def bridged(db: sqlite3.Connection, agent: str, session: str) -> bool:
+    """Whether this is Claude Code's copy of a Pi session: it called Pi's tools."""
+    return agent == "claude" and db.execute(
         "SELECT 1 FROM messages WHERE agent = 'claude' AND session_id = ? AND kind = 'tool_call' "
         "AND text LIKE ? ESCAPE '\\' LIMIT 1",
-        (s.session_id, BRIDGE_TOOL),
+        (session, BRIDGE_TOOL),
     ).fetchone() is not None
 
 
