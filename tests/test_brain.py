@@ -455,6 +455,7 @@ class BriefTest(Fixture):
         self.assertEqual(project_root(self.wt / "sub"), self.proj)
         self.assertEqual([b.session.session_id for b in self.recent(self.wt, limit=10)], ids)
         self.assertEqual(len(self.recent(limit=10, exclude=["s-old"])), 3)
+        self.assertEqual(self.recent(exclude=[None, "s-old"]), self.recent(exclude=["s-old"]))
 
     def test_brief_tells_what_was_asked_how_it_ended_and_what_changed(self):
         old, wt, api = (self.brain.brief(ref) for ref in ("s-old", "s-wt", self.codex_id))

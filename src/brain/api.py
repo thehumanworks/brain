@@ -2,7 +2,7 @@
 
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -62,7 +62,7 @@ class Brain:
         self.close()
 
     @contextmanager
-    def snapshot(self) -> Iterator[None]:
+    def snapshot(self) -> Generator[None]:
         """Read in one transaction, so a write in between can't make the parts disagree."""
         if self.db.in_transaction:
             yield
@@ -178,9 +178,9 @@ class Brain:
         subagents, Claude Code's copies of Pi sessions, reruns of a title already listed,
         sessions with nothing to report, the session this process runs in (as the agent's
         environment variables tell) and any session id in `exclude`."""
-        exclude = [*exclude, *briefmod.current_sessions()]
+        excluded = [*filter(None, exclude), *briefmod.current_sessions()]
         with self.snapshot():
-            return briefmod.recent(self.db, path, limit, exclude)
+            return briefmod.recent(self.db, path, limit, excluded)
 
     def locate(self, session: SessionRef) -> tuple[str, str]:
         if isinstance(session, str):

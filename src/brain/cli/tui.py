@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import unicodedata
 from bisect import bisect_right
+from collections.abc import Sequence
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -13,6 +14,7 @@ from prompt_toolkit.application import Application
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
@@ -86,7 +88,7 @@ class IndexReader:
 
     def results(self, text: str, limit: int, subagents: bool, *, agent: str | None = None,
                 project: str | None = None, since: int | None = None,
-                cancelled: threading.Event | None = None) -> tuple[list[Hit | Session], bool]:
+                cancelled: threading.Event | None = None) -> tuple[Sequence[Hit | Session], bool]:
         with self.open(cancelled) as index:
             if text.strip():
                 rows = index.search(text, agent=agent, project=project, since=since,
@@ -113,7 +115,7 @@ class Browser:
         self.agent = agent
         self.since = since
         self.subagents = subagents
-        self.rows: list[Hit | Session] = []
+        self.rows: Sequence[Hit | Session] = []
         self.selected = 0
         self.limit = RESULT_BATCH
         self.has_more = False
@@ -166,11 +168,11 @@ class Browser:
             return f" brain · {self.active.agent} · {title}"
         return f" brain · {agent} · {'Search results' if self.applied_text.strip() else 'Recent conversations'}"
 
-    def result_text(self) -> list[tuple[str, str]]:
+    def result_text(self) -> StyleAndTextTuples:
         if not self.rows:
             return [("", "\n  No matches. Change the search or filters." if self.applied_text.strip()
                      else "\n  No conversations. Run brain index, then press F5. Check filters too.")]
-        lines = []
+        lines: StyleAndTextTuples = []
         for i, row in enumerate(self.rows):
             style = "class:selected" if i == self.selected else ""
             title = one_line(row.title) or "Untitled conversation"
@@ -234,15 +236,15 @@ class Browser:
         old = identity(self.rows[self.selected]) if preserve and self.rows else None
         # Snapshot values before starting a worker; edits cannot change an in-flight query.
         text, limit, subagents = self.applied_text, self.limit, self.subagents
-        filters = {"agent": self.agent, "project": self.applied_project or None, "since": self.since}
+        agent, project, since = self.agent, self.applied_project or None, self.since
 
         def apply(result):
             self.rows, self.has_more = result
             self.selected = next((i for i, row in enumerate(self.rows) if identity(row) == old), 0)
             self.result_window.vertical_scroll = 0
 
-        self.request(lambda cancel: self.reader.results(text, limit, subagents, **filters,
-                                                       cancelled=cancel), apply)
+        self.request(lambda cancel: self.reader.results(text, limit, subagents, agent=agent,
+                                                       project=project, since=since, cancelled=cancel), apply)
 
     def submit(self) -> bool:
         self.active = None
