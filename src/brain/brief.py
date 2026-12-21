@@ -10,13 +10,12 @@ from collections import Counter
 from pathlib import Path
 
 from brain.models import Brief, Commit, Session
+from brain.project import checkout, project_cwds, project_root
 from brain.query import SESSION_COLUMNS
+from brain.sources import AGENTS
 
 # Where each agent tells the commands it runs which session they run in.
 SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID")
-
-# Scratch directories: a session there is never a project that has since moved.
-TEMP = ("/tmp/", "/private/", "/var/folders/")
 
 # User messages the agent wrote rather than the user: command output, notifications, context,
 # interruptions, a summary carried over from an earlier session, and slash commands like /model.
@@ -45,26 +44,6 @@ COMMIT_CALL = re.compile(r"git (?:-C \S+ )?commit\b(?:[^\n]*?-m ?(['\"])(.+?)(?<
                          r"<<-? ?['\"]?(\w+)['\"]?(?:\n|\\n)(.+?)(?=\n|\\n))")
 
 
-def checkout(path: str | Path) -> tuple[Path, Path]:
-    """The git checkout `path` is in and its main checkout (the same, unless it is a worktree);
-    outside git, `path` itself twice. The search stops below the home directory, which is no
-    project even when it holds a repository of dotfiles."""
-    path = Path(path).expanduser().resolve()
-    home = Path.home()
-    for d in (path, *path.parents):
-        if d != path and (d == home or d in home.parents):
-            break
-        git = d / ".git"
-        if git.is_dir():
-            return d, d
-        if git.is_file():
-            m = re.match(r"gitdir: (.+)", git.read_text(errors="replace").strip())
-            gitdir = (d / m.group(1)).resolve() if m else d
-            # A worktree's points into the main checkout's .git/worktrees; a submodule's doesn't.
-            return d, gitdir.parents[2] if gitdir.parent.name == "worktrees" else d
-    return path, path
-
-
 # Where a session leaves what the next one should know: a file a session, named for it.
 HANDOVERS = Path(".agents") / "brain"
 
@@ -76,34 +55,15 @@ def handovers(path: str | Path, exclude: list[str]) -> list[Path]:
     written = {}
     for top in dict.fromkeys(checkout(path)):
         try:
-            for file in (top / HANDOVERS).glob("*.md"):
-                if file.stem not in exclude and file.is_file():
-                    written[file] = file.stat().st_mtime
+            directory = top / HANDOVERS
+            if directory.resolve() != directory:
+                continue
+            for file in directory.glob("*.md"):
+                if file.stem not in exclude and not file.is_symlink() and file.is_file():
+                    written[file] = file.stat().st_mtime_ns
         except OSError:
             continue
-    return sorted(written, key=written.get, reverse=True)
-
-
-def project_cwds(db: sqlite3.Connection, here: Path, root: Path) -> list[str]:
-    """The working directories of the sessions in a project, from its checkout `here` and main
-    checkout `root`: the checkouts and what is below them, such as worktrees, and directories of
-    its name that no longer exist, which is where a project that moved used to be or a removed
-    worktree was. The home directory and above match only themselves."""
-    tops = {str(here), str(root)}
-    home = Path.home()
-    exact = root == home or root in home.parents
-    found = []
-    for (cwd,) in db.execute("SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL"):
-        if cwd in tops:
-            found.append(cwd)
-        elif exact:
-            continue
-        elif any(cwd.startswith(top + "/") for top in tops):
-            found.append(cwd)
-        elif (root.name in Path(cwd).parts and not cwd.startswith(TEMP)
-              and not os.path.isdir(cwd)):
-            found.append(cwd)
-    return found
+    return sorted(written, key=lambda p: (-written[p], str(p)))
 
 
 def current_sessions() -> list[str]:
@@ -114,20 +74,21 @@ def recent(db: sqlite3.Connection, path: str | Path, limit: int,
            exclude: list[str]) -> list[Brief]:
     """Briefs of the `limit` latest sessions in `path`'s project, other than `exclude`, Claude
     Code's copies of Pi sessions and sessions without a prompt."""
-    here, root = checkout(path)
-    cwds = project_cwds(db, here, root)
+    root = project_root(path)
+    cwds = project_cwds(db, root)
     rows = db.execute(
         f"""SELECT {SESSION_COLUMNS} FROM sessions s
             WHERE parent_id IS NULL AND cwd IN (SELECT value FROM json_each(?))
-            ORDER BY updated_at DESC""",
+            ORDER BY updated_at DESC, agent, session_id""",
         (json.dumps(cwds),),
     )
     briefs, titles = [], set()
-    for session in (Session(**dict(r)) for r in rows.fetchall()):
+    for session in (Session(**dict(r)) for r in rows):
         if len(briefs) >= limit:
             break
         # A title seen already is a rerun, such as a scheduled task's: only the latest counts.
-        if (session.session_id in exclude or (session.title and session.title in titles)
+        if (session.agent not in AGENTS or session.session_id in exclude
+                or (session.title and session.title in titles)
                 or bridged(db, session)):
             continue
         found = brief(db, session, root)

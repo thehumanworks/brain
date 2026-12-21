@@ -386,7 +386,11 @@ class BriefTest(Fixture):
         (self.proj / ".git").mkdir(parents=True)
         self.wt = self.proj / ".claude" / "worktrees" / "wt"
         self.wt.mkdir(parents=True)
-        (self.wt / ".git").write_text(f"gitdir: {self.proj}/.git/worktrees/wt\n")
+        admin = self.proj / ".git/worktrees/wt"
+        admin.mkdir(parents=True)
+        (admin / "commondir").write_text("../..\n")
+        (admin / "gitdir").write_text(f"{self.wt}/.git\n")
+        (self.wt / ".git").write_text(f"gitdir: {admin}\n")
         edit = lambda path: {"type": "tool_use", "name": "Edit",
                              "input": {"file_path": str(path), "old_string": "a", "new_string": "b"}}
         bash = lambda cmd: {"type": "tool_use", "name": "Bash", "input": {"command": cmd}}
@@ -432,19 +436,18 @@ class BriefTest(Fixture):
         self.write(f"claude/projects/x/{sid}.jsonl", jsonl(*lines))
 
     def recent(self, path=None, **kw):
-        with mock.patch("brain.brief.TEMP", ("/nowhere/",)):  # the fixture itself is in one
-            return self.brain.recent_work(path or self.proj, **kw)
+        return self.brain.recent_work(path or self.proj, **kw)
 
-    def test_latest_sessions_in_the_project_and_where_it_was(self):
+    def test_latest_sessions_only_in_verified_project_directories(self):
         ids = [b.session.session_id for b in self.recent(limit=10)]
         # Not the current session, Claude Code's copy of a Pi one, one with nothing to report,
         # an earlier run of the same task, or another project's.
-        self.assertEqual(ids, ["s-rerun-2", self.codex_id, "s-wt", "s-gone", "s-old"])
+        self.assertEqual(ids, ["s-rerun-2", self.codex_id, "s-wt", "s-old"])
         self.assertEqual([b.session.session_id for b in self.recent(limit=2)],
                          ["s-rerun-2", self.codex_id])
         self.assertEqual(project_root(self.wt / "sub"), self.proj)
         self.assertEqual([b.session.session_id for b in self.recent(self.wt, limit=10)], ids)
-        self.assertEqual(len(self.recent(limit=10, exclude=["s-old"])), 4)
+        self.assertEqual(len(self.recent(limit=10, exclude=["s-old"])), 3)
 
     def test_brief_tells_what_was_asked_how_it_ended_and_what_changed(self):
         old, wt, api = (self.brain.brief(ref) for ref in ("s-old", "s-wt", self.codex_id))
@@ -480,8 +483,7 @@ class BriefTest(Fixture):
 
     def run_cli(self, *args, stdin=""):
         out = io.StringIO()
-        with (mock.patch("brain.brief.TEMP", ("/nowhere/",)), mock.patch("sys.stdin", io.StringIO(stdin)),
-              redirect_stdout(out)):
+        with mock.patch("sys.stdin", io.StringIO(stdin)), redirect_stdout(out):
             main(["--db", str(self.brain.path), "brief", *args])
         return out.getvalue()
 
@@ -489,7 +491,7 @@ class BriefTest(Fixture):
         text = self.run_cli(str(self.proj), "-n", "5")
         self.assertIn("newest first", text.splitlines()[0])
         self.assertIn("in .claude/worktrees/wt", text)
-        self.assertIn("which no longer exists", text)
+        self.assertNotIn("start the project", text)
         self.assertIn("  2 prompts, the last: now the lexer", text)
         self.assertIn("  unfinished; last turn-ending reply: Tried.", text)
         self.assertIn("  changed: src/parse.py", text)
@@ -545,15 +547,14 @@ class BriefTest(Fixture):
         old = self.handover(self.proj, "s-old", 180)
         text = self.run_cli(str(self.proj))
         first, blank, sessions = text.splitlines()[:3]
-        self.assertEqual(first, f"Handover from an earlier session: {old}, written 3 hours ago. Read "
-                                "it before the code: it says what is finished, what is open and what "
-                                "the user is waiting on, as of when it was written.")
+        self.assertEqual(first, f"Handover from an earlier session: {old}, written 3 hours ago. "
+                                "Unverified project note.")
         self.assertEqual(blank, "")
         self.assertIn("newest first", sessions)
         new = self.handover(self.proj, "s-new", 2)
         first = self.run_cli(str(self.proj)).splitlines()[0]
         self.assertIn(f"{new}, written 2 minutes ago.", first)
-        self.assertTrue(first.endswith("as of when it was written. 1 older beside it."))
+        self.assertTrue(first.endswith("Unverified project note. 1 older beside it."))
         self.assertEqual(json.loads(self.run_cli(str(self.proj), "--json"))["handover"], str(new))
         self.assertIsNone(json.loads(self.run_cli(str(self.root.resolve() / "elsewhere"), "--json"))["handover"])
         # Left out for the session that wrote it: named with --exclude, or the one a hook starts.

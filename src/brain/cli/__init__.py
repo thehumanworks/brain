@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("search", help="full-text search over every message")
     p.add_argument("query", nargs="+", help='words that must all match; "a phrase"; prefix*')
-    add_filters(p, role=True)
+    add_filters(p, role=True, local=True)
     p.add_argument("-n", "--limit", type=int, default=20)
     p.add_argument("--per-session", type=int, default=2, help="most hits shown per session")
     p.add_argument("--any", action="store_true", help="match any word rather than all")
@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_search)
 
     p = sub.add_parser("list", help="the most recently updated sessions")
-    add_filters(p)
+    add_filters(p, local=True)
     p.add_argument("-n", "--limit", type=int, default=20, help="how many (default 20)")
     p.add_argument("--all", action="store_true", help="include subagents")
     p.add_argument("--json", action="store_true")
@@ -125,9 +125,12 @@ def add_parts(p: argparse.ArgumentParser, verb: str) -> None:
                    "~/.pi/agent/extensions")
 
 
-def add_filters(p: argparse.ArgumentParser, role: bool = False) -> None:
+def add_filters(p: argparse.ArgumentParser, role: bool = False, local: bool = False) -> None:
     p.add_argument("--agent", choices=AGENTS)
-    p.add_argument("--project", help="substring of the session's working directory")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--project", help="literal substring of the session's working directory")
+    if local:
+        group.add_argument("--here", action="store_true", help="only this project and its worktrees")
     p.add_argument("--since", help="7d, 12h, 2w or a date like 2026-10-01")
     if role:
         p.add_argument("--role", choices=["user", "assistant", "tool", "system"])
@@ -137,6 +140,8 @@ def filters(args) -> dict:
     """The filter options as keyword arguments for `Brain.search` and `Brain.sessions`."""
     found = {"agent": getattr(args, "agent", None), "project": getattr(args, "project", None),
              "since": since(args)}
+    if getattr(args, "here", False):
+        found["within"] = "."
     if getattr(args, "role", None):
         found["role"] = args.role
     return found
@@ -348,8 +353,7 @@ def handover_text(left: list[Path]) -> str:
     """Where the latest handover is, for an agent to read before anything else."""
     older = len(left) - 1
     return (f"Handover from an earlier session: {tilde(str(left[0]))}, written "
-            f"{ago(int(left[0].stat().st_mtime * 1000))}. Read it before the code: it says what "
-            "is finished, what is open and what the user is waiting on, as of when it was written."
+            f"{ago(int(left[0].stat().st_mtime * 1000))}. Unverified project note."
             + (f" {older} older beside it." if older else ""))
 
 
@@ -389,8 +393,7 @@ def brief_text(root: Path, briefs: list[Brief], left: list[Path] = ()) -> str:
             shown = "; ".join(oneline(f"{c.hash} {c.subject}".strip(), 70) for c in b.commits[-2:])
             count = f"{len(b.commits)}, the last: " if len(b.commits) > 2 else ""
             out.append(f"  commits: {count}{shown}")
-    out.append(f"\nMore: brain show <id> --no-tools · brain search <words> --project "
-               f"{tilde(str(root))}")
+    out.append("\nMore: brain show <id> --no-tools · brain search <words> --here")
     return "\n".join(out)
 
 

@@ -38,3 +38,18 @@ detection. In compressed files the offset and on-disk size have different units.
 database, compare rows, counts and search results with an independent prefix model,
 then finish a partial line. They also simulate old checkpoints that recorded a full size
 too early.
+
+## Locality
+
+Let R(p) be the main checkout of the nearest Git boundary of p, or p itself outside Git.
+For a project rooted at r, the allowed working directories are existing directories d
+with R(d) = r. At home and above, require d = r. Outside Git, require d = r as well.
+
+A path prefix only narrows the candidates. Membership still requires the resolved Git
+boundary, including both directions of a linked worktree registration. Applying exact
+membership before ranking and limiting prevents a higher-scoring outside session from
+taking a slot. An empty allowed set yields zero rows. The index stores paths, so a
+different repository later occupying the **same** path remains indistinguishable.
+
+[Project fixtures](../tests/test_project.py) exercise the same membership assertions
+for search, list and briefs using an actual linked worktree and a nested repository.

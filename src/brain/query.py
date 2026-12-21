@@ -1,5 +1,6 @@
 """Reading the index: ranked search, session listing and session replay."""
 
+import json
 import re
 import sqlite3
 import time
@@ -32,20 +33,26 @@ class Filters:
     project: str | None = None  # substring of the session's working directory
     since: int | None = None  # unix ms
     role: str | None = None
+    cwds: list[str] | None = None  # None is unscoped, [] must match nothing
 
-    def sql(self, alias_m: str = "m", alias_s: str = "s") -> tuple[str, dict]:
+    def sql(self, *, sessions: bool = False) -> tuple[str, dict]:
         where, params = [], {}
+        source = "s" if sessions else "m"
         if self.agent:
-            where.append(f"{alias_m}.agent = :agent")
+            where.append(f"{source}.agent = :agent")
             params["agent"] = self.agent
         if self.project:
-            where.append(f"{alias_s}.cwd LIKE :project")
-            params["project"] = f"%{self.project}%"
+            where.append("instr(lower(s.cwd), lower(:project))")
+            params["project"] = self.project
+        if self.cwds is not None:
+            where.append("s.cwd IN (SELECT value FROM json_each(:cwds))")
+            params["cwds"] = json.dumps(self.cwds)
         if self.since:
-            where.append(f"{alias_m}.ts >= :since")
+            time_column = "updated_at" if sessions else "ts"
+            where.append(f"{source}.{time_column} >= :since")
             params["since"] = self.since
-        if self.role:
-            where.append(f"{alias_m}.role = :role")
+        if self.role and not sessions:
+            where.append(f"{source}.role = :role")
             params["role"] = self.role
         return "".join(f" AND {w}" for w in where), params
 
@@ -116,19 +123,12 @@ def search(db: sqlite3.Connection, query: str, filters: Filters, limit: int = 20
 def sessions(db: sqlite3.Connection, filters: Filters, limit: int = 20,
              subagents: bool = False) -> list[Session]:
     """The `limit` most recently updated sessions, without subagents unless asked for."""
-    where, params = [] if subagents else ["parent_id IS NULL"], {}
-    if filters.agent:
-        where.append("agent = :agent")
-        params["agent"] = filters.agent
-    if filters.project:
-        where.append("cwd LIKE :project")
-        params["project"] = f"%{filters.project}%"
-    if filters.since:
-        where.append("updated_at >= :since")
-        params["since"] = filters.since
-    sql_where = ("WHERE " + " AND ".join(where)) if where else ""
+    where, params = filters.sql(sessions=True)
+    if not subagents:
+        where += " AND parent_id IS NULL"
     return [Session(**dict(r)) for r in db.execute(
-        f"SELECT {SESSION_COLUMNS} FROM sessions s {sql_where} ORDER BY updated_at DESC LIMIT :limit",
+        f"SELECT {SESSION_COLUMNS} FROM sessions s WHERE 1 {where} "
+        "ORDER BY updated_at DESC, agent, session_id LIMIT :limit",
         {**params, "limit": limit},
     )]
 
