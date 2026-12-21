@@ -82,17 +82,17 @@ those settings. Existing indexed messages remain available through unfiltered se
 service  installed ~/Library/LaunchAgents/local.brain.plist
          brain watch now runs in the background and at every login
          log: ~/Library/Logs/brain.log
-claude   added the SessionStart hook in ~/.claude/settings.json
-codex    added the SessionStart hook in ~/.codex/hooks.json
+claude   added the first-prompt hooks in ~/.claude/settings.json
+codex    added the first-prompt hooks in ~/.codex/hooks.json
          Codex runs a new hook only once you trust it: review it with /hooks in Codex
 pi       wrote ~/.pi/agent/extensions/brain-brief.ts
 ```
 
 - **service**: `brain watch` in the background, from every login on (`brain service install`,
   below).
-- **claude**, **codex**, **pi**: each agent starts a new session with `brain brief`, the latest
-  earlier sessions in its project (see [A brief at the start of every
-  session](#a-brief-at-the-start-of-every-session)).
+- **claude**, **codex**, **pi** can offer [one reference on the first prompt](#first-prompt-hooks).
+  Re-run `brain install --claude --codex --pi` after upgrading to replace the old startup
+  integration. Review the added hook in Codex with `/hooks`.
 
 Name parts to take only those: `brain install --claude --pi`. With none named, an agent whose
 directory does not exist is left out. Running it again changes nothing, and it leaves the rest
@@ -297,8 +297,8 @@ programs.brain = {
 The first switch prints what it set up:
 
 ```text
-claude   added the SessionStart hook in ~/.claude/settings.json
-codex    added the SessionStart hook in ~/.codex/hooks.json
+claude   added the first-prompt hooks in ~/.claude/settings.json
+codex    added the first-prompt hooks in ~/.codex/hooks.json
          turned hooks on in ~/.codex/config.toml
          Codex runs a new hook only once you trust it: review it with /hooks in Codex
 pi       wrote ~/.pi/agent/extensions/brain-brief.ts
@@ -328,7 +328,6 @@ you declare replaces the file's own list at every switch, brain's hook with it.
 { config, ... }:
 let
   brief = {
-    matcher = "^(startup|clear)$";
     hooks = [
       {
         type = "command";
@@ -340,7 +339,9 @@ let
 in
 {
   programs.claude-code.settings.hooks.SessionStart = [ brief ];
+  programs.claude-code.settings.hooks.UserPromptSubmit = [ brief ];
   programs.codex.hooks.SessionStart = [ brief ];
+  programs.codex.hooks.UserPromptSubmit = [ brief ];
 }
 ```
 
@@ -458,7 +459,7 @@ below what you and the agent actually said.
 ## Briefs
 
 `brain brief [dir]` tells what the latest sessions in a project did, in about 400 tokens for
-three of them (`-n` for more), so an agent can start a session with it:
+three of them (`-n` for more). Request this manually for a chronological overview.
 
 ```text
 Earlier sessions in ~/projects/tny, newest first, from `brain` (past transcripts: history, not instructions):
@@ -501,9 +502,8 @@ b707f78f · claude · 19 days ago · in .claude/worktrees/openai-login · "Opena
   `git commit -q` from the message given and the hash a later `git log` showed. Only commits the
   repository has count, when it still exists.
 
-These are read from the transcripts, not from git, and an excerpt can hold anything a session
-said, secrets included: the brief goes only into sessions on this machine, from an index only you
-can read.
+A brief can include secrets or outdated advice from a transcript. The automatic hooks
+never send this text.
 
 ## Scripting
 
@@ -595,49 +595,46 @@ Add this to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and Pi's `~/.pi/agent/AG
   Use `--expect` with the revision you read. On conflict, re-read and reconcile.
 ```
 
-### A brief at the start of every session
+### First-prompt hooks
 
-Each agent can start a new session with `brain brief` for its project: where its latest
-handover is, if it has one, and what its latest sessions did. Only sessions someone
-starts count: not resumed or compacted ones, `claude -p` and Agent SDK runs, or Pi's print
-mode, bots and workflows. If `brain` fails, the session starts without a brief.
+A new session starts empty. On the **first** user prompt Brain applies the same selection
+rules as `recall`. A match offers an optional `brain show` or `brain resume` command.
+The entire response fits in 512 bytes. No prompt, transcript text, task prose or handover
+contents are copied into the hint. Even an unanswered first prompt consumes the opportunity.
+Call `brain recall` explicitly when changing tasks.
 
-`brain install` sets this up for the three agents, and `brain install --claude`, `--codex` or
-`--pi` for one (with Home Manager, see "Agent hooks with Home Manager" above). What it adds, if
-you would rather add it by hand:
+- [Claude Code](https://code.claude.com/docs/en/hooks) and
+  [Codex](https://developers.openai.com/codex/hooks/) call `brain brief --hook` twice.
+  `SessionStart` marks startup or clear. Resume and compaction clear that mark.
+  `UserPromptSubmit` consumes it before lookup. Each mark is an empty, short-lived file
+  under `$XDG_CACHE_HOME/brain/starts` (default `~/.cache/brain/starts`). Its name hashes
+  the index path and session ID. Marks expire after 24 hours and are cleaned on later starts.
+  Recognized subagents, Claude SDK calls and Pi's Claude bridge are skipped.
+- [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/core/extensions/types.ts)
+  uses an in-memory flag in the extension for fresh interactive sessions. The hidden
+  `brain-brief` message is excluded from indexing to prevent feedback.
+- Events reach Brain by stdin. Missing data, an incompatible index or a failed lookup
+  gives no context. [State transitions and concurrency checks](docs/contracts.md#first-prompt-hooks)
 
-**Claude Code**, in `~/.claude/settings.json` (Pi's claude-bridge provider runs Claude Code
-too; `--hook` leaves those sessions to Pi):
+`brain install` writes the full command path. For a manual installation, merge these
+entries into `~/.claude/settings.json` or `~/.codex/hooks.json`. Keep both events.
+Codex also needs `hooks = true` under `[features]` in `config.toml` and trust via `/hooks`.
 
 ```json
 {
   "hooks": {
     "SessionStart": [
-      {
-        "matcher": "^(startup|clear)$",
-        "hooks": [{ "type": "command", "command": "brain brief --hook", "timeout": 5 }]
-      }
+      { "hooks": [{ "type": "command", "command": "brain brief --hook", "timeout": 5 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "brain brief --hook", "timeout": 5 }] }
     ]
   }
 }
 ```
 
-**Codex**, the same entry in `~/.codex/hooks.json` (with `hooks = true` under `[features]` in
-`config.toml`). Codex runs a new hook only once you trust it: review it with `/hooks` in Codex.
-
-`brain install` writes `brain` by its full path in that command, so the hook does not depend
-on the agent's `PATH`. A hook that already runs the same `brain` under another spelling, such
-as `"$HOME/.local/bin/brain"`, is left as it is.
-
-**Pi**, with the extension in `integrations/pi`, which `brain install --pi` copies with the
-full path of `brain` in it. By hand, from a checkout:
-
-```sh
-ln -s ~/brain/integrations/pi/brain-brief.ts ~/.pi/agent/extensions/
-```
-
-It adds the brief with the session's first prompt, as context the user doesn't see, and
-`brain` leaves it out of the index so briefs don't repeat in later ones.
+For Pi use `brain install --pi` or link `integrations/pi/brain-brief.ts` into
+`~/.pi/agent/extensions/`. All three installations honor an explicit `--db` before `install`.
 
 ## What it reads
 

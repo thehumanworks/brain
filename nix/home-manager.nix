@@ -151,8 +151,8 @@ in
       example = true;
       description = ''
         Whether to run `brain install` at every switch for Claude Code, Codex and Pi: each one
-        Home Manager configures, and each whose directory exists. It adds brain's SessionStart
-        hook to the agent's own settings, or Pi's extension, and changes nothing else in them;
+        Home Manager configures, and each whose directory exists. It adds brain's first-prompt
+        hooks to the agent's own settings, or Pi's extension, and changes nothing else in them;
         it prints only what it changed. The hooks name the profile's `brain`, so they stay as
         they are across updates, and so does Codex's trust in its hook.
 
@@ -181,7 +181,7 @@ in
 
     # After Home Manager has linked its files, put `brain` in the profile and merged its own
     # declarations into the agents' mutable settings, which would otherwise replace the
-    # SessionStart list that holds brain's hook. Entries named here that are not there are left
+    # lists that hold brain's hooks. Entries named here that are not there are left
     # out of the order.
     home.activation.brainHooks = lib.mkIf cfg.installHooks (
       lib.hm.dag.entryAfter [

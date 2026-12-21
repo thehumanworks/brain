@@ -318,8 +318,8 @@ pkgs.runCommand "brain-home-manager-check" { } ''
 
   source ./hooks.sh > first.txt 2>&1
   cat first.txt
-  grep -Fx 'claude   added the SessionStart hook in ~/.claude/settings.json' first.txt
-  grep -Fx 'codex    added the SessionStart hook in ~/.codex/hooks.json' first.txt
+  grep -Fx 'claude   added the first-prompt hooks in ~/.claude/settings.json' first.txt
+  grep -Fx 'codex    added the first-prompt hooks in ~/.codex/hooks.json' first.txt
   if grep '^pi ' first.txt; then exit 1; fi
   test -L "$HOME/.pi/agent/extensions/brain-brief.ts"
   grep -F "\"$profile/brain brief --hook\"" "$HOME/.claude/settings.json"

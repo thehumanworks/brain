@@ -498,9 +498,8 @@ class BriefTest(Fixture):
         self.assertIn("  commits: abc1234 Add the parser", text)
         event = {"session_id": "s-rerun-2", "cwd": str(self.proj), "source": "startup"}
         hook = self.run_cli("--hook", stdin=json.dumps(event))
-        # The session starting is left out, so the run of its task before it is the latest.
-        self.assertNotIn("Still fine.", hook)
-        self.assertIn("  outcome: Fine.", hook)
+        # A legacy event without a task must not emit a chronological brief.
+        self.assertEqual(hook, "")
         self.assertEqual(self.run_cli("--hook", stdin=json.dumps({**event, "source": "resume"})), "")
         self.assertEqual(self.run_cli("--hook", stdin="not json"), "")
         for skipped in ({"agent_id": "child"}, {"sessionId": "retired"}):
@@ -557,12 +556,11 @@ class BriefTest(Fixture):
         self.assertTrue(first.endswith("Unverified project note. 1 older beside it."))
         self.assertEqual(json.loads(self.run_cli(str(self.proj), "--json"))["handover"], str(new))
         self.assertIsNone(json.loads(self.run_cli(str(self.root.resolve() / "elsewhere"), "--json"))["handover"])
-        # Left out for the session that wrote it: named with --exclude, or the one a hook starts.
+        # Manual briefs can name a handover. Automatic output must not include paths.
         self.assertIn(f"{old}, written", self.run_cli(str(self.proj), "--exclude", "s-new").splitlines()[0])
         event = {"session_id": "s-new", "cwd": str(self.wt), "source": "startup"}
         hook = self.run_cli("--hook", stdin=json.dumps(event))
-        self.assertIn(f"{old}, written", hook.splitlines()[0])
-        self.assertIn("newest first", hook.splitlines()[2])
+        self.assertEqual(hook, "")
         self.assertEqual(self.run_cli("--hook", stdin=json.dumps({**event, "source": "resume"})), "")
 
     def test_a_handover_is_named_where_there_is_nothing_else_to_tell(self):
@@ -581,7 +579,7 @@ class BriefTest(Fixture):
             with mock.patch("sys.stdin", io.StringIO(stdin)), redirect_stdout(out), \
                     redirect_stderr(io.StringIO()) as err:
                 main(["--db", str(missing), *argv])
-            self.assertTrue(out.getvalue().startswith(line), argv)
+            self.assertEqual(out.getvalue().startswith(line), "--hook" not in argv)
             self.assertEqual("no index at" in err.getvalue(), "--hook" not in argv)
         self.assertFalse(missing.exists())
 
