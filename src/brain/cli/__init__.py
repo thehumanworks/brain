@@ -31,6 +31,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.set_defaults(func=cmd_tui)
     recall.register(sub)
 
+    p = sub.add_parser("self-update", help="update this installation and migrate local history")
+    p.add_argument("--check", action="store_true", help="report available updates without applying them")
+    p.add_argument("--local", action="store_true", help="use the installed program without network access")
+    p.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_update)
+
     p = sub.add_parser("checkpoint", help="save the next revision of a project task")
     p.add_argument("task", help="stable task id, e.g. invoice-retries")
     p.add_argument("--path", default=".", help="directory in the project (default: here)")
@@ -266,12 +272,22 @@ def cmd_resume(args) -> None:
     print("  " + " · ".join(filter(None, (c.source, c.head and c.head[:12], ago(c.recorded_at)))))
 
 
+def cmd_update(args) -> None:
+    from brain.cli.update import run
+
+    run(args)
+
+
 def cmd_tui(args) -> None:
     # Keep the terminal library out of the startup path for agent/headless commands.
     from brain.cli.tui import run
+    from brain.cli.update import offer
 
-    run(args.db or default_path(), text=" ".join(getattr(args, "query", [])),
-        **filters(args), subagents=getattr(args, "all", False))
+    options = filters(args)
+    path = args.db or default_path()
+    offer(path)
+    run(path, text=" ".join(getattr(args, "query", [])),
+        **options, subagents=getattr(args, "all", False))
 
 
 def cmd_index(args) -> None:

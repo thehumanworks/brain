@@ -74,7 +74,19 @@ def default_path() -> Path:
     return data / "brain" / "index.db"
 
 
-def _prepare(db: sqlite3.Connection, path: Path) -> None:
+def index_format(path: str | Path | None = None) -> int | None:
+    """Read an existing index's format, including newer versions, without migrating it."""
+    file = (Path(path) if path is not None else default_path()).resolve()
+    try:
+        if file.stat().st_size == 0:
+            return None
+    except FileNotFoundError:
+        return None
+    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        return _format(db, file) or None
+
+
+def _format(db: sqlite3.Connection, path: Path) -> int:
     # Reject unrelated databases, including Brain's task journal, before
     # changing journal mode or treating user_version = 0 as a new index.
     db.execute("BEGIN")  # another creator cannot appear between these two reads
@@ -82,13 +94,19 @@ def _prepare(db: sqlite3.Connection, path: Path) -> None:
     tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
     db.execute("ROLLBACK")
     if not version and not tables:
-        db.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
-        return
-    if not 1 <= version <= VERSION:
+        return 0
+    if version <= 0 or not {"sessions", "messages", "messages_fts", "checkpoints"} <= tables:
+        raise IndexFormatError(f"{path} is not a supported Brain index (format {version})")
+    return version
+
+
+def _prepare(db: sqlite3.Connection, path: Path) -> None:
+    version = _format(db, path)
+    if version > VERSION:
         raise IndexFormatError(f"{path} has index format {version}, this Brain expects {VERSION}")
-    if not {"sessions", "messages", "messages_fts", "checkpoints"} <= tables:
-        raise IndexFormatError(f"{path} is not a supported Brain index")
-    if version < VERSION:
+    if not version:
+        db.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
+    elif version < VERSION:
         upgrade(db, path)
 
 

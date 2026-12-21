@@ -4,6 +4,47 @@ Run `uv run --locked --extra test python -m unittest discover -s tests`.
 The arguments below explain the properties being checked. Generated cases exercise the
 implementation. They do not constitute a proof over all inputs.
 
+## Self-update
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inspect
+    Inspect --> [*]: check only or decline
+    Inspect --> Lock: self-update or accept
+    Lock --> Pause: active owned watcher
+    Lock --> Apply: no active owned watcher
+    Pause --> Apply
+    Apply --> Scan: installed revision verified or software unchanged
+    Apply --> Release: manager failed
+    Scan --> Release: completed or failed
+    Release --> [*]: restore prior watcher state
+```
+
+The terminal browser can offer an update once per day. The check reads the
+revision of the public `main` branch via Git for eligible installations.
+`BRAIN_NO_UPDATE_CHECK=1` disables offers. No prompt text, history, local
+paths or database contents are sent for the check. Agent hooks never enter
+this path. Explicit `brain self-update --check` stops before the lock.
+
+**Guards** • An application change requires explicit consent and an unpinned
+Brain source. Use the [uv tool receipt](https://docs.astral.sh/uv/concepts/tools/)
+or matching [Nix profile](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-profile-upgrade).
+Checkouts must be clean and fast-forwardable on the official main branch.
+Pinned or externally managed packages stay with their owner. Compare commits
+even when the Python package version is unchanged.
+
+**Argument** • The update lock excludes a second updater in this user cache.
+The only paths to a scan are local execution or successful package replacement
+followed by a matching installed revision. After replacement the installed
+executable performs the migration. A failed manager call cannot dispatch
+this scan. The service cleanup runs on success, exceptions and cancellation.
+It reuses the original configuration. A stopped watcher is never started.
+
+The manager and SQLite have separate transactions. A failed scan can leave
+new software installed. A hard process kill can interrupt service restoration.
+An independent foreground watcher or a declarative service stays under its
+owner's control. [Update tests](../tests/test_update.py) verify the boundaries.
+
 ## Automatic format changes
 
 Let M be all original message IDs, keys, timestamps, roles, kinds and text,

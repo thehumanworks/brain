@@ -4,10 +4,14 @@ service on Linux and WSL. Both run as you, restart it if it stops, and keep it a
 import os
 import platform
 import plistlib
+import shlex
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
+
+from brain import BrainError
 
 LABEL = "local.brain"
 UNIT = "brain.service"
@@ -66,6 +70,61 @@ def installed_path() -> Path | None:
     """The file that makes the service run from login on, if it is there."""
     path = {"Darwin": plist_path, "Linux": unit_path}.get(platform.system())
     return path() if path and path().exists() else None
+
+
+def watcher(program: Path) -> dict[str, str] | None:
+    """Recognize only this command's existing watcher. Keep its paths and settings."""
+    path = installed_path()
+    if path is None or path.is_symlink():
+        return None
+    if path == plist_path():
+        data = plistlib.loads(path.read_bytes())
+        args = data.get("ProgramArguments", [])
+        env = data.get("EnvironmentVariables", {})
+    else:
+        args, env = [], {}
+        for line in path.read_text().splitlines():
+            if line.startswith("ExecStart="):
+                args = shlex.split(line[10:].replace("%%", "%").replace("$$", "$"))
+            if line.startswith("Environment="):
+                for pair in shlex.split(line[12:].replace("%%", "%")):
+                    name, _, value = pair.partition("=")
+                    env[name] = value
+    if not args or Path(args[0]).resolve() != program.resolve():
+        return None
+    if len(args) == 4 and args[1] == "--db" and args[3] == "watch":
+        env["BRAIN_DB"] = args[2]
+    elif args[1:] != ["watch"]:
+        return None
+    return {k: env[k] for k in PASSED_ENV if env.get(k)}
+
+
+@contextmanager
+def paused():
+    """Resume an active watcher even if updating fails. Never enable a stopped one."""
+    if platform.system() == "Darwin":
+        if not launchd_loaded():
+            yield
+            return
+        launchd_unload()
+        if launchd_loaded():
+            raise BrainError("Could not pause the Brain watcher")
+        try:
+            yield
+        finally:
+            run("launchctl", "bootstrap", domain(), str(plist_path()))
+    else:
+        status = systemctl("is-active", UNIT, check=False)
+        if status.stdout.strip() in ("inactive", "failed", "unknown"):
+            yield
+            return
+        if status.stdout.strip() not in ("active", "activating", "reloading"):
+            raise BrainError(status.stderr.strip() or "Cannot determine the Brain watcher's state")
+        systemctl("stop", UNIT)
+        try:
+            yield
+        finally:
+            systemctl("start", UNIT)
 
 
 def unsupported(*_) -> None:
