@@ -285,7 +285,7 @@ class BrainTest(Fixture):
             upgraded.index()
             rows = [tuple(r) for r in upgraded.db.execute(
                 "SELECT session_id, kind FROM messages ORDER BY session_id, id")]
-            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertEqual(rows, [("p1", "thinking"), ("p1", "text"), ("p1", "tool_call"),
                                 ("p2", "thinking")])
 

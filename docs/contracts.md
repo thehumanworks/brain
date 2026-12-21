@@ -46,6 +46,21 @@ encoded in UTF-8. A torn line still waits. A storage fault still aborts the tran
 [Record tests](../tests/test_records.py) generate nested JSON shapes, exercise compressed
 offsets and force a failed SQLite insert.
 
+**Replay order** • Let K be the existing keys in ID order and P the keys of
+a full reread, in order of first occurrence. For automatic recall require K
+to be a prefix of P. At position i in K, a lower rank is a duplicate, rank i
+extends the verified prefix, and a higher or unseen rank proves a mismatch.
+EOF before all of K also fails. Until K is verified or a gap committed, a
+restart begins at zero. This prevents an interrupted reread from forgetting
+the comparison. Once verified, new keys can only append. Generated tests
+compare interrupted replays with the prefix relation, including duplicates,
+insertions, reorderings and truncations.
+
+Full rereads hold one rank per old key in the current session. Incremental
+appends skip this step. Each complete JSON line is decoded before dispatch.
+An escaped type is valid. A broken line or unreadable user turn marks a gap.
+Recognized empty tool receipts do not start a turn.
+
 ## Locality
 
 Let R(p) be the main checkout of the nearest Git boundary of p, or p itself outside Git.
@@ -131,7 +146,7 @@ commentary and aborted Pi replies also stay searchable.
 | --- | --- | --- |
 | Unknown or scanning | Initial migration or intermediate commit | No |
 | Complete | End of file without a detected gap | Only checked dialogue |
-| Gap | A detected malformed record in any committed batch | Never in this index |
+| Gap | A detected malformed record or an incompatible replay order | Never in this index |
 
 The writer commits classifications, scan state and offsets together. Once a gap is
 recorded, later batches preserve it. Only complete sessions enter the candidate set.
@@ -143,6 +158,11 @@ Format 4 discards only scan offsets when upgrading from 2 or 3. It replays avail
 sources into the same unique message keys and updates eligibility separately from
 insertion. [Migration tests](../tests/test_dialogue.py) compare every original ID, key
 and text, including absent transcripts, and check that replay leaves the journal alone.
+
+Format 5 also requires a fresh pass over format 4 sessions. Older scans could
+silently skip a turn before decoding its JSON. The upgrade preserves earlier
+gaps and resets eligible sessions to unknown. The reader withholds automatic
+transcript replies on older formats. Manual history stays available.
 
 ## Task recall
 

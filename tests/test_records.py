@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from hypothesis import given, settings, strategies as st
 
-from brain import indexer
+from brain import indexer, recall
 from test_brain import Fixture, claude, codex, jsonl
 
 
@@ -20,6 +20,65 @@ def pi_message(id, content):
 
 
 class RecordTest(Fixture):
+    def test_unreadable_user_turn_never_borrows_the_previous_prompt(self):
+        cwd = str(self.root.resolve())
+        self.write(CLAUDE, jsonl(claude("u", "user", "invoice webhooks", cwd=cwd),
+                                 claude("v", "user", [], cwd=cwd),
+                                 claude("a", "assistant", "Use navy on white.", cwd=cwd)))
+        self.write(CODEX, jsonl({"type": "session_meta", "payload": {"cwd": cwd}},
+                                codex("message", role="user", content="delayed retries"),
+                                codex("message", role="user", content=[{"type": "unknown"}]),
+                                codex("message", role="assistant", content="Add a footer to the page.")))
+        self.write(PI, jsonl({"type": "session", "cwd": cwd},
+                             {"type": "message", "message": {"role": "user", "content": "tenant header"}},
+                             {"type": "message", "message": {"role": "user", "content": None}},
+                             pi_message("answer", "Keep the first column.")))
+        self.assertEqual(len(self.brain.index().errors), 3)
+        for query in ("invoice webhooks", "delayed retries", "tenant header"):
+            self.assertTrue(self.hits(query))
+            self.assertIsNone(recall(query, path=cwd, db=self.brain.path))
+
+    def test_empty_claude_tool_receipt_is_not_a_lost_request(self):
+        cwd = str(self.root.resolve())
+        self.write(CLAUDE, jsonl(
+            claude("u", "user", "invoice webhooks", cwd=cwd),
+            claude("t", "assistant", [{"type": "tool_use", "name": "Bash", "input": {}}], cwd=cwd),
+            claude("r", "user", [{"type": "tool_result", "content": ""}], cwd=cwd),
+            claude("a", "assistant", "Store the delivery ID.", cwd=cwd)))
+        self.assertEqual(self.brain.index().errors, [])
+        self.assertEqual(recall("invoice webhooks", path=cwd, db=self.brain.path).text, "Store the delivery ID.")
+
+    def test_broken_lines_without_a_type_block_automatic_pairing(self):
+        cwd = str(self.root.resolve())
+        self.write(CLAUDE, jsonl(claude("u", "user", "invoice webhooks", cwd=cwd))
+                   + b'{"truncated"\n' + jsonl(claude("a", "assistant", "Use navy on white.", cwd=cwd)))
+        self.write(CODEX + ".zst", zstd.compress(jsonl(
+            {"type": "session_meta", "payload": {"cwd": cwd}},
+            codex("message", role="user", content="delayed retries"))
+            + b'broken\n' + jsonl(codex("message", role="assistant", content="Add a footer to the page."))))
+        result = self.brain.index()
+        self.assertEqual((len(result.errors), result.messages), (2, 4))
+        for query in ("invoice webhooks", "delayed retries"):
+            self.assertTrue(self.hits(query))
+            self.assertIsNone(recall(query, path=cwd, db=self.brain.path))
+
+    def test_json_escapes_in_type_names_preserve_turn_boundaries(self):
+        cwd = str(self.root.resolve())
+        self.write(CLAUDE, jsonl(claude("u", "user", "invoice webhooks", cwd=cwd))
+                   + jsonl(claude("v", "user", "page colour", cwd=cwd)).replace(b'"user"', br'"\u0075ser"')
+                   + jsonl(claude("a", "assistant", "Use navy on white.", cwd=cwd)))
+        self.write(CODEX, jsonl({"type": "session_meta", "payload": {"cwd": cwd}},
+                                {"type": "unrelated", "payload": "unused"},
+                                codex("message", role="user", content="delayed retries"))
+                   + jsonl(codex("message", role="user", content="page layout")).replace(
+                       b'"response_item"', br'"\u0072esponse_item"')
+                   + jsonl(codex("message", role="assistant", content="Add a footer to the page.")))
+        self.assertEqual(self.brain.index().errors, [])
+        for query in ("invoice webhooks", "delayed retries"):
+            self.assertIsNone(recall(query, path=cwd, db=self.brain.path))
+        for query, sid in (("page colour", "a"), ("page layout", "b")):
+            self.assertEqual(recall(query, path=cwd, db=self.brain.path).session_id, sid)
+
     def test_bad_payload_cannot_hide_later_replies_or_leak_into_diagnostics(self):
         first = jsonl(codex("message", role="user", content="Which retry?"))
         bad = jsonl({"type": "response_item", "payload": ["private"]},

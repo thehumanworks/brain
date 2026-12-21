@@ -8,8 +8,8 @@ from brain.errors import IndexFormatError
 from brain.sources import pi_paths
 
 # 2 split Pi replies into blocks. 3 reserves size = -1 for unfinished scans.
-# 4 tracks whether original records support use as dialogue.
-VERSION = 4
+# 4 tracks dialogue eligibility. 5 checks complete lines and the order of replayed keys.
+VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -93,6 +93,11 @@ def upgrade(db: sqlite3.Connection, version: int) -> None:
             # progress report from a final reply. Recheck original records once.
             db.execute("ALTER TABLE messages ADD COLUMN dialogue INTEGER")
             db.execute("ALTER TABLE sessions ADD COLUMN recall_state INTEGER NOT NULL DEFAULT 0")
+        if version == 4:
+            # Older byte filters could miss whole prompt boundaries. Keep known
+            # gaps and require fresh evidence for every previously eligible session.
+            db.execute("UPDATE sessions SET recall_state = 0 WHERE recall_state = 1")
+        if version < VERSION:
             db.execute("DELETE FROM checkpoints")  # scan offsets only, never the task journal
             db.execute(f"PRAGMA user_version = {VERSION}")
         db.execute("COMMIT")
@@ -121,7 +126,7 @@ def connect(path: Path | None = None, *, readonly: bool = False,
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0 and not readonly:
             db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
-        elif version in (1, 2, 3):
+        elif 1 <= version < VERSION:
             if not readonly:
                 upgrade(db, version)
         elif version != VERSION:

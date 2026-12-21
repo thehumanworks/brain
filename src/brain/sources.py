@@ -125,6 +125,8 @@ def message(source_id, ts, role, kind, text, *, eligible=True) -> Parsed:
         raise ValueError("invalid message")
     text = text.strip()
     if not text:
+        if role == "user":
+            raise ValueError("unreadable user turn")
         return Parsed()
     return Parsed([Message(source_id, ts, role, kind, clip(text), kind == "text" and eligible)])
 
@@ -189,12 +191,15 @@ def parse_claude(rec: dict, offset: int) -> Parsed:
         role, what = "system", "summary"
     elif rec.get("isMeta"):
         role, what = "system", "context"
+    elif not parts and blocks and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks):
+        # A successful command can have no output. This is still a tool receipt.
+        return Parsed(meta=meta)
 
     # Keep the same historical text and key, even for mixed records. A row
     # starting with text can contain a tool call, output or thinking after it.
     eligible = (plain_text(blocks) and not rec.get("isSidechain")
                 and msg.get("stop_reason") in (None, "end_turn", "stop_sequence"))
-    parsed = message(source_id, ts, role or "user", what or "text", "\n".join(parts), eligible=eligible)
+    parsed = message(source_id, ts, role or kind, what or "text", "\n".join(parts), eligible=eligible)
     parsed.meta = meta
     return parsed
 
@@ -207,13 +212,13 @@ CODEX_CONTEXT = re.compile(r"^\s*(<[a-z_]+[ >]|# AGENTS\.md instructions)")
 
 def parse_codex(rec: dict, offset: int) -> Parsed:
     kind = rec.get("type")
+    if kind not in ("session_meta", "turn_context", "response_item"):
+        return Parsed()
     p = field_of(rec, "payload", dict)
     if kind == "session_meta":
         return Parsed(meta={"cwd": p.get("cwd"), "parent_id": p.get("parent_thread_id")})
     if kind == "turn_context":
         return Parsed(meta={"cwd": p.get("cwd")} if p.get("cwd") else {})
-    if kind != "response_item":
-        return Parsed()
 
     # Codex lines carry no id of their own; the byte offset is stable because the file is
     # append-only, and survives compression since we offset into the decompressed stream.
@@ -310,15 +315,6 @@ def parse_pi(rec: dict, offset: int) -> Parsed:
 
 PARSERS = {"claude": parse_claude, "codex": parse_codex, "pi": parse_pi}
 AGENTS = tuple(PARSERS)
-
-# Cheap byte tests that let us skip decoding lines no parser wants. A false positive costs a
-# json.loads; a false negative would lose data, so these only ever match too much.
-WANTED = {
-    "claude": (b'"user"', b'"assistant"', b'-title"'),
-    "codex": (b'"response_item"', b'"session_meta"', b'"turn_context"'),
-    "pi": None,
-}
-
 
 # --- Discovery --------------------------------------------------------------------------------
 
