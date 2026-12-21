@@ -45,6 +45,8 @@ class CheckpointTest(unittest.TestCase):
             with Brain(index) as writer:
                 store.save("invoice", goal="Invoices", progress="Started", next_step="Test")
                 self.assertEqual(writer.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                # SQLite can defer creating these files until the first WAL write.
+                writer.db.execute("INSERT INTO checkpoints VALUES ('test', 'test', 0, 0, 0, 0, '')")
                 self.assertEqual(index.parent.stat().st_mode & 0o777, 0o700)
                 for path in (index, Path(f"{index}-wal"), Path(f"{index}-shm"), store.path):
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
