@@ -3,6 +3,8 @@
 from itertools import product
 from unittest.mock import patch
 
+from hypothesis import given, settings, strategies as st
+
 from brain import Brain, Checkpoints, indexer, open_reference, recall
 from brain.retrieval import _turns
 from brain.sources import SourceFile
@@ -50,6 +52,43 @@ class DialogueTest(Fixture):
             self.db.executemany("UPDATE messages SET ts = ? WHERE id = ?", zip(times, ids))
             actual = list(_turns(self.db, "claude", "a", set(ids)))
             self.assertEqual(actual, [(ids[0], ids[1]), (ids[2], ids[3])], times)
+
+    @settings(max_examples=100, deadline=None)
+    @given(st.lists(st.tuples(st.sampled_from([
+        ("user", "text", 1), ("user", "text", 0), ("assistant", "text", 1),
+        ("assistant", "text", 0), ("assistant", "tool_call", 0), ("tool", "tool_result", 0),
+        ("assistant", "thinking", 0), ("system", "context", 0)]), st.booleans()), max_size=60))
+    def test_hit_range_agrees_with_partitioning_the_whole_transcript(self, records):
+        self.db.execute("DELETE FROM messages")
+        rows = [(i, *row) for i, (row, _) in enumerate(records, 1)]
+        self.db.executemany("INSERT INTO messages (id, agent, session_id, source_id, role, kind, text, dialogue) "
+                            "VALUES (?1, 'pi', 'demo', ?1, ?2, ?3, 'sample', ?4)", rows)
+        hits = {i for i, (_, chosen) in enumerate(records, 1) if chosen}
+        # Split at every request, including ineligible ones. Ignore only context
+        # when finding the last action within each resulting slice.
+        starts = [i for i, row in enumerate(rows) if row[1] == "user"]
+        expected = []
+        for left, right in zip(starts, starts[1:] + [len(rows)]):
+            prompt = rows[left]
+            end = next(row for row in reversed(rows[left:right]) if row[1] != "system")
+            if prompt[3] and end[1:] == ("assistant", "text", 1) and hits.intersection((prompt[0], end[0])):
+                expected.append((prompt[0], end[0]))
+        self.assertEqual(list(_turns(self.db, "pi", "demo", hits)), expected)
+
+    def test_one_hit_does_not_materialize_thousands_of_unrelated_rows(self):
+        self.db.executemany("INSERT INTO messages (id, agent, session_id, source_id, role, kind, text, dialogue) "
+                            "VALUES (?1, 'pi', 'demo', ?1, ?2, 'text', 'sample', 1)",
+                            ((i, "user" if i % 2 else "assistant") for i in range(1, 2001)))
+        count = 0
+
+        def observed(cursor, row):
+            nonlocal count
+            count += 1
+            return row
+
+        self.db.row_factory = observed
+        self.assertEqual(list(_turns(self.db, "pi", "demo", {1000})), [(999, 1000)])
+        self.assertEqual(count, 3)  # one pair of limits, the request and its reply
 
     def test_mixed_claude_text_never_scores_as_a_reply_or_prompt(self):
         self.write(CLAUDE, jsonl(

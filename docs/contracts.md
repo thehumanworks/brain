@@ -147,6 +147,15 @@ to select the last request in a brief. The tests exhaust 256 timestamp assignmen
 for two turns. Rewrites cannot reconstruct the earlier position of a previously
 unseen record. Manual chronological browsing still sorts by timestamp and ID.
 
+**Hit range** • For one session, let a and b be the smallest and largest hit IDs.
+Read from the last user text at or before a through the row before the first
+user text after b. If either boundary is missing, use a or EOF respectively.
+Every turn containing a hit lies inside this range. No answer before the first
+request can qualify. An ineligible request also ends a turn. Replacing the next
+boundary with EOF therefore yields exactly the same eligible pairs as a full
+scan. [Generated tests](../tests/test_dialogue.py) compare both results. SQLite
+can still examine every row to locate the boundaries.
+
 Format 4 discards only scan offsets when upgrading from 2 or 3. It replays available
 sources into the same unique message keys and updates eligibility separately from
 insertion. [Migration tests](../tests/test_dialogue.py) compare every original ID, key

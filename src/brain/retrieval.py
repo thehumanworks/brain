@@ -96,11 +96,22 @@ def _match(terms: dict[str, bool], text: str) -> tuple[str, ...]:
 
 def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> Iterator[tuple[int, int]]:
     """Pair a genuine request with its own turn-ending reply, never a later turn."""
+    if not hits:
+        return
     # Ingestion preserves first-seen transcript order. A missing or drifting
     # provider timestamp must never move a user boundary across an answer.
+    first, last = min(hits), max(hits)
+    # Ineligible requests still delimit turns. Include the one at or before
+    # the first hit and stop just before the request following the last hit.
+    start, stop = db.execute(
+        """SELECT max(id) FILTER (WHERE id <= ?), min(id) FILTER (WHERE id > ?)
+           FROM messages WHERE agent = ? AND session_id = ? AND role = 'user' AND kind = 'text'""",
+        (first, last, agent, session),
+    ).fetchone()
     rows = db.execute(
-        "SELECT id, role, kind, dialogue FROM messages WHERE agent = ? AND session_id = ? ORDER BY id",
-        (agent, session),
+        """SELECT id, role, kind, dialogue FROM messages
+           WHERE agent = ? AND session_id = ? AND id >= ? AND (? IS NULL OR id < ?) ORDER BY id""",
+        (agent, session, start if start is not None else first, stop, stop),
     )
     prompt = answer = None
     for mid, role, kind, dialogue in chain(rows, [(None, "user", "text", False)]):
