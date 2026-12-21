@@ -101,20 +101,32 @@ def upgrade(db: sqlite3.Connection, version: int) -> None:
         raise
 
 
+def open_store(path: Path, *, readonly: bool, timeout: float) -> sqlite3.Connection:
+    """Create private stores before SQLite can inherit a permissive default mode."""
+    if not readonly and path == Path(":memory:"):
+        db = sqlite3.connect(":memory:", timeout=timeout, isolation_level=None)
+    else:
+        path = path.resolve()
+        if not readonly:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                path.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                pass  # never change existing permissions or timestamps
+        # Neither mode can recreate the file if it disappears before open.
+        uri = path.as_uri() + ("?mode=ro" if readonly else "?mode=rw")
+        db = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    return db
+
+
 def connect(path: Path | None = None, *, readonly: bool = False,
             timeout: float = 30) -> sqlite3.Connection:
-    """Open the index, creating it on first use and upgrading an older one. A read-only
-    connection never writes, not even to create the index, so it fails unless the index exists;
-    it reads an older format as it is, without enabling automatic transcript recall."""
+    """Open the index, creating or upgrading it only in writable mode. Read-only
+    connections require an existing index and leave older formats unchanged."""
     path = path or default_path()
-    if readonly:
-        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout,
-                             isolation_level=None)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+    db = open_store(path, readonly=readonly, timeout=timeout)
     try:
-        db.row_factory = sqlite3.Row
         if not readonly:
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("PRAGMA synchronous = NORMAL")

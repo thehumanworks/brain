@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from brain.brief import SESSION_ENV
-from brain.db import default_path
+from brain.db import default_path, open_store
 from brain.errors import BrainError
 from brain.project import checkout
 
@@ -138,16 +138,7 @@ class Checkpoints:
         self.path = Path(str(index.resolve()) + ".tasks")
 
     def _connect(self, write=False) -> sqlite3.Connection:
-        if write:
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            try:
-                self.path.touch(mode=0o600, exist_ok=False)
-            except FileExistsError:
-                pass
-        uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
-        db = sqlite3.connect(uri, uri=True, timeout=2, isolation_level=None)
-        db.row_factory = sqlite3.Row
-        return db
+        return open_store(self.path, readonly=not write, timeout=2)
 
     def latest(self) -> list[Checkpoint]:
         """One snapshot per task, including completed tasks. Does no file comparisons."""

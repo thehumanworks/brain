@@ -1,6 +1,5 @@
 """`Brain`: the index, opened for scripting. The `brain` command is built on this class."""
 
-import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -40,7 +39,8 @@ class Brain:
 
     `path` defaults to $BRAIN_DB or ~/.local/share/brain/index.db, the `brain` command's own
     index. A writable index is created when missing. `readonly=True` opens an existing index
-    without ever writing to it. `interrupt` is polled while a query runs; once it returns true,
+    without changing its contents. SQLite can create WAL and shared-memory files.
+    `interrupt` is polled while a query runs; once it returns true,
     the query stops with `sqlite3.OperationalError`. Like the SQLite connection it holds (`db`,
     for SQL of your own), a Brain belongs to the thread that opened it.
     """

@@ -654,6 +654,13 @@ message is clipped to 64 KiB. Codex's encrypted reasoning and its repeated syste
 skipped. The index lives at `~/.local/share/brain/index.db` (`BRAIN_DB` or `--db` to move it)
 and can be rebuilt from the transcripts that remain on disk.
 
+**Local storage** • Transcripts and checkpoints may include private information.
+They are stored unencrypted. Use a private directory. On POSIX, Brain requests
+`0700` for a new containing directory and `0600` for new index and journal files.
+Existing paths keep their permissions, including after an upgrade. Check those
+paths and backups separately. Even a read-only index connection can cause SQLite
+to create `-wal` and `-shm` files beside the database.
+
 ## How it keeps up
 
 Each transcript has a checkpoint: how many bytes were read and a fingerprint of the last line.

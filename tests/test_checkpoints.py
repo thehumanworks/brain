@@ -5,7 +5,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from itertools import product
 from pathlib import Path
 from unittest.mock import patch
@@ -36,6 +36,40 @@ class CheckpointTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             main(["--db", str(self.index), *args, "--path", str(self.repo), "--json"])
         return json.loads(out.getvalue())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_new_databases_and_sqlite_sidecars_start_private(self):
+        index = self.index.with_name("notes ?#.db")
+        store = Checkpoints(self.repo, db=index)
+        old = os.umask(0)
+        try:
+            with Brain(index) as writer:
+                store.save("invoice", goal="Invoices", progress="Started", next_step="Test")
+                self.assertEqual(writer.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                # SQLite can defer creating these files until the first WAL write.
+                writer.db.execute("INSERT INTO checkpoints VALUES ('test', 'test', 0, 0, 0, 0, '')")
+                self.assertEqual(index.parent.stat().st_mode & 0o777, 0o700)
+                for path in (index, Path(f"{index}-wal"), Path(f"{index}-shm"), store.path):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+                with Brain(index, readonly=True) as reader:
+                    self.assertEqual(reader.sessions(), [])
+        finally:
+            os.umask(old)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits")
+    def test_existing_permissions_are_the_owners_choice(self):
+        self.index.parent.mkdir()
+        self.index.parent.chmod(0o750)
+        self.index.touch()
+        self.index.chmod(0o640)
+        with Brain(self.index):
+            self.assertEqual(self.index.parent.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(self.index.stat().st_mode & 0o777, 0o640)
+
+    def test_memory_index_creates_no_file(self):
+        with chdir(self.repo), Brain(":memory:") as memory:
+            self.assertEqual(memory.db.execute("PRAGMA database_list").fetchone()[2], "")
+            self.assertEqual(list(self.repo.iterdir()), [])
 
     def test_cross_harness_handover_without_transcripts(self):
         self.assertEqual(self.cli("resume"), [])
