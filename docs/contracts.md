@@ -4,6 +4,46 @@ Run `uv run --locked --extra test python -m unittest discover -s tests`.
 The arguments below explain the properties being checked. Generated cases exercise the
 implementation. They do not constitute a proof over all inputs.
 
+## Automatic format changes
+
+Let M be all original message IDs, keys, timestamps, roles, kinds and text,
+J the task revision history and C the disposable transcript offsets. For a
+supported old format, a successful schema change keeps M, never writes J and
+sets C to empty. Later scans may append messages. Only validated sessions
+can supply automatic replies.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Old
+    Old --> Copying: first writer takes SQLite lock
+    Copying --> Prepared: both available stores copied and checked
+    Prepared --> Published: stage schema edits and publish snapshot
+    Copying --> Old: copy failed
+    Prepared --> Old: edit or publication failed
+    Published --> Old: interrupted before commit
+    Published --> Current: commit schema and version together
+    Current --> Current: later opens
+```
+
+**Argument** • The writer rechecks the version under `BEGIN IMMEDIATE`.
+At most one writer can commit the transition. A second writer observes
+the committed version or retries from the original. SQLite's
+[backup API](https://www.sqlite.org/backup.html) includes committed WAL
+pages. Brain checks each copy before publishing a private sibling directory
+named `<index>.v<old>-<suffix>`. The journal, when present, is a separate
+snapshot and may advance independently. No SQL in the transition updates
+message contents or deletes messages. Scan offsets and eligibility change
+in the same transaction as the version. After a process exit SQLite can
+therefore expose only the old or the committed schema. New writers check
+the format again in each batch transaction.
+
+The snapshots use disk space and contain private data. A crash can leave
+a `.partial` directory or an extra snapshot. The argument assumes local
+SQLite locking and atomic directory rename. It covers process interruption,
+not arbitrary filesystem damage or old binaries already running without a
+version guard. [Migration tests](../tests/test_migration.py) exercise both
+stores, locked and failed writes, six contenders and an abrupt exit.
+
 ## Transcript recovery
 
 `p` counts decompressed bytes through the last complete line. `M(p)` is the set of

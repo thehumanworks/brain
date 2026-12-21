@@ -2,6 +2,9 @@
 
 import os
 import sqlite3
+import tempfile
+import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from brain.errors import IndexFormatError
@@ -71,26 +74,99 @@ def default_path() -> Path:
     return data / "brain" / "index.db"
 
 
-def upgrade(db: sqlite3.Connection) -> None:
+def _prepare(db: sqlite3.Connection, path: Path) -> None:
+    # Reject unrelated databases, including Brain's task journal, before
+    # changing journal mode or treating user_version = 0 as a new index.
+    db.execute("BEGIN")  # another creator cannot appear between these two reads
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+    db.execute("ROLLBACK")
+    if not version and not tables:
+        db.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
+        return
+    if not 1 <= version <= VERSION:
+        raise IndexFormatError(f"{path} has index format {version}, this Brain expects {VERSION}")
+    if not {"sessions", "messages", "messages_fts", "checkpoints"} <= tables:
+        raise IndexFormatError(f"{path} is not a supported Brain index")
+    if version < VERSION:
+        upgrade(db, path)
+
+
+def _wal(db: sqlite3.Connection, timeout: float) -> None:
+    # SQLite can return BUSY immediately when two creators switch journal mode.
+    stop = time.monotonic() + timeout
+    while True:
+        try:
+            db.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= stop:
+                raise
+            time.sleep(0.01)
+
+
+def _copy(source: Path, target: Path) -> None:
+    """A committed SQLite snapshot includes pages still in the source's WAL."""
+    target.touch(mode=0o600, exist_ok=False)
+    with (closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src,
+          closing(sqlite3.connect(target)) as dst):
+        src.execute("BEGIN")
+        src.execute("SELECT name FROM sqlite_schema LIMIT 1").fetchone()
+        src.backup(dst)
+        dst.execute("PRAGMA journal_mode = DELETE")
+        if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise IndexFormatError(f"Backup check failed for {source}")
+
+
+@contextmanager
+def _backup(path: Path, version: int):
+    """Publish the private snapshots after the edits succeed, before committing."""
+    path = path.resolve()
+    journal = Path(f"{path}.tasks")
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=f"{path.name}.v{version}-",
+                                     suffix=".partial") as tmp:
+        stage = Path(tmp)
+        _copy(path, stage / path.name)
+        try:
+            journal.stat()
+        except FileNotFoundError:
+            pass
+        else:
+            _copy(journal, stage / journal.name)
+        yield
+        stage.rename(stage.with_suffix(""))
+
+
+def require_current(db: sqlite3.Connection) -> None:
+    """An already running writer must not publish old offsets after an upgrade."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version != VERSION:
+        raise IndexFormatError(f"Index changed to format {version}. Restart Brain.")
+
+
+def upgrade(db: sqlite3.Connection, path: Path) -> None:
     """Preserve the archive, including unsplit Pi messages from format 1."""
     db.execute("BEGIN IMMEDIATE")
     try:
         version = db.execute("PRAGMA user_version").fetchone()[0]  # another writer may have won
-        if version in (1, 2, 3):
-            # A stored 'text' row alone cannot distinguish a tool argument or
-            # progress report from a final reply. Recheck original records once.
-            db.execute("ALTER TABLE messages ADD COLUMN dialogue INTEGER")
-            db.execute("ALTER TABLE sessions ADD COLUMN recall_state INTEGER NOT NULL DEFAULT 0")
-        if version == 4:
-            # Older byte filters could miss whole prompt boundaries. Keep known
-            # gaps and require fresh evidence for every previously eligible session.
-            db.execute("UPDATE sessions SET recall_state = 0 WHERE recall_state = 1")
-        if version < VERSION:
+        if version == VERSION:
+            db.execute("ROLLBACK")
+            return
+        if not 1 <= version < VERSION:
+            raise IndexFormatError(f"Cannot upgrade format {version}")
+        with _backup(path, version):
+            if version < 4:
+                db.execute("ALTER TABLE messages ADD COLUMN dialogue INTEGER")
+                db.execute("ALTER TABLE sessions ADD COLUMN recall_state INTEGER NOT NULL DEFAULT 0")
+            else:
+                # Require original evidence for every previously eligible session.
+                db.execute("UPDATE sessions SET recall_state = 0 WHERE recall_state = 1")
             db.execute("DELETE FROM checkpoints")  # scan offsets only, never the task journal
             db.execute(f"PRAGMA user_version = {VERSION}")
         db.execute("COMMIT")
     except BaseException:
-        db.execute("ROLLBACK")
+        if db.in_transaction:
+            db.execute("ROLLBACK")
         raise
 
 
@@ -109,17 +185,13 @@ def connect(path: Path | None = None, *, readonly: bool = False,
     try:
         db.row_factory = sqlite3.Row
         if not readonly:
-            db.execute("PRAGMA journal_mode = WAL")
+            _prepare(db, path)
+            _wal(db, timeout)
             db.execute("PRAGMA synchronous = NORMAL")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0 and not readonly:
-            db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
-        elif 1 <= version < VERSION:
-            if not readonly:
-                upgrade(db)
-        elif version != VERSION:
-            raise IndexFormatError(f"{path} has index format {version}, this brain expects "
-                                   f"{VERSION}. Use a compatible brain or choose another --db.")
+        else:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if not 1 <= version <= VERSION:
+                raise IndexFormatError(f"{path} has index format {version}, this Brain expects {VERSION}")
         return db
     except BaseException:
         db.close()
