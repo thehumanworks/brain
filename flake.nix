@@ -63,6 +63,10 @@
             inherit pkgs brain home-manager;
             module = self.homeManagerModules.default;
           };
+          handoff = pkgs.runCommand "brain-handoff" { nativeBuildInputs = [ pkgs.git ]; } ''
+            ${pkgs.python314}/bin/python ${./tests/test_handoff.py} ${brain}/bin/brain
+            touch "$out"
+          '';
           cli = pkgs.runCommand "brain-cli-check" { nativeBuildInputs = [ brain ]; } ''
             export HOME="$TMPDIR/home"
             mkdir -p "$HOME"
