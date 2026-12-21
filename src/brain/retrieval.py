@@ -7,7 +7,7 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
 
 from brain.api import Brain
@@ -28,6 +28,8 @@ STOP = frozenset("""
 """.split())
 TERM = re.compile(r"\w+(?:[./-]\w+)*")
 SYMBOL = re.compile(r"[a-z][A-Z]|[A-Z]{6,}|\w_\w|\w+/\w+|\w+-\d+|\w+\.[A-Za-z]\w*")
+EXCERPT = 320
+PASSAGE = EXCERPT - 4  # room for a marker at each end
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,14 +86,38 @@ def _terms(task: str) -> dict[str, bool]:
     return terms
 
 
-def _match(terms: dict[str, bool], text: str) -> tuple[str, ...]:
+def _whole(term: str) -> str:
+    return r"(?<!\w)" + re.escape(term) + r"(?!\w)"
+
+
+def _overlap(terms: dict[str, bool], text: str) -> tuple[str, ...]:
     text = text.casefold()
-    matched = tuple(t for t in terms if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", text))
-    if len(matched) < 2 and not any(terms[t] for t in matched):
-        return ()
+    return tuple(t for t in terms if re.search(_whole(t), text))
+
+
+def _candidate(terms: dict[str, bool], matched: tuple[str, ...]) -> bool:
+    # The query has at least two terms or an identifier. All identifiers are mandatory.
     if any(strong and word not in matched for word, strong in terms.items()):
-        return ()
-    return matched if 4 * len(matched) >= 3 * len(terms) else ()
+        return False
+    n = len(matched)
+    return 4 * n >= 3 * len(terms) or (n >= 3 and any(terms.values()) and 2 * n >= len(terms))
+
+
+def _supported(terms: dict[str, bool], matched: tuple[str, ...],
+               others: Iterable[tuple[str, ...]]) -> bool:
+    """Decide partial matches using evidence from other sessions, including weak hits."""
+    n = len(matched)
+    if n == len(terms):
+        return True
+    distinct = set(matched)
+    runner_up = 0
+    for overlap in others:
+        distinct.difference_update(overlap)
+        runner_up = max(runner_up, len(overlap))
+    if 4 * n >= 3 * len(terms):
+        return bool(distinct) or n >= runner_up + 2
+    # Below three quarters only identifier-bearing candidates can reach this branch.
+    return len(distinct) >= 2
 
 
 def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> Iterator[tuple[int, int]]:
@@ -112,16 +138,47 @@ def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> 
             answer = mid if dialogue else None
 
 
-def _cite(project: str, reply: ReplyMatch, left: int | None = None) -> ReplyMatch:
+def _passage(text: str, terms: dict[str, bool], width: int = PASSAGE) -> int:
+    """Maximize distinct complete identifiers, then distinct complete query terms."""
+    last = len(text) - width
+    if last <= 0:
+        return 0
+    folded = text.casefold()
+    # Folded indices are not always original character indices (e.g. Straße).
+    offsets = (range(len(text)) if len(folded) == len(text) else
+               [i for i, c in enumerate(text) for _ in c.casefold()])
+    events = defaultdict(int)
+    for term, identifier in terms.items():
+        weight = len(terms) + 1 if identifier else 1
+        covered = 0
+        # An occurrence [a,b) fits at each left edge from b-width to a.
+        # Count each term once even if its occurrences or their ranges overlap.
+        for hit in re.finditer(f"(?={_whole(term)})", folded):
+            first = max(covered, offsets[hit.start() + len(term) - 1] + 1 - width)
+            stop = min(last, offsets[hit.start()]) + 1
+            if first < stop:
+                events[first] += weight
+                events[stop] -= weight
+                covered = stop
+    best = score = left = 0
+    for first, stop in pairwise(sorted(events)):
+        score += events[first]
+        if score > best:
+            best = score
+            # Leave up to 80 characters before the earliest hit for context.
+            left = last if stop == last + 1 else max(first, stop - 1 - 80)
+    return left
+
+
+def _cite(project: str, reply: ReplyMatch, *, terms: dict[str, bool] | None = None,
+          left: int = 0) -> ReplyMatch:
     """Keep the same neighborhood on lookup without storing the user's query."""
     text = " ".join(reply.text.split())
-    if left is None:
-        start = min((m.start() for t in reply.matched if (m := re.search(re.escape(t), text, re.I))),
-                    default=0)
-        left = max(0, min(start - 80, len(text) - 316)) if len(text) > 320 else 0
+    if terms and len(text) > EXCERPT:
+        left = _passage(text, {t: terms[t] for t in reply.matched})
     key = _fingerprint(project, reply.agent, reply.session_id, reply.id, reply.ts, reply.text, left)
-    if len(text) > 320:
-        text = ("… " if left else "") + text[left:left+316] + (" …" if left + 316 < len(text) else "")
+    if len(text) > EXCERPT:
+        text = ("… " if left else "") + text[left:left+PASSAGE] + (" …" if left + PASSAGE < len(text) else "")
     return replace(reply, text=text, ref=f"r.{reply.id}.{left}.{key}")
 
 
@@ -176,7 +233,7 @@ def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
             ts, reply = db.execute("SELECT ts, text FROM messages WHERE id = ?", (answer,)).fetchone()
             if len(reply.strip()) < 16 or request.split() == reply.split():
                 continue
-            matched = _match(terms, request + "\n" + reply) if anchor is None else ()
+            matched = _overlap(terms, request + "\n" + reply) if anchor is None else ()
             if matched or answer == anchor:
                 yield ReplyMatch(agent, session, answer, ts, reply, matched)
 
@@ -197,12 +254,15 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
     tasks = []
     for c in store.latest():
         topic = " ".join((c.task, c.goal, c.progress, c.next_step or "", *c.files))
-        if matched := _match(terms, topic):
+        matched = _overlap(terms, topic)
+        if _candidate(terms, matched):
             tasks.append((c, matched))
     if tasks:
         tasks.sort(key=lambda pair: len(pair[1]), reverse=True)
         c, matched = tasks[0]
-        if len(tasks) > 1 and len(tasks[1][1]) == len(matched):
+        # Even a partial handover blocks a weaker history fallback. Show a task
+        # only if it still clears the original three-quarter threshold.
+        if 4 * len(matched) < 3 * len(terms) or (len(tasks) > 1 and len(tasks[1][1]) == len(matched)):
             return None
         return _open_task(store, c, matched, excluded)
 
@@ -211,8 +271,12 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
         return None
     with Brain(index, readonly=True, timeout=0.2) as reader, reader.snapshot():
         best = {}
+        overlaps = []
         for reply in _replies(reader.db, path, terms, excluded):
             key = reply.agent, reply.session_id
+            overlaps.append((key, reply.matched))
+            if not _candidate(terms, reply.matched):
+                continue
             # Equal coverage in one conversation means the later answer wins.
             if key not in best or len(reply.matched) >= len(best[key].matched):
                 best[key] = reply
@@ -222,8 +286,11 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
     top = winners[0]
     if any(len(r.matched) == len(top.matched) and r.text != top.text for r in winners[1:]):
         return None
+    others = (m for key, m in overlaps if key != (top.agent, top.session_id))
+    if not _supported(terms, top.matched, others):
+        return None
     # Disagreement after the first 320 characters still matters.
-    return _cite(store.project, top)
+    return _cite(store.project, top, terms=terms)
 
 
 def open_reference(ref: str, *, path: str | Path = ".", db: str | Path | None = None,
@@ -242,7 +309,7 @@ def open_reference(ref: str, *, path: str | Path = ".", db: str | Path | None = 
         return None
     with Brain(index, readonly=True, timeout=0.2) as reader, reader.snapshot():
         for reply in _replies(reader.db, path, {}, excluded, anchor=int(match[1])):
-            cited = _cite(store.project, reply, int(match[2]))
+            cited = _cite(store.project, reply, left=int(match[2]))
             if cited.ref == ref:
                 return cited
     return None
