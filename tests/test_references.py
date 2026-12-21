@@ -2,12 +2,43 @@
 
 import io
 import json
+import re
+import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 
+from hypothesis import given, strategies as st
+
 from brain import Brain, Checkpoints, open_reference, recall
 from brain.cli import main
+from brain.retrieval import _passage
 from test_brain import Fixture, claude, jsonl
+
+
+class PassageTest(unittest.TestCase):
+    @given(st.lists(st.sampled_from(["API", "a-a-a", "Straße", "strasse", "index", "reindex",
+                                     "db.py", "src/db.py", "pre", "🔥", "db", "出力"]),
+                    min_size=1, max_size=20), st.integers(1, 40))
+    def test_passage_maximizes_whole_term_coverage_against_every_possible_slice(self, parts, width):
+        text = " ".join(parts)
+        terms = {"api", "a-a", "strasse", "index", "db.py", "src/db.py", "db", "出力"}
+        identifiers = {"db.py", "src/db.py"}
+        # Independent oracle with boundaries checked on the full, original string.
+        spans = [(start, end, part.casefold())
+                 for start in range(len(text))
+                 if not start or not re.match(r"\w", text[start - 1])
+                 for end in range(start + 1, min(len(text), start + 10) + 1)
+                 if end == len(text) or not re.match(r"\w", text[end])
+                 if (part := text[start:end]).casefold() in terms]
+
+        def score(left):
+            found = {t for a, b, t in spans if left <= a and b <= left + width}
+            return len(found & identifiers), len(found)
+
+        left = _passage(text, {t: t in identifiers for t in terms}, width)
+        choices = range(max(1, len(text) - width + 1))
+        self.assertIn(left, choices)
+        self.assertEqual(score(left), max(map(score, choices)))
 
 
 class ReferenceTest(Fixture):
@@ -47,6 +78,29 @@ class ReferenceTest(Fixture):
         other = self.top / "unrelated"
         other.mkdir()
         self.assertIsNone(open_reference(selected.ref, path=other, db=self.brain.path))
+
+    def test_filename_and_dense_evidence_beat_repeated_generic_terms(self):
+        self.query = "invoice webhooks ledger.py"
+        self.write_turn("invoice " * 90 + "webhooks " * 90 + "noise " * 100 +
+                        "A change to ledger.py fixed invoice webhooks. Replay passed." + " end" * 200)
+        self.brain.index()
+        picked = self.ask()
+        self.assertIn("ledger.py fixed invoice webhooks. Replay passed.", picked.text)
+        self.assertLessEqual(len(picked.text), 320)
+        self.assertEqual(self.open(picked.ref).text, picked.text)
+
+    def test_complete_identifiers_take_priority_and_old_references_keep_their_position(self):
+        self.query = "invoice webhooks ledger.py"
+        self.write_turn("invoice webhooks " + "more " * 100 + "Change ledger.py here.")
+        self.brain.index()
+        picked = self.ask()
+        self.assertIn("ledger.py", picked.text)
+        self.query = "invoice webhooks"
+        other = self.ask()
+        self.assertIn("invoice webhooks", other.text)
+        self.assertNotEqual(other.ref, picked.ref)
+        self.assertEqual(self.open(other.ref).text, other.text)
+        self.assertEqual(self.open(picked.ref).text, picked.text)
 
     def test_same_numeric_id_after_rebuild_can_never_substitute_new_text(self):
         self.write_turn("invoice webhooks were disabled.")
