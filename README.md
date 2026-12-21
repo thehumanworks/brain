@@ -599,6 +599,12 @@ rebuild. Upgrading to format 2 reads Pi sessions again, so that a reply's thinki
 calls become a message each; a Pi session whose transcript is gone keeps its messages as they
 were.
 
+Format 3 repairs interrupted scans. On the first write it rechecks unfinished tails, including
+compressed rollouts whose on-disk sizes cannot be compared with decompressed offsets. It
+keeps the messages already indexed. Read-only clients can still open formats 1 and 2. An
+older binary cannot open format 3, so update the watcher and CLI together.
+See the [recovery invariant](docs/contracts.md#transcript-recovery).
+
 ## Development
 
 ```sh

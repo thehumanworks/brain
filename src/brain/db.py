@@ -7,8 +7,8 @@ from pathlib import Path
 from brain.errors import IndexFormatError
 from brain.sources import pi_paths
 
-# The index format. 2: a Pi reply is a message per block (thinking, text, tool call), not one.
-VERSION = 2
+# 2 split Pi replies into blocks. 3 reserves size = -1 for unfinished scans.
+VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -53,7 +53,7 @@ END;
 CREATE TABLE IF NOT EXISTS checkpoints (
     key       TEXT PRIMARY KEY,
     path      TEXT NOT NULL,
-    size      INTEGER NOT NULL,
+    size      INTEGER NOT NULL,     -- -1 until the scan reaches EOF
     mtime_ns  INTEGER NOT NULL,
     offset    INTEGER NOT NULL,
     last_len  INTEGER NOT NULL,
@@ -69,14 +69,15 @@ def default_path() -> Path:
     return data / "brain" / "index.db"
 
 
-def upgrade(db: sqlite3.Connection) -> None:
+def upgrade(db: sqlite3.Connection, version: int) -> None:
     """Bring an older index up to this format. From 1: Pi sessions are read again from their
     transcripts, so their replies split into blocks. Only those indexing will find again are: a
     session whose transcript is gone, or elsewhere, keeps the messages it has."""
-    found = {str(p) for p in pi_paths()}
+    found = {str(p) for p in pi_paths()} if version == 1 else set()
     db.execute("BEGIN IMMEDIATE")
     try:
-        if db.execute("PRAGMA user_version").fetchone()[0] == 1:  # not upgraded meanwhile
+        version = db.execute("PRAGMA user_version").fetchone()[0]  # another writer may have won
+        if version == 1:
             for session_id, path in db.execute(
                     "SELECT session_id, path FROM sessions WHERE agent = 'pi'").fetchall():
                 if path in found:
@@ -85,6 +86,12 @@ def upgrade(db: sqlite3.Connection) -> None:
                     db.execute("UPDATE sessions SET messages = 0 WHERE agent = 'pi' AND session_id = ?",
                                (session_id,))
                     db.execute("DELETE FROM checkpoints WHERE key = ?", (path,))
+        if version in (1, 2):
+            # An old, interrupted batch may have saved the whole file's size.
+            # Offsets are decompressed, so always check compressed tails once.
+            db.execute("UPDATE checkpoints SET size = -1 WHERE key != 'codex:titles' "
+                       "AND (offset != size OR path LIKE '%.zst')")
+            db.execute("DELETE FROM checkpoints WHERE key = 'codex:titles'")
             db.execute(f"PRAGMA user_version = {VERSION}")
         db.execute("COMMIT")
     except BaseException:
@@ -112,11 +119,12 @@ def connect(path: Path | None = None, *, readonly: bool = False,
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0 and not readonly:
             db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
-        elif version == 1 and not readonly:
-            upgrade(db)
-        elif version != VERSION and not (readonly and version == 1):
+        elif version in (1, 2):
+            if not readonly:
+                upgrade(db, version)
+        elif version != VERSION:
             raise IndexFormatError(f"{path} has index format {version}, this brain expects "
-                                   f"{VERSION}: delete it and run `brain index` to rebuild")
+                                   f"{VERSION}. Use a compatible brain or choose another --db.")
         return db
     except BaseException:
         db.close()
