@@ -20,6 +20,7 @@ from brain.errors import AmbiguousSession, BrainError, IndexFormatError, Message
 from brain.models import (AgentStats, Brief, Commit, Hit, IndexResult, Message, MessagePage,
                           Session, Stats)
 from brain.query import parse_since, short_id
+from brain.retrieval import ReplyMatch, TaskMatch, recall
 from brain.sources import AGENTS
 
 __all__ = [
@@ -39,14 +40,17 @@ __all__ = [
     "Message",
     "MessageNotFound",
     "MessagePage",
+    "ReplyMatch",
     "Session",
     "SessionNotFound",
     "SessionRef",
     "Since",
     "Stats",
+    "TaskMatch",
     "default_path",
     "handovers",
     "parse_since",
     "project_root",
+    "recall",
     "short_id",
 ]

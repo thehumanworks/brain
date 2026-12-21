@@ -1,0 +1,192 @@
+"""Select one piece of project evidence, or abstain. No recency fallback."""
+
+import json
+import re
+import sqlite3
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, replace
+from itertools import chain
+from pathlib import Path
+
+from brain.api import Brain
+from brain.brief import CODEX_REQUEST, NOT_PROMPT, bridged, current_sessions
+from brain.checkpoints import Checkpoints
+from brain.db import default_path
+from brain.project import project_cwds, project_root
+from brain.sources import AGENTS
+
+# Request scaffolding is weak evidence of a shared topic. Repetition earns no votes.
+STOP = frozenset("""
+    about add after again agent all also and are before brain can change changes check code
+    coding continue could debug did do does done earlier file files find fix for from help
+    handle here how implement improve into issue just last latest like look make need new now old our past
+    please previous project refactor refresh repo repository request resume review run session should
+    some start task test tests that the their then there these they this tool tools update
+    use want was what when where which why will with work working would you your
+""".split())
+TERM = re.compile(r"\w+(?:[./-]\w+)*")
+SYMBOL = re.compile(r"[a-z][A-Z]|[A-Z]{6,}|\w_\w|\w+/\w+|\w+-\d+|\w+\.[A-Za-z]\w*")
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyMatch:
+    agent: str
+    session_id: str
+    id: int
+    ts: int | None
+    text: str
+    matched: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TaskMatch:
+    task: str
+    revision: int
+    status: str
+    ts: int
+    text: str
+    matched: tuple[str, ...]
+
+
+def _terms(task: str) -> dict[str, bool]:
+    """Map each signal to whether it has the shape of a distinctive code identifier."""
+    terms = {}
+    for word in TERM.findall(task):
+        key = word.casefold()
+        if 3 <= len(key) <= 100 and key not in STOP and not key.isdecimal() and key.strip("_"):
+            terms[key] = terms.get(key, False) or bool(SYMBOL.search(word))
+    return terms
+
+
+def _match(terms: dict[str, bool], text: str) -> tuple[str, ...]:
+    text = text.casefold()
+    matched = tuple(t for t in terms if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", text))
+    if len(matched) < 2 and not any(terms[t] for t in matched):
+        return ()
+    if any(strong and word not in matched for word, strong in terms.items()):
+        return ()
+    return matched if 4 * len(matched) >= 3 * len(terms) else ()
+
+
+def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> Iterator[tuple[int, int]]:
+    """Pair a genuine request with its own turn-ending reply, never a later turn."""
+    rows = db.execute(
+        "SELECT id, role, kind FROM messages WHERE agent = ? AND session_id = ? ORDER BY ts, id",
+        (agent, session),
+    )
+    prompt = answer = None
+    for mid, role, kind in chain(rows, [(None, "user", "text")]):
+        if role == "user" and kind == "text":
+            if prompt and answer and (prompt in hits or answer in hits):
+                yield prompt, answer
+            prompt, answer = mid, None
+        elif kind in ("tool_call", "tool_result"):
+            answer = None
+        elif role == "assistant" and kind == "text":
+            answer = mid
+
+
+def _excerpt(text: str, matched: tuple[str, ...]) -> str:
+    """Keep the neighborhood of the first matching term in long replies."""
+    text = " ".join(text.split())
+    if len(text) <= 320:
+        return text
+    start = min((m.start() for t in matched if (m := re.search(re.escape(t), text, re.I))),
+                default=0)
+    left = max(0, min(start - 80, len(text) - 316))
+    return ("… " if left else "") + text[left:left+316] + (" …" if left + 316 < len(text) else "")
+
+
+def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
+             exclude: set[str]) -> Iterator[ReplyMatch]:
+    cwds = project_cwds(db, project_root(path))
+    if not cwds:
+        return
+    # Only dialogue from eligible sessions can consume the candidate budget. FTS
+    # supplies candidates. The same explicit evidence rule scores every source.
+    rows = db.execute(
+        r"""SELECT m.agent, m.session_id, m.id
+            FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+            JOIN sessions s USING (agent, session_id)
+            WHERE messages_fts MATCH ? AND m.kind = 'text' AND m.role IN ('user', 'assistant')
+              AND s.parent_id IS NULL AND s.cwd IN (SELECT value FROM json_each(?))
+              AND m.session_id NOT IN (SELECT value FROM json_each(?))
+              AND m.agent IN (SELECT value FROM json_each(?))
+            ORDER BY rank, m.id DESC""",
+        (" OR ".join(f'"{t}"' for t in terms), json.dumps(cwds), json.dumps(sorted(exclude)),
+         json.dumps(AGENTS)),
+    )
+    candidates = defaultdict(set)
+    mirrors = set()
+    count = 0
+    for agent, session, mid in rows:
+        key = agent, session
+        if key in mirrors:
+            continue
+        if key not in candidates and bridged(db, agent, session):
+            mirrors.add(key)
+            continue
+        candidates[key].add(mid)
+        count += 1
+        if count >= 64:
+            break
+    for (agent, session), hits in candidates.items():
+        for prompt, answer in _turns(db, agent, session, hits):
+            request = db.execute("SELECT text FROM messages WHERE id = ?", (prompt,)).fetchone()[0]
+            request = request.split(CODEX_REQUEST, 1)[-1].strip()
+            if not request or NOT_PROMPT.match(request):
+                continue
+            ts, reply = db.execute("SELECT ts, text FROM messages WHERE id = ?", (answer,)).fetchone()
+            if len(reply.strip()) < 16 or request.split() == reply.split():
+                continue
+            if matched := _match(terms, request + "\n" + reply):
+                yield ReplyMatch(agent, session, answer, ts, reply, matched)
+
+
+def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
+           exclude: Iterable[str | None] = ()) -> TaskMatch | ReplyMatch | None:
+    """Prefer verified-local open work. Ties across distinct tasks or replies abstain."""
+    if len(task) > 4096:
+        return None
+    terms = _terms(task)
+    if len(terms) > 16 or (len(terms) < 2 and not any(terms.values())):
+        return None
+    excluded = set(filter(None, exclude)) | set(current_sessions())
+    store = Checkpoints(path, db=db)
+    tasks = []
+    for c in store.latest():
+        topic = " ".join((c.task, c.goal, c.progress, c.next_step or "", *c.files))
+        if matched := _match(terms, topic):
+            tasks.append((c, matched))
+    if tasks:
+        tasks.sort(key=lambda pair: len(pair[1]), reverse=True)
+        c, matched = tasks[0]
+        if len(tasks) > 1 and len(tasks[1][1]) == len(matched):
+            return None
+        if c.status == "done" or (c.source and c.source.partition(":")[2] in excluded):
+            return None
+        checked = store.resume(c.task)
+        if checked.revision != c.revision or checked.head_changed or checked.changed_files:
+            return None
+        return TaskMatch(c.task, c.revision, c.status, c.recorded_at,
+                         f"{c.progress} Next: {c.next_step}", matched)
+
+    index = Path(db) if db is not None else default_path()
+    if not index.exists():
+        return None
+    with Brain(index, readonly=True, timeout=0.2) as reader, reader.snapshot():
+        best = {}
+        for reply in _replies(reader.db, path, terms, excluded):
+            key = reply.agent, reply.session_id
+            # Equal coverage in one conversation means the later answer wins.
+            if key not in best or len(reply.matched) >= len(best[key].matched):
+                best[key] = reply
+    winners = sorted(best.values(), key=lambda r: (len(r.matched), r.ts or 0, r.id), reverse=True)
+    if not winners:
+        return None
+    top = winners[0]
+    if any(len(r.matched) == len(top.matched) and r.text != top.text for r in winners[1:]):
+        return None
+    # Disagreement after the first 320 characters still matters.
+    return replace(top, text=_excerpt(top.text, top.matched))

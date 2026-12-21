@@ -14,7 +14,7 @@ from pathlib import Path
 
 from brain import (AGENTS, AmbiguousSession, Brain, BrainError, Brief, Checkpoints, SessionNotFound,
                    default_path, handovers, parse_since, project_root, short_id)
-from brain.cli import install, service
+from brain.cli import install, recall, service
 
 HOME = str(Path.home())
 TOOL_KINDS = ("tool_call", "tool_result")
@@ -23,12 +23,13 @@ TOOL_KINDS = ("tool_call", "tool_result")
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="brain",
-        description="Search your Claude Code, Codex and Pi conversation history.",
+        description="Hand off tasks and recall local work across Claude Code, Codex and Pi.",
     )
     parser.add_argument("--db", type=Path, help="index file (default: $BRAIN_DB or "
                         "~/.local/share/brain/index.db)")
     sub = parser.add_subparsers(dest="command")
     parser.set_defaults(func=cmd_tui)
+    recall.register(sub)
 
     p = sub.add_parser("checkpoint", help="save the next revision of a project task")
     p.add_argument("task", help="stable task id, e.g. invoice-retries")
