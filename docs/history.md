@@ -172,11 +172,13 @@ Time and content identify duplicate messages when timestamps are available.
 Malformed records can be skipped. `IndexResult.errors` and stderr report counts
 and the first bad byte offset without including the payload. `brain index --recheck`
 rereads available files even if their size and timestamps are unchanged. Use it after
-a missed rewrite or if you tested format 4 before mixed-project detection. Rechecks
-retain historical rows. A known gap still excludes that session from automatic recall.
+a missed rewrite. Rechecks retain historical rows. A known gap still excludes
+that session from automatic recall.
 
 A deleted transcript leaves its indexed history behind. A new index can recover
 only files that remain. Keep the original index and separately back up the task journal.
 Format 1 upgrades reread available Pi replies to split their blocks. Format 3 marks
 interrupted batches. Format 4 requires evidence from original dialogue records.
+[Format 5](https://github.com/thehumanworks/brain/pull/25) also checks for previously
+missed requests and verifies the order of old records during a full reread.
 See [recovery](contracts.md#transcript-recovery) and [eligibility](contracts.md#dialogue-eligibility).

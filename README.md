@@ -115,8 +115,8 @@ For a persistent agent instruction file, this is enough.
    (default `~/.copilot/hooks/brain.json`). Existing history remains available in
    unfiltered search and `show`.
 2. Stop old writers. Back up the index and its separate task journal.
-   Upgrade the watcher and CLI together. Run `brain index` once. Format 4 checks
-   available original transcripts and can take longer on that first pass.
+   Upgrade the watcher and CLI together. Run `brain index` once. Checking the
+   available original transcripts can take longer on that first pass.
    Older binaries cannot open the upgraded index.
 3. Restart the updated watcher. Refresh the hooks for the harnesses you use with
    `brain install --claude --codex --pi` or your Home Manager configuration.
@@ -138,7 +138,7 @@ and can be rebuilt from the transcripts that remain on disk.
 ## How it keeps up
 
 `brain watch` polls for complete lines. Restarting resumes from committed offsets.
-Format 2 and 3 upgrades preserve message IDs and text. Missing original records,
+Upgrades from format 2 or later preserve message IDs and text. Missing originals,
 mixed tool content and detected gaps can limit automatic recall while leaving
 history searchable. See [maintenance and recovery](docs/history.md#index-maintenance).
 
