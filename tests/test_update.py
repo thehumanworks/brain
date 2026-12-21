@@ -23,6 +23,7 @@ class UpdateTest(Fixture):
         self.program.touch()
         self.app = package.Package(self.program, "uv", OLD, self.root / "tools/brain")
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "PATH": os.environ["PATH"],
+                                                 "COPILOT_HOME": str(self.root / "copilot"),
                                                  "XDG_CACHE_HOME": str(self.root / "cache"),
                                                  "XDG_CONFIG_HOME": str(self.root / "cfg")}))
         for name in ("CI", "NO_UPDATE_NOTIFIER", "BRAIN_NO_UPDATE_CHECK", "BRAIN_DB", "UV_OFFLINE"):
