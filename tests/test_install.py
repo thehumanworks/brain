@@ -355,7 +355,7 @@ class CommandTest(Home):
         out, status = self.brain("install", "--check")
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines(), [
-            f"service  installed: ~/Library/LaunchAgents/local.brain.plist",
+            "service  installed: ~/Library/LaunchAgents/local.brain.plist",
             "claude   installed: first-prompt hooks in ~/.claude/settings.json",
             "codex    installed: first-prompt hooks in ~/.codex/hooks.json",
             "pi       installed: ~/.pi/agent/extensions/brain-brief.ts",
