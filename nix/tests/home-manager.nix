@@ -51,12 +51,28 @@ let
     };
   };
   targets = config: lib.mapAttrsToList (_: file: file.target) config.home.file;
-  removedIntegrations = [
-    "enableClaudeIntegration"
-    "enableCodexIntegration"
-    "enablePiIntegration"
-  ];
-  fails = extra: !(builtins.tryEval (evaluate extra).programs.brain.enable).success;
+  legacyFlags = {
+    enableClaudeIntegration = "--claude";
+    enableCodexIntegration = "--codex";
+    enablePiIntegration = "--pi";
+  };
+  combinations = lib.cartesianProduct (
+    lib.mapAttrs (_: _: [
+      false
+      true
+    ]) legacyFlags
+  );
+  legacyPi = configuration {
+    programs.brain = {
+      enable = true;
+      enablePiIntegration = true;
+    };
+    programs.pi-coding-agent = {
+      enable = true;
+      package = null;
+      configDir = "/home/brain-test/pi dir";
+    };
+  };
 
   withHooks =
     extra:
@@ -195,23 +211,72 @@ let
         codex = { };
       };
     };
-    # The removed options are still declared, so that setting one fails with what to do
-    # instead rather than as an unknown option.
-    testRemovedIntegrationsAreDeclared = {
-      expr = map (name: (configuration { }).options.programs.brain ? ${name}) removedIntegrations;
-      expected = map (_: true) removedIntegrations;
-    };
-    testRemovedIntegrationsFail = {
+    # Every previous selection must still activate exactly its original subset.
+    testLegacyIntegrations = {
       expr = map (
-        name:
-        fails {
-          programs.brain = {
-            enable = true;
-            ${name} = true;
+        choices:
+        let
+          old = configuration {
+            programs.brain = choices // {
+              enable = true;
+            };
           };
-        }
-      ) removedIntegrations;
-      expected = map (_: true) removedIntegrations;
+        in
+        if old.config.home.activation ? brainHooks then
+          lib.mapAttrs (_: flag: lib.hasInfix "brainHooks+=(${flag})" (hookText old)) legacyFlags
+        else
+          lib.mapAttrs (_: _: false) legacyFlags
+      ) combinations;
+      expected = combinations;
+    };
+    testLegacyOptOut = {
+      expr =
+        map
+          (
+            extra:
+            (evaluate {
+              programs.brain = {
+                enable = true;
+                enableClaudeIntegration = true;
+              }
+              // extra;
+            }).home.activation
+              ? brainHooks
+          )
+          [
+            { installHooks = false; }
+            { enable = false; }
+          ];
+      expected = [
+        false
+        false
+      ];
+    };
+    testLegacyPaths = {
+      expr =
+        map
+          (
+            environment:
+            (evaluate {
+              programs.brain = {
+                enable = true;
+                enableCodexIntegration = true;
+                inherit environment;
+              };
+              home.sessionVariables = {
+                CODEX_HOME = "/home/brain-test/default";
+                OTHER = "unrelated";
+              };
+            }).systemd.user.services.brain.Service.Environment
+          )
+          [
+            { }
+            { CODEX_HOME = "/home/brain-test/explicit"; }
+          ];
+      expected = [
+        [ ''"CODEX_HOME=/home/brain-test/default"'' ]
+        [ ''"CODEX_HOME=/home/brain-test/explicit"'' ]
+      ];
     };
     testInstallHooksRunsAfterHomeManagersOwnWrites = {
       expr = (hookStep hooksAlone).after;
@@ -306,6 +371,7 @@ pkgs.runCommand "brain-home-manager-check" { } ''
 
   # The step itself, as the activation script runs it, in a home of its own.
   export HOME=$PWD/home
+  unset CODEX_HOME CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR BRAIN_DB
   profile=$(sed "s|^/home/brain-test|$HOME|" <<< ${lib.escapeShellArg profileBin})
   mkdir -p "$profile" "$HOME/.claude" "$HOME/.codex" "$HOME/.pi/agent/extensions"
   ln -s ${exe} "$profile/brain"
@@ -315,6 +381,17 @@ pkgs.runCommand "brain-home-manager-check" { } ''
   run() { "$@"; }
   warnEcho() { echo "warning: $*"; }
   set -euo pipefail
+
+  # Pi was the only requested agent. Even with other directories present,
+  # resolve its old custom directory and leave everything else untouched.
+  sed "s|/home/brain-test|$HOME|g" ${pkgs.writeText "legacy-pi" (hookStep legacyPi).data} > legacy.sh
+  source ./legacy.sh
+  grep -F "|| \"$profile/brain\";" "$HOME/pi dir/extensions/brain-brief.ts"
+  test ! -e "$HOME/.claude/settings.json"
+  test ! -e "$HOME/.codex/hooks.json"
+  test ! -e "$HOME/.codex/config.toml"
+  source ./legacy.sh > unchanged.txt 2>&1
+  test ! -s unchanged.txt
 
   source ./hooks.sh > first.txt 2>&1
   cat first.txt
