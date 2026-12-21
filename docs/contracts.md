@@ -25,7 +25,8 @@ stateDiagram-v2
     Current --> Current: later opens
 ```
 
-**Argument** • The writer rechecks the version under `BEGIN IMMEDIATE`.
+**Argument** • Both creation and migration recheck the version and schema under
+`BEGIN IMMEDIATE`. Unknown offset layouts fail before any rows are cleared.
 At most one writer can commit the transition. A second writer observes
 the committed version or retries from the original. SQLite's
 [backup API](https://www.sqlite.org/backup.html) includes committed WAL
