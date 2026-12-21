@@ -149,11 +149,15 @@ class Checkpoints:
         db.row_factory = sqlite3.Row
         return db
 
-    def latest(self) -> list[Checkpoint]:
-        """One snapshot per task, including completed tasks. Does no file comparisons."""
+    def latest(self, *, task: str | None = None) -> list[Checkpoint]:
+        """Latest snapshots, optionally for one exact task. Does no file comparisons."""
         if not self.path.exists():
             return []
         with closing(self._connect()) as db:
+            if task is not None:
+                return [_record(row) for row in db.execute(
+                    "SELECT * FROM revisions WHERE project = ? AND task = ? ORDER BY revision DESC LIMIT 1",
+                    (self.project, task))]
             return [_record(row) for row in db.execute(
                 """SELECT * FROM revisions WHERE project = :project AND (task, revision) IN
                        (SELECT task, max(revision) FROM revisions WHERE project = :project GROUP BY task)

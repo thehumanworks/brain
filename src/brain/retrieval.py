@@ -27,6 +27,7 @@ STOP = frozenset("""
     use want was what when where which why will with work working would you your
 """.split())
 TERM = re.compile(r"\w+(?:[./-]\w+)*")
+HANDOFF = re.compile(r"(?i:(?:please )?(?:(?:resume|continue) task|brain resume)) (`?)([^\s`]+)\1")
 SYMBOL = re.compile(r"[a-z][A-Z]|[A-Z]{6,}|\w_\w|\w+/\w+|\w+-\d+|\w+\.[A-Za-z]\w*")
 
 
@@ -64,7 +65,9 @@ def _task_ref(project: str, c: Checkpoint) -> str:
 
 def _open_task(store: Checkpoints, c: Checkpoint, matched: tuple[str, ...],
                excluded: set[str]) -> TaskMatch | None:
-    if c.status == "done" or (c.source and c.source.partition(":")[2] in excluded):
+    if not store.directory.is_dir() or c.status == "done":
+        return None
+    if c.source and c.source.partition(":")[2] in excluded:
         return None
     checked = store.resume(c.task)
     ref = _task_ref(store.project, c)
@@ -189,10 +192,17 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
     task = task.split(CODEX_REQUEST, 1)[-1].strip()
     if NOT_PROMPT.match(task):
         return None
+    excluded = set(filter(None, exclude)) | set(current_sessions())
+    if handoff := HANDOFF.fullmatch(" ".join(task.split())):
+        # A named task is an exact address. Even a file-shaped name must never
+        # select a transcript or a different task mentioning the same string.
+        store = Checkpoints(path, db=db)
+        name = handoff[2]
+        results = store.latest(task=name)
+        return _open_task(store, results[0], (name,), excluded) if results else None
     terms = _terms(task)
     if len(terms) > 16 or (len(terms) < 2 and not any(terms.values())):
         return None
-    excluded = set(filter(None, exclude)) | set(current_sessions())
     store = Checkpoints(path, db=db)
     tasks = []
     for c in store.latest():

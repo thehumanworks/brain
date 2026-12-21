@@ -34,6 +34,11 @@ Use a short description, a filename or a symbol. Matching is lexical, so paraphr
 may miss. Name a known task directly with `resume` or investigate with `search --here`
 when you need more detail. [Selection rules and benchmark](docs/contracts.md#task-recall)
 
+A first prompt like `Continue task delivery-retries` or `Resume task delivery-retries`
+names one exact, case-sensitive ID. The same works with `brain recall "resume task delivery-retries"`.
+If that handoff is missing, complete, from this session or has detected drift, Brain
+stays silent. It never substitutes a similar task or a file with that name.
+
 ## Hand off a task
 
 ```sh
