@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from hypothesis import given, settings, strategies as st
 
+import checkpoint_spec
 from brain import Brain, BrainError, CheckpointConflict, Checkpoints
 from brain.cli import main
 from test_brain import AGENT_ENV
@@ -142,6 +143,9 @@ class CheckpointTest(unittest.TestCase):
                 saved = self.store.resume("task")
                 self.assertEqual((saved.revision, saved.progress), (rev+1, f"agent {winners[0]}"))
 
+    def test_symbolic_handover_invariants(self):
+        self.assertEqual(len(list(checkpoint_spec.check())), 10)
+
     def test_transition_table(self):
         """Exhaust the 96 abstract edges. A rejected transition is a stutter."""
         states = ("active", "blocked", "done")
@@ -155,7 +159,7 @@ class CheckpointTest(unittest.TestCase):
             values = dict(goal="g", progress="second", status=new,
                           expect=revision if matches else revision+1,
                           next_step="go" if step else None, evidence="check" if evidence else None)
-            valid = matches and old != "done" and ((evidence and not step) if new == "done" else step)
+            valid = checkpoint_spec.permits(old, new, values["expect"], step, evidence)
             if valid:
                 saved = self.store.save(task, **values)
                 self.assertEqual((saved.status, saved.revision), (new, revision+1))

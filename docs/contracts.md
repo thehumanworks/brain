@@ -119,6 +119,30 @@ exclusive lease on the code nor an atomic snapshot of a changing filesystem.
 requested state, revision match, next step and evidence, plus generated interleavings,
 two six-writer races and a handover across real Git worktrees.
 
+### Machine-checked obligations
+
+```sh
+uv run --locked --extra test python tests/checkpoint_spec.py
+```
+
+The [executable specification](../tests/checkpoint_spec.py) models one task as an
+unbounded revision and an array of snapshots. It checks ten claims with Z3. Each
+requires satisfiable premises and no satisfying counterexample. An unknown result,
+including a timeout, fails the check. The same symbolic write guard supplies expected
+answers for all 96 SQLite cases.
+
+| Assumption | Consequence |
+| --- | --- |
+| Empty journal, then any serialized sequence of writes | Valid current state by induction |
+| Accepted write | Exactly one new slot, prior records and goal preserved |
+| Rejection or completed task | No change |
+| Two enabled writers with the same expectation | Once either commits, the other cannot commit |
+| An open revision advances | Its automatic reference becomes stale and stays stale |
+
+This proves properties of the abstract transition system. The implementation link is
+tested. The solver does not verify SQLite, serialization, filesystem reads, eligibility
+heuristics or the truth of a writer's evidence.
+
 ## Dialogue eligibility
 
 The raw archive and task recall have different acceptance rules. A text row is eligible
