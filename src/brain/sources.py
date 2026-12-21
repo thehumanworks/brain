@@ -54,8 +54,18 @@ def iso_ms(value) -> int | None:
         return None
     try:
         return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp() * 1000)
-    except ValueError:
+    except (ValueError, OSError, OverflowError):
         return None
+
+
+def field_of(record: dict, key: str, expected: type):
+    """Allow absent fields in older transcript formats. Reject malformed nested shapes."""
+    value = record.get(key)
+    if value is None:
+        return expected()
+    if not isinstance(value, expected):
+        raise ValueError(f"invalid {key}")
+    return value
 
 
 def clip(text: str, limit: int = CLIP) -> str:
@@ -78,7 +88,7 @@ def content_text(content) -> str:
         elif isinstance(block, dict):
             kind = block.get("type")
             if kind in ("text", "input_text", "output_text"):
-                parts.append(block.get("text") or "")
+                parts.append(field_of(block, "text", str))
             elif kind == "image" or kind == "input_image":
                 parts.append("[image]")
             elif kind == "tool_result":
@@ -103,6 +113,8 @@ def call_text(name, args) -> str:
 
 
 def message(source_id, ts, role, kind, text) -> Parsed:
+    if not isinstance(text, str) or not isinstance(source_id, str):
+        raise ValueError("invalid message")
     text = text.strip()
     if not text:
         return Parsed()
@@ -135,9 +147,11 @@ def parse_claude(rec: dict, offset: int) -> Parsed:
     meta = {"cwd": rec["cwd"]} if rec.get("cwd") else {}
     source_id = rec.get("uuid") or f"@{offset}"
     ts = iso_ms(rec.get("timestamp"))
-    content = (rec.get("message") or {}).get("content")
+    content = field_of(rec, "message", dict).get("content")
     if isinstance(content, str):
         content = [{"type": "text", "text": slash_command(content)}]
+    if content is not None and not isinstance(content, list):
+        raise ValueError("invalid content")
     blocks = content or []
 
     role, what, parts = None, None, []
@@ -146,9 +160,9 @@ def parse_claude(rec: dict, offset: int) -> Parsed:
             continue
         btype = block.get("type")
         if btype == "text":
-            r, w, t = ("assistant" if kind == "assistant" else "user"), "text", block.get("text")
+            r, w, t = kind, "text", field_of(block, "text", str)
         elif btype == "thinking":
-            r, w, t = "assistant", "thinking", block.get("thinking")
+            r, w, t = "assistant", "thinking", field_of(block, "thinking", str)
         elif btype == "tool_use":
             r, w, t = "assistant", "tool_call", call_text(block.get("name"), block.get("input"))
         elif btype == "tool_result":
@@ -180,7 +194,7 @@ CODEX_CONTEXT = re.compile(r"^\s*(<[a-z_]+[ >]|# AGENTS\.md instructions)")
 
 def parse_codex(rec: dict, offset: int) -> Parsed:
     kind = rec.get("type")
-    p = rec.get("payload") or {}
+    p = field_of(rec, "payload", dict)
     if kind == "session_meta":
         return Parsed(meta={"cwd": p.get("cwd"), "parent_id": p.get("parent_thread_id")})
     if kind == "turn_context":
@@ -205,7 +219,8 @@ def parse_codex(rec: dict, offset: int) -> Parsed:
             return message(source_id, ts, "user", "text", text)
         return Parsed()  # developer: the system prompt, repeated in every session
     if ptype == "reasoning":
-        summary = "\n".join(s.get("text", "") for s in p.get("summary") or [] if isinstance(s, dict))
+        summary = "\n".join(field_of(s, "text", str) for s in field_of(p, "summary", list)
+                            if isinstance(s, dict))
         return message(source_id, ts, "assistant", "thinking", summary)
     if ptype in ("function_call", "custom_tool_call"):
         return message(source_id, ts, "assistant", "tool_call",
@@ -243,7 +258,7 @@ def parse_pi(rec: dict, offset: int) -> Parsed:
     if kind != "message":
         return Parsed()
 
-    m = rec.get("message") or {}
+    m = field_of(rec, "message", dict)
     role = m.get("role")
     content = m.get("content")
     if role == "user":

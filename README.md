@@ -652,6 +652,11 @@ and can be rebuilt from the transcripts that remain on disk.
 ## How it keeps up
 
 Each transcript has a checkpoint: how many bytes were read and a fingerprint of the last line.
+A malformed complete record can be skipped without hiding the rest of the file. Warnings in
+`IndexResult.errors` and on stderr give counts and the first bad decompressed byte offset
+for detected transcript errors. They omit the contents. A skipped record stays skipped
+until the file is read again from the beginning.
+
 A run skips files whose size and modification time haven't changed, reads only the new lines
 of the rest, and starts a file over if the bytes at its checkpoint no longer match (the
 transcript was rewritten). A line still being written is left for the next run. Codex
