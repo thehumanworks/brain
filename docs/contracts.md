@@ -39,6 +39,13 @@ database, compare rows, counts and search results with an independent prefix mod
 then finish a partial line. They also simulate old checkpoints that recorded a full size
 too early.
 
+For a detected malformed, newline-terminated record, define its contribution to M as
+the empty set. Validate the entire record before appending any messages or metadata
+to the batch. This preserves the prefix invariant even when a later block cannot be
+encoded in UTF-8. A torn line still waits. A storage fault still aborts the transaction.
+[Record tests](../tests/test_records.py) generate nested JSON shapes, exercise compressed
+offsets and force a failed SQLite insert.
+
 ## Locality
 
 Let R(p) be the main checkout of the nearest Git boundary of p, or p itself outside Git.

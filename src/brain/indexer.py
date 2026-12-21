@@ -29,6 +29,8 @@ def digest(line: bytes) -> str:
 
 def message_key(m) -> str:
     if m.ts is None:
+        m.text.encode()  # otherwise the hash below already checks UTF-8 encodability
+        m.source_id.encode()
         return m.source_id
     return f"{m.ts}:{digest(f'{m.role}/{m.kind}/{m.text}'.encode())}"
 
@@ -50,7 +52,7 @@ def index_all(db: sqlite3.Connection, progress=None) -> IndexResult:
         except (OSError, EOFError, zstd.ZstdError) as e:
             result.errors.append(f"{src.path}: {e}")
     try:
-        index_codex_titles(db)
+        index_codex_titles(db, result)
     except OSError as e:
         result.errors.append(f"codex titles: {e}")
     result.seconds = time.monotonic() - started
@@ -81,6 +83,7 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> 
                 result.rereads += 1
 
         rows, meta = [], {}
+        invalid, first_invalid = 0, None
         for line in f:
             if not line.endswith(b"\n"):
                 break  # still being written: picked up once it is finished
@@ -91,16 +94,27 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> 
                 continue
             try:
                 rec = json.loads(line)
-            except ValueError:
+                if not isinstance(rec, dict):
+                    raise ValueError("not an object")
+                parsed = parse(rec, offset)
+                for value in parsed.meta.values():
+                    if value is not None:
+                        if not isinstance(value, str) or "\0" in value:
+                            raise ValueError("invalid metadata")
+                        value.encode()
+                # Validate the whole record before extending the batch. An escaped
+                # unpaired surrogate parses as JSON but cannot be bound to SQLite.
+                messages = [(src.agent, src.session_id, message_key(m), m.ts, m.role, m.kind, m.text)
+                            for m in parsed.messages]
+            except (ValueError, RecursionError):
+                if first_invalid is None:
+                    first_invalid = offset
+                invalid += 1
                 continue
-            if not isinstance(rec, dict):
-                continue
-            parsed = parse(rec, offset)
             for k, v in parsed.meta.items():
                 if v and (k not in meta or k in ("title", "custom_title")):
                     meta[k] = v
-            for m in parsed.messages:
-                rows.append((src.agent, src.session_id, message_key(m), m.ts, m.role, m.kind, m.text))
+            rows.extend(messages)
             if len(rows) >= BATCH:
                 # An intermediate commit proves only that [0, pos) was read. Publish
                 # the file's size for the unchanged-file fast path only at EOF.
@@ -111,6 +125,9 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> 
     if added:
         result.files += 1
         result.messages += added
+    if invalid:
+        result.errors.append(f"{src.path}: skipped {invalid} malformed record(s), "
+                             f"first at byte {first_invalid}")
 
 
 def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
@@ -176,7 +193,7 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
     return added
 
 
-def index_codex_titles(db: sqlite3.Connection) -> None:
+def index_codex_titles(db: sqlite3.Connection, result: IndexResult) -> None:
     """Codex keeps thread names in an index file separate from its transcripts."""
     path = codex_root() / "session_index.jsonl"
     try:
@@ -187,16 +204,20 @@ def index_codex_titles(db: sqlite3.Connection) -> None:
     cp = db.execute("SELECT path, size, mtime_ns FROM checkpoints WHERE key = 'codex:titles'").fetchone()
     if cp and tuple(cp) == stat:
         return
-    titles = {}
+    titles, invalid = {}, 0
     with open(path, "rb") as f:
         for line in f:
             try:
                 rec = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and all(isinstance(rec.get(k), str) and rec[k]
-                                             for k in ("id", "thread_name")):
-                titles[rec["id"]] = rec["thread_name"]
+                if isinstance(rec, dict) and all(isinstance(rec.get(k), str) and rec[k]
+                                                 for k in ("id", "thread_name")):
+                    rec["id"].encode()
+                    rec["thread_name"].encode()
+                    titles[rec["id"]] = rec["thread_name"]
+            except (ValueError, RecursionError):
+                invalid += 1
+    if invalid:
+        result.errors.append(f"{path}: skipped {invalid} malformed title record(s)")
     with db:
         db.execute("BEGIN IMMEDIATE")
         db.executemany(
