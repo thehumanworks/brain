@@ -4,6 +4,107 @@ Run `uv run --locked --extra test python -m unittest discover -s tests`.
 The arguments below explain the properties being checked. Generated cases exercise the
 implementation. They do not constitute a proof over all inputs.
 
+## Self-update
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inspect
+    Inspect --> [*]: check only or decline
+    Inspect --> Lock: self-update or accept
+    Lock --> Pause: active owned watcher
+    Lock --> Apply: no active owned watcher
+    Pause --> Apply
+    Apply --> Scan: installed revision verified or software unchanged
+    Apply --> Release: manager failed
+    Scan --> Release: completed or failed
+    Release --> [*]: restore prior watcher state
+```
+
+The terminal browser can offer an update once per day. The check reads the
+revision of the public `main` branch via Git for eligible installations.
+`BRAIN_NO_UPDATE_CHECK=1` disables offers. No prompt text, history, local
+paths or database contents are sent for the check. Agent hooks never enter
+this path. Explicit `brain self-update --check` stops before the lock.
+
+**Guards** • An application change requires explicit consent and an unpinned
+Brain source. Use the [uv tool receipt](https://docs.astral.sh/uv/concepts/tools/)
+or matching [Nix profile](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-profile-upgrade).
+Checkouts must be clean and fast-forwardable on the official main branch.
+For a copied checkout, compare the installed Python and extension files with
+the checkout. A pending marker in the uv environment allows retrying a
+failed reinstall after Git advanced, even when the two revisions now match.
+Pinned or externally managed packages stay with their owner. Compare commits
+even when the Python package version is unchanged.
+
+**Argument** • The update lock excludes a second updater in this user cache.
+The only paths to a scan are local execution or successful package replacement
+followed by a matching installed revision. After replacement the installed
+executable performs the migration. A failed manager call cannot dispatch
+this scan. The service cleanup runs on success, exceptions and cancellation.
+It reuses the original configuration. A stopped watcher is never started.
+
+The manager and SQLite have separate transactions. A failed scan can leave
+new software installed. A hard process kill can interrupt service restoration.
+An independent foreground watcher or a declarative service stays under its
+owner's control. [Update tests](../tests/test_update.py) verify the boundaries.
+
+### Existing integrations
+
+The preview and the installed program each identify the old templates
+independently. A missing file, symlink, disabled integration or different
+executable is ineligible. For Claude Code and Codex, require the generated
+startup matcher and command, including the configured database. Preserve
+that command and append one prompt hook. For Pi, restore the placeholder
+and require the digest of the original packaged template. For the retired
+adapter remove only the generated entry in its dedicated hook file.
+
+Every successful rewrite removes its own triggering condition. A second
+run on unchanged inputs therefore writes nothing. Codex trust stays with
+Codex. A final text comparison before replacement catches intervening edits
+up to that read. This is not a lock on external settings editors.
+[Integration tests](../tests/test_upgrade_hooks.py)
+
+## Automatic format changes
+
+Let M be all original message IDs, keys, timestamps, roles, kinds and text,
+J the task revision history and C the disposable transcript offsets. For a
+supported old format, a successful schema change keeps M, never writes J and
+sets C to empty. Later scans may append messages. Only validated sessions
+can supply automatic replies.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Old
+    Old --> Copying: first writer takes SQLite lock
+    Copying --> Prepared: both available stores copied and checked
+    Prepared --> Published: stage schema edits and publish snapshot
+    Copying --> Old: copy failed
+    Prepared --> Old: edit or publication failed
+    Published --> Old: interrupted before commit
+    Published --> Current: commit schema and version together
+    Current --> Current: later opens
+```
+
+**Argument** • Both creation and migration recheck the version and schema under
+`BEGIN IMMEDIATE`. Unknown offset layouts fail before any rows are cleared.
+At most one writer can commit the transition. A second writer observes
+the committed version or retries from the original. SQLite's
+[backup API](https://www.sqlite.org/backup.html) includes committed WAL
+pages. Brain checks each copy before publishing a private sibling directory
+named `<index>.v<old>-<suffix>`. The journal, when present, is a separate
+snapshot and may advance independently. No SQL in the transition updates
+message contents or deletes messages. Scan offsets and eligibility change
+in the same transaction as the version. After a process exit SQLite can
+therefore expose only the old or the committed schema. New writers check
+the format again in each batch transaction.
+
+The snapshots use disk space and contain private data. A crash can leave
+a `.partial` directory or an extra snapshot. The argument assumes local
+SQLite locking and atomic directory rename. It covers process interruption,
+not arbitrary filesystem damage or old binaries already running without a
+version guard. [Migration tests](../tests/test_migration.py) exercise both
+stores, locked and failed writes, six contenders and an abrupt exit.
+
 ## Transcript recovery
 
 `p` counts decompressed bytes through the last complete line. `M(p)` is the set of
