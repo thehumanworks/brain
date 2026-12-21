@@ -222,6 +222,21 @@ class BrainTest(Fixture):
         self.brain.index()
         self.assertEqual(self.db.execute("SELECT title FROM sessions").fetchone()[0], "Rate limiting")
 
+    def test_title_arrives_before_session_then_watcher_stops_before_title_pass(self):
+        self.write("codex/session_index.jsonl", jsonl({"id": "one", "thread_name": "Retries"}))
+        self.brain.index()
+        transcript = "codex/sessions/2026/10/28/rollout-2026-10-28T10-00-00-one.jsonl"
+        self.write(transcript, jsonl(codex("message", role="user", content="hello")))
+        with mock.patch("brain.indexer.index_codex_titles", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.brain.index()
+        self.assertEqual(self.brain.index().messages, 0)
+        self.assertEqual(self.brain.session("one").title, "Retries")
+        self.write(transcript, jsonl(codex("message", role="assistant", content="hi")), append=True)
+        with mock.patch("brain.indexer.open", wraps=open) as opened:
+            self.assertEqual(self.brain.index().messages, 1)
+        opened.assert_called_once_with(self.root / transcript, "rb")
+
     def test_pi_session(self):
         self.write("pi/sessions/--work-site--/2026-10-28T10-00-00-000Z_01a0d077.jsonl", jsonl(
             {"type": "session", "version": 3, "id": "01a0d077", "cwd": "/work/site"},
@@ -263,7 +278,7 @@ class BrainTest(Fixture):
             upgraded.index()
             rows = [tuple(r) for r in upgraded.db.execute(
                 "SELECT session_id, kind FROM messages ORDER BY session_id, id")]
-            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(rows, [("p1", "thinking"), ("p1", "text"), ("p1", "tool_call"),
                                 ("p2", "thinking")])
 

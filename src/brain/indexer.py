@@ -47,10 +47,10 @@ def index_all(db: sqlite3.Connection, progress=None) -> IndexResult:
             progress(n, len(sources), result)
         try:
             index_file(db, src, result)
-        except (OSError, zstd.ZstdError) as e:
+        except (OSError, EOFError, zstd.ZstdError) as e:
             result.errors.append(f"{src.path}: {e}")
     try:
-        index_codex_titles(db, force=result.files > 0)
+        index_codex_titles(db)
     except OSError as e:
         result.errors.append(f"codex titles: {e}")
     result.seconds = time.monotonic() - started
@@ -102,7 +102,9 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> 
             for m in parsed.messages:
                 rows.append((src.agent, src.session_id, message_key(m), m.ts, m.role, m.kind, m.text))
             if len(rows) >= BATCH:
-                added += write(db, src, rows, meta, pos, last, stat)
+                # An intermediate commit proves only that [0, pos) was read. Publish
+                # the file's size for the unchanged-file fast path only at EOF.
+                added += write(db, src, rows, meta, pos, last, (-1, st.st_mtime_ns))
                 rows, meta = [], {}
         added += write(db, src, rows, meta, pos, last, stat)
 
@@ -116,6 +118,12 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
     times = [r[3] for r in rows if r[3] is not None]
     db.execute("BEGIN IMMEDIATE")
     try:
+        if src.agent == "codex":
+            # A title can arrive before its session. Invalidate in the same commit
+            # that creates the session, so a crash before the title pass is harmless.
+            db.execute("DELETE FROM checkpoints WHERE key = 'codex:titles' AND NOT EXISTS "
+                       "(SELECT 1 FROM sessions WHERE agent = 'codex' AND session_id = ?)",
+                       (src.session_id,))
         added = db.executemany(
             "INSERT OR IGNORE INTO messages (agent, session_id, source_id, ts, role, kind, text) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -168,9 +176,8 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
     return added
 
 
-def index_codex_titles(db: sqlite3.Connection, force: bool = False) -> None:
-    """Codex keeps thread names in an index file rather than in the transcript. Applied again
-    whenever sessions were added, since a name can be written before its session's first line."""
+def index_codex_titles(db: sqlite3.Connection) -> None:
+    """Codex keeps thread names in an index file separate from its transcripts."""
     path = codex_root() / "session_index.jsonl"
     try:
         st = path.stat()
@@ -178,7 +185,7 @@ def index_codex_titles(db: sqlite3.Connection, force: bool = False) -> None:
         return
     stat = (str(path), st.st_size, st.st_mtime_ns)
     cp = db.execute("SELECT path, size, mtime_ns FROM checkpoints WHERE key = 'codex:titles'").fetchone()
-    if cp and tuple(cp) == stat and not force:
+    if cp and tuple(cp) == stat:
         return
     titles = {}
     with open(path, "rb") as f:
@@ -187,14 +194,15 @@ def index_codex_titles(db: sqlite3.Connection, force: bool = False) -> None:
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(rec, dict) and rec.get("id") and rec.get("thread_name"):
+            if isinstance(rec, dict) and all(isinstance(rec.get(k), str) and rec[k]
+                                             for k in ("id", "thread_name")):
                 titles[rec["id"]] = rec["thread_name"]
-    db.execute("BEGIN IMMEDIATE")
-    db.executemany(
-        "UPDATE sessions SET title = ? WHERE agent = 'codex' AND session_id = ? AND title IS NOT ?",
-        [(t, i, t) for i, t in titles.items()],
-    )
-    db.execute(
-        "INSERT OR REPLACE INTO checkpoints VALUES ('codex:titles', ?, ?, ?, 0, 0, '')", stat
-    )
-    db.execute("COMMIT")
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        db.executemany(
+            "UPDATE sessions SET title = ? WHERE agent = 'codex' AND session_id = ? AND title IS NOT ?",
+            [(t, i, t) for i, t in titles.items()],
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO checkpoints VALUES ('codex:titles', ?, ?, ?, 0, 0, '')", stat
+        )
