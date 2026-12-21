@@ -154,6 +154,12 @@ Both ends of a selected turn must qualify independently. This prevents pairing a
 prompt with a reply across a **detected** missing record. It cannot detect omitted
 lines or infer a missing end-of-turn signal from a provider that never wrote one.
 
+A migration never deletes a message. A format 1 Pi reply may combine several
+blocks. Preserve the original even when its file still exists. After a crash
+or truncation this may be the only complete copy. A replay can append the
+separate blocks. If the order of keys conflicts, the session stays in
+manual search only.
+
 Format 4 discards only scan offsets when upgrading from 2 or 3. It replays available
 sources into the same unique message keys and updates eligibility separately from
 insertion. [Migration tests](../tests/test_dialogue.py) compare every original ID, key

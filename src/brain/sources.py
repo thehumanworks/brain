@@ -353,10 +353,6 @@ def discover() -> Iterator[SourceFile]:
             seen.add(m.group(1))
             yield SourceFile("codex", path, m.group(1))
 
-    for path in pi_paths():
-        yield SourceFile("pi", path, path.stem.rsplit("_", 1)[-1])
-
-
-def pi_paths() -> list[Path]:
     root = pi_root()
-    return [*root.glob("sessions/*/*.jsonl"), *root.glob("bots/*/sessions/*.jsonl")]
+    for path in [*root.glob("sessions/*/*.jsonl"), *root.glob("bots/*/sessions/*.jsonl")]:
+        yield SourceFile("pi", path, path.stem.rsplit("_", 1)[-1])

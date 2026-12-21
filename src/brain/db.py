@@ -5,7 +5,6 @@ import sqlite3
 from pathlib import Path
 
 from brain.errors import IndexFormatError
-from brain.sources import pi_paths
 
 # 2 split Pi replies into blocks. 3 reserves size = -1 for unfinished scans.
 # 4 tracks dialogue eligibility. 5 checks complete lines and the order of replayed keys.
@@ -72,22 +71,11 @@ def default_path() -> Path:
     return data / "brain" / "index.db"
 
 
-def upgrade(db: sqlite3.Connection, version: int) -> None:
-    """Bring an older index up to this format. From 1: Pi sessions are read again from their
-    transcripts, so their replies split into blocks. Only those indexing will find again are: a
-    session whose transcript is gone, or elsewhere, keeps the messages it has."""
-    found = {str(p) for p in pi_paths()} if version == 1 else set()
+def upgrade(db: sqlite3.Connection) -> None:
+    """Preserve the archive, including unsplit Pi messages from format 1."""
     db.execute("BEGIN IMMEDIATE")
     try:
         version = db.execute("PRAGMA user_version").fetchone()[0]  # another writer may have won
-        if version == 1:
-            for session_id, path in db.execute(
-                    "SELECT session_id, path FROM sessions WHERE agent = 'pi'").fetchall():
-                if path in found:
-                    db.execute("DELETE FROM messages WHERE agent = 'pi' AND session_id = ?",
-                               (session_id,))
-                    db.execute("UPDATE sessions SET messages = 0 WHERE agent = 'pi' AND session_id = ?",
-                               (session_id,))
         if version in (1, 2, 3):
             # A stored 'text' row alone cannot distinguish a tool argument or
             # progress report from a final reply. Recheck original records once.
@@ -128,7 +116,7 @@ def connect(path: Path | None = None, *, readonly: bool = False,
             db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
         elif 1 <= version < VERSION:
             if not readonly:
-                upgrade(db, version)
+                upgrade(db)
         elif version != VERSION:
             raise IndexFormatError(f"{path} has index format {version}, this brain expects "
                                    f"{VERSION}. Use a compatible brain or choose another --db.")

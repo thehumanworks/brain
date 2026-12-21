@@ -643,9 +643,9 @@ For Pi use `brain install --pi` or link `integrations/pi/brain-brief.ts` into
 
 ## What it reads
 
-**Format 5 upgrade** • Stop the old watcher, back up the index and task journal,
-upgrade the CLI and watcher together, then run `brain index`. This rereads available
-transcripts once, even from format 4. Earlier binaries cannot open format 5.
+**Format 5** • Brain retains indexed messages from formats 1–4 and rereads available
+transcripts once. A format 1 Pi reply can appear beside its newly separated blocks.
+Earlier binaries cannot open format 5.
 
 | Agent | Transcripts | Moved with |
 |---|---|---|
