@@ -184,6 +184,23 @@ the JSON empty response is just five bytes. This proves an output bound and elig
 under the recorded classifications. It cannot prove semantic relevance, completeness
 outside the candidate window or that a past claim is true.
 
+### One busy session
+
+Let H be the ranked hits after project, source and session exclusions. Only
+the first 64 can supply an answer. Also check the first hit from each of the
+first 64 distinct (agent, session) pairs in H. Each additional session
+can veto a weaker winner or a tied winner with different text. On equal
+coverage prefer the original citation over a matching duplicate.
+
+**Bound** • For a limit L ≥ 1 the two sets overlap on at least the first hit
+when H is nonempty. Their union therefore contains at most 2L − 1 hits
+(127 here). The original turns and their relative order stay fixed.
+An extra session can never win. Every original tie still exists and extra
+evidence can only weaken support for a partial match. The result is thus
+the original citation or silence. [Generated tests](../tests/test_recall.py)
+check both properties. This does not bound the number of rows SQLite reads.
+A 65th session or a later hit within a displaced session can still be missed.
+
 ### Regression fixture
 
 ```sh

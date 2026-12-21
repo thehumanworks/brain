@@ -125,6 +125,36 @@ def _cite(project: str, reply: ReplyMatch, left: int | None = None) -> ReplyMatc
     return replace(reply, text=text, ref=f"r.{reply.id}.{left}.{key}")
 
 
+class _Rival(ReplyMatch):
+    """A reply outside the selection window can veto a result but cannot be selected."""
+
+    __slots__ = ()
+
+
+def _window(db: sqlite3.Connection, rows: Iterable[tuple[str, str, int]], limit: int = 64):
+    """Keep the first hits plus one objection per displaced session, up to 2*limit-1."""
+    candidates = defaultdict(set)
+    mirrors = set()
+    additional = set()
+    count = 0
+    for agent, session, mid in rows:
+        key = agent, session
+        if key in mirrors:
+            continue
+        if key not in candidates and bridged(db, agent, session):
+            mirrors.add(key)
+            continue
+        if count >= limit:
+            if key in candidates:
+                continue
+            additional.add(key)
+        candidates[key].add(mid)
+        count += 1
+        if len(candidates) == limit:
+            break
+    return candidates, additional
+
+
 def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
              exclude: set[str], *, anchor: int | None = None) -> Iterator[ReplyMatch]:
     if db.execute("PRAGMA user_version").fetchone()[0] < 4:
@@ -153,21 +183,9 @@ def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
             {order}""",
         (value, json.dumps(cwds), json.dumps(sorted(exclude)), json.dumps(AGENTS)),
     )
-    candidates = defaultdict(set)
-    mirrors = set()
-    count = 0
-    for agent, session, mid in rows:
-        key = agent, session
-        if key in mirrors:
-            continue
-        if key not in candidates and bridged(db, agent, session):
-            mirrors.add(key)
-            continue
-        candidates[key].add(mid)
-        count += 1
-        if count >= 64:
-            break
+    candidates, additional = _window(db, rows)
     for (agent, session), hits in candidates.items():
+        match = _Rival if (agent, session) in additional else ReplyMatch
         for prompt, answer in _turns(db, agent, session, hits):
             request = db.execute("SELECT text FROM messages WHERE id = ?", (prompt,)).fetchone()[0]
             request = request.split(CODEX_REQUEST, 1)[-1].strip()
@@ -178,7 +196,7 @@ def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
                 continue
             matched = _match(terms, request + "\n" + reply) if anchor is None else ()
             if matched or answer == anchor:
-                yield ReplyMatch(agent, session, answer, ts, reply, matched)
+                yield match(agent, session, answer, ts, reply, matched)
 
 
 def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
@@ -216,8 +234,10 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
             # Equal coverage in one conversation means the later answer wins.
             if key not in best or len(reply.matched) >= len(best[key].matched):
                 best[key] = reply
-    winners = sorted(best.values(), key=lambda r: (len(r.matched), r.ts or 0, r.id), reverse=True)
-    if not winners:
+    # A rival tied on coverage can challenge the content but cannot replace the citation.
+    winners = sorted(best.values(), key=lambda r: (len(r.matched), not isinstance(r, _Rival),
+                                                   r.ts or 0, r.id), reverse=True)
+    if not winners or isinstance(winners[0], _Rival):
         return None
     top = winners[0]
     if any(len(r.matched) == len(top.matched) and r.text != top.text for r in winners[1:]):
