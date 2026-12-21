@@ -106,6 +106,12 @@ class UpdateTest(Fixture):
         self.assertEqual(self.version(), db.VERSION)
         self.upgrade.assert_not_called()
 
+    def test_bootstrap_preview_repeats_the_command_available_to_old_installs(self):
+        with patch.object(package, "launcher", return_value=self.root / "cache/bin/brain"):
+            cli.main(["self-update", "--check"])
+        self.assertIn(f"uvx --isolated git+{package.UPSTREAM} self-update", self.output.getvalue())
+        self.upgrade.assert_not_called()
+
     def test_machine_commands_and_disabled_browser_never_probe(self):
         for flag in ("CODEX_THREAD_ID", "CI", "NO_UPDATE_NOTIFIER", "BRAIN_NO_UPDATE_CHECK"):
             with patch.dict(os.environ, {flag: "1"}):
@@ -204,6 +210,7 @@ class UpdateTest(Fixture):
 class PackageTest(Fixture):
     def setUp(self):
         super().setUp()
+        self.root = self.root.resolve()
         self.program = self.root / "bin/brain"
         self.prefix = self.root / "tools/brain"
         self.command = self.prefix / "bin/brain"
