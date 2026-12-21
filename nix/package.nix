@@ -30,6 +30,7 @@ python314Packages.buildPythonApplication {
     git
     nodejs
     python314Packages.hypothesis
+    python314Packages.z3-solver
   ];
   checkPhase = ''
     runHook preCheck

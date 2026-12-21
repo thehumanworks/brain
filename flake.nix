@@ -102,6 +102,7 @@
               (pkgs.python314.withPackages (ps: [
                 ps.prompt-toolkit
                 ps.hypothesis
+                ps.z3-solver
               ]))
               pkgs.uv
               pkgs.nixfmt
