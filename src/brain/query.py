@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 
+from brain.errors import BrainError, MessageNotFound
 from brain.models import Hit, Message, MessagePage, Session
 
 # Tool calls (whole files written), tool output and injected context match a lot of words
@@ -133,62 +134,59 @@ def sessions(db: sqlite3.Connection, filters: Filters, limit: int = 20,
     )]
 
 
-def find_sessions(db: sqlite3.Connection, ref: str) -> list[Session]:
-    """Sessions whose id equals, starts with or (hyphens aside) ends with `ref`."""
-    flat = ref.replace("-", "").lower()
+def find_sessions(db: sqlite3.Connection, ref: str, agent: str | None = None) -> list[Session]:
+    """An exact id outranks partial matches, including newer sessions."""
+    if not ref:
+        return []
     return [Session(**dict(r)) for r in db.execute(
         f"""SELECT {SESSION_COLUMNS} FROM sessions s
-           WHERE session_id = :ref OR session_id LIKE :prefix
-              OR (length(:flat) >= 6 AND replace(lower(session_id), '-', '') LIKE :suffix)
-           ORDER BY updated_at DESC LIMIT 10""",
-        {"ref": ref, "prefix": f"{ref}%", "flat": flat, "suffix": f"%{flat}"},
+           WHERE (:agent IS NULL OR agent = :agent)
+             AND (session_id = :ref OR substr(lower(session_id), 1, length(:ref)) = lower(:ref)
+                  OR (length(:flat) >= 6 AND
+                      substr(replace(lower(session_id), '-', ''), -length(:flat)) = :flat))
+           ORDER BY session_id = :ref DESC, updated_at DESC, agent, session_id LIMIT 10""",
+        {"ref": ref, "agent": agent, "flat": ref.replace("-", "").lower()},
     )]
 
 
-def messages(db: sqlite3.Connection, agent: str, session_id: str, at: int | None = None,
-             context: int = 10, tools: bool = True) -> list[Message]:
-    """A session's messages in order; with `at`, only the `context` either side of that one."""
-    rows = [Message(**dict(r)) for r in db.execute(
-        "SELECT id, ts, role, kind, text FROM messages WHERE agent = ? AND session_id = ? "
-        "ORDER BY ts, id", (agent, session_id))]
-    if not tools:
-        rows = [r for r in rows if r.kind not in ("tool_call", "tool_result") or r.id == at]
-    idx = next((i for i, r in enumerate(rows) if r.id == at), None)
-    if idx is None:
-        return rows
-    return rows[max(0, idx - context): idx + context + 1]
-
-
-def page(db: sqlite3.Connection, agent: str, session_id: str, offset: int = 0, limit: int = 30,
+def page(db: sqlite3.Connection, agent: str, session_id: str, offset: int = 0, limit: int | None = 30,
          anchor: int | None = None, context: int = 5, tools: bool = True,
          keep: int | None = None) -> MessagePage:
     """`limit` messages from `offset`, or from `context` before `anchor`; without `tools`, tool
     calls and results other than `keep` are left out. Run it in one transaction, so the total,
-    the anchor's position and the rows agree."""
+    the anchor's position and the rows agree. `limit=None` requests a symmetric window
+    around a retained anchor, or the full conversation if no anchor was supplied."""
+    if context < 0:
+        raise BrainError("context must be nonnegative")
     where = "agent = :agent AND session_id = :session"
     params = {"agent": agent, "session": session_id, "keep": keep}
     if not tools:
         where += " AND (kind NOT IN ('tool_call', 'tool_result') OR id = :keep)"
     total = db.execute(f"SELECT count(*) FROM messages WHERE {where}", params).fetchone()[0]
     if anchor is not None:
+        if not -(1 << 63) <= anchor < 1 << 63:
+            raise MessageNotFound(anchor, session_id)
         target = db.execute(
             "SELECT ts FROM messages WHERE agent = :agent AND session_id = :session AND id = :anchor",
             {**params, "anchor": anchor},
         ).fetchone()
-        if target:
-            # Find the insertion position even when hiding tools hides the anchor.
-            # SQLite sorts NULL timestamps first; equal timestamps use message IDs.
-            position = db.execute(
-                f"SELECT count(*) FROM messages WHERE {where} AND (ts < :ts "
-                "OR (ts IS NULL AND :ts IS NOT NULL) OR (ts IS :ts AND id < :anchor))",
-                {**params, "anchor": anchor, "ts": target["ts"]},
-            ).fetchone()[0]
-            offset = max(0, position - context)
+        if target is None:
+            raise MessageNotFound(anchor, session_id)
+        # Find the insertion position even when hiding tools hides the anchor.
+        # SQLite sorts NULL timestamps first; equal timestamps use message IDs.
+        position = db.execute(
+            f"SELECT count(*) FROM messages WHERE {where} AND (ts < :ts "
+            "OR (ts IS NULL AND :ts IS NOT NULL) OR (ts IS :ts AND id < :anchor))",
+            {**params, "anchor": anchor, "ts": target["ts"]},
+        ).fetchone()[0]
+        offset = max(0, position - context)
+        if limit is None:
+            limit = min(total, position - offset + 1 + context)
     offset = max(0, min(offset, max(0, total - 1)))
     rows = db.execute(
         f"SELECT id, ts, role, kind, text FROM messages WHERE {where} "
         "ORDER BY ts, id LIMIT :limit OFFSET :offset",
-        {**params, "limit": limit, "offset": offset},
+        {**params, "limit": total if limit is None else limit, "offset": offset},
     )
     return MessagePage([Message(**dict(r)) for r in rows], offset, total)
 

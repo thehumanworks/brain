@@ -10,6 +10,13 @@ class IndexFormatError(BrainError):
     """The index was written by a version of brain with a different format."""
 
 
+class MessageNotFound(BrainError):
+    def __init__(self, anchor: int, session_id: str):
+        super().__init__(f"no message {anchor} in session {session_id!r}")
+        self.anchor = anchor
+        self.session_id = session_id
+
+
 class SessionNotFound(BrainError):
     def __init__(self, ref: str):
         super().__init__(f"no session matches {ref!r}")

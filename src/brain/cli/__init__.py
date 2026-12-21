@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import time
 from dataclasses import asdict
@@ -61,6 +62,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("show", help="print a session's messages")
     p.add_argument("session", help="session id, or its start or last 8 characters")
+    p.add_argument("--agent", help="disambiguate an id shared between agents")
     p.add_argument("--at", type=int, help="centre on this message id (from search)")
     p.add_argument("-C", "--context", type=int, default=10, help="messages either side of --at")
     p.add_argument("--full", action="store_true", help="don't shorten long messages")
@@ -109,7 +111,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(130)
     except BrokenPipeError:
         sys.stderr.close()
-    except BrainError as e:
+    except (BrainError, sqlite3.Error) as e:
         sys.exit(str(e))
 
 
@@ -233,8 +235,15 @@ def cmd_watch(args) -> None:
                     f"{result.files} transcripts ({result.seconds:.1f}s)")
 
 
+def reader(path: Path | None) -> Brain:
+    path = path or default_path()
+    if not path.exists():
+        raise BrainError(f"no index at {tilde(str(path))}: run `brain index` first")
+    return Brain(path, readonly=True)
+
+
 def cmd_search(args) -> None:
-    with Brain(args.db) as brain:
+    with reader(args.db) as brain:
         hits = brain.search(" ".join(args.query), **filters(args), limit=args.limit,
                             per_session=args.per_session, raw=args.raw, any_term=args.any)
     if args.json:
@@ -249,11 +258,11 @@ def cmd_search(args) -> None:
         print(f"  session {short_id(hit.session_id)}  msg {hit.id}  {hit.role}/{hit.kind}")
         print("  " + " ".join(hit.snippet.split()))
         print()
-    log("open one with: brain show <session> --at <msg>")
+    log("open one with: brain show <session> --agent <agent> --at <msg> -C 2")
 
 
 def cmd_list(args) -> None:
-    with Brain(args.db) as brain:
+    with reader(args.db) as brain:
         rows = brain.sessions(**filters(args), limit=args.limit, subagents=args.all)
     if args.json:
         dump(rows)
@@ -269,13 +278,13 @@ def cmd_list(args) -> None:
 
 
 def cmd_show(args) -> None:
-    with Brain(args.db) as brain:
+    with reader(args.db) as brain:
         try:
-            s = brain.session(args.session)
+            s = brain.session(args.session, agent=args.agent)
         except SessionNotFound as e:
             sys.exit(str(e))
         except AmbiguousSession as e:
-            log(f"{e}:")
+            log(f"{e}. Use the full id and --agent to choose one:")
             for m in e.matches:
                 log(f"  {m.agent} {m.session_id}  {tilde(m.cwd)}  {oneline(m.title)}")
             sys.exit(1)
@@ -417,7 +426,7 @@ def relative(path: str, bases: list[str]) -> str:
 
 
 def cmd_stats(args) -> None:
-    with Brain(args.db) as brain:
+    with reader(args.db) as brain:
         stats = brain.stats()
     for a in stats.agents:
         print(f"{a.agent:6} {a.sessions:6} sessions {a.messages:9} messages  "
