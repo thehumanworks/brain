@@ -7,7 +7,7 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
 
 from brain.api import Brain
@@ -28,6 +28,8 @@ STOP = frozenset("""
 """.split())
 TERM = re.compile(r"\w+(?:[./-]\w+)*")
 SYMBOL = re.compile(r"[a-z][A-Z]|[A-Z]{6,}|\w_\w|\w+/\w+|\w+-\d+|\w+\.[A-Za-z]\w*")
+EXCERPT = 320
+PASSAGE = EXCERPT - 4  # room for a marker at each end
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,9 +86,13 @@ def _terms(task: str) -> dict[str, bool]:
     return terms
 
 
+def _whole(term: str) -> str:
+    return r"(?<!\w)" + re.escape(term) + r"(?!\w)"
+
+
 def _overlap(terms: dict[str, bool], text: str) -> tuple[str, ...]:
     text = text.casefold()
-    return tuple(t for t in terms if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", text))
+    return tuple(t for t in terms if re.search(_whole(t), text))
 
 
 def _candidate(terms: dict[str, bool], matched: tuple[str, ...]) -> bool:
@@ -132,16 +138,47 @@ def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> 
             answer = mid if dialogue else None
 
 
-def _cite(project: str, reply: ReplyMatch, left: int | None = None) -> ReplyMatch:
+def _passage(text: str, terms: dict[str, bool], width: int = PASSAGE) -> int:
+    """Maximize distinct complete identifiers, then distinct complete query terms."""
+    last = len(text) - width
+    if last <= 0:
+        return 0
+    folded = text.casefold()
+    # Folded indices are not always original character indices (e.g. Straße).
+    offsets = (range(len(text)) if len(folded) == len(text) else
+               [i for i, c in enumerate(text) for _ in c.casefold()])
+    events = defaultdict(int)
+    for term, identifier in terms.items():
+        weight = len(terms) + 1 if identifier else 1
+        covered = 0
+        # An occurrence [a,b) fits at each left edge from b-width to a.
+        # Count each term once even if its occurrences or their ranges overlap.
+        for hit in re.finditer(f"(?={_whole(term)})", folded):
+            first = max(covered, offsets[hit.start() + len(term) - 1] + 1 - width)
+            stop = min(last, offsets[hit.start()]) + 1
+            if first < stop:
+                events[first] += weight
+                events[stop] -= weight
+                covered = stop
+    best = score = left = 0
+    for first, stop in pairwise(sorted(events)):
+        score += events[first]
+        if score > best:
+            best = score
+            # Leave up to 80 characters before the earliest hit for context.
+            left = last if stop == last + 1 else max(first, stop - 1 - 80)
+    return left
+
+
+def _cite(project: str, reply: ReplyMatch, *, terms: dict[str, bool] | None = None,
+          left: int = 0) -> ReplyMatch:
     """Keep the same neighborhood on lookup without storing the user's query."""
     text = " ".join(reply.text.split())
-    if left is None:
-        start = min((m.start() for t in reply.matched if (m := re.search(re.escape(t), text, re.I))),
-                    default=0)
-        left = max(0, min(start - 80, len(text) - 316)) if len(text) > 320 else 0
+    if terms and len(text) > EXCERPT:
+        left = _passage(text, {t: terms[t] for t in reply.matched})
     key = _fingerprint(project, reply.agent, reply.session_id, reply.id, reply.ts, reply.text, left)
-    if len(text) > 320:
-        text = ("… " if left else "") + text[left:left+316] + (" …" if left + 316 < len(text) else "")
+    if len(text) > EXCERPT:
+        text = ("… " if left else "") + text[left:left+PASSAGE] + (" …" if left + PASSAGE < len(text) else "")
     return replace(reply, text=text, ref=f"r.{reply.id}.{left}.{key}")
 
 
@@ -253,7 +290,7 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
     if not _supported(terms, top.matched, others):
         return None
     # Disagreement after the first 320 characters still matters.
-    return _cite(store.project, top)
+    return _cite(store.project, top, terms=terms)
 
 
 def open_reference(ref: str, *, path: str | Path = ".", db: str | Path | None = None,
@@ -272,7 +309,7 @@ def open_reference(ref: str, *, path: str | Path = ".", db: str | Path | None = 
         return None
     with Brain(index, readonly=True, timeout=0.2) as reader, reader.snapshot():
         for reply in _replies(reader.db, path, {}, excluded, anchor=int(match[1])):
-            cited = _cite(store.project, reply, int(match[2]))
+            cited = _cite(store.project, reply, left=int(match[2]))
             if cited.ref == ref:
                 return cited
     return None

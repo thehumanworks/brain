@@ -241,6 +241,27 @@ linked queries went unanswered. This experiment measures selection, without
 assessing excerpt quality or whether an agent solved a task. Both splits share
 repositories. Future ranking changes need fresh confirmation queries.
 
+### What fits in a reply
+
+Leave short replies intact. For longer replies choose a 316-character passage in
+the whitespace-normalized answer. Reserve four characters for omission markers.
+Maximize the number of distinct complete matched identifiers, then the number of
+distinct complete matched terms. A term found only in the request earns no credit.
+
+**Argument** • For an occurrence [a,b) and width w, the integer starts that include
+it are exactly [b−w,a], intersected with valid passage starts. Union the intervals
+for each term so repetitions earn one vote. For k terms, give each identifier
+weight k+1 and each other term weight one. A single extra identifier outweighs
+all ordinary terms. The total is constant between consecutive interval boundaries.
+Sweeping those boundaries therefore visits every possible score. No hit gives
+the prefix. A reference saves the chosen position, so looking it up needs no query.
+
+[Generated tests](../tests/test_references.py) compare the result with every
+possible slice on short strings, including Unicode case folding and overlapping
+terms. For the 310 correct report selections across both splits above, 225 of
+295 matched identifiers appeared in the previous excerpts and 284 in the new ones.
+This counts visible terms. It cannot measure the truth or clarity of an excerpt.
+
 ## First-prompt hooks
 
 ```mermaid
