@@ -14,21 +14,47 @@ let
   # The agents `installHooks` sets up: those Home Manager configures, and those whose directory
   # exists at the switch, as bare `brain install` would choose them.
   home = config.home.homeDirectory;
+  # Keep previous selections without taking ownership of any agent settings.
+  legacyOption = lib.mkOption {
+    type = lib.types.bool;
+    default = false;
+    visible = false;
+    description = "Include this agent in Brain's hook installation.";
+  };
+  selected = lib.filter (agent: agent.selected) agents;
+  # Older integrations followed the directories of their Home Manager modules.
+  # Reuse only these absolute paths. Explicit Brain settings always win.
+  paths =
+    lib.optionalAttrs (selected != [ ]) (
+      lib.filterAttrs (
+        name: value:
+        lib.elem name (map (agent: agent.variable) selected)
+        && builtins.isString value
+        && lib.hasPrefix "/" value
+      ) config.home.sessionVariables
+    )
+    // cfg.environment;
   agents = [
     {
       flag = "--claude";
+      selected = cfg.enableClaudeIntegration;
+      variable = "CLAUDE_CONFIG_DIR";
       module = "claude-code";
-      dir = cfg.environment.CLAUDE_CONFIG_DIR or "${home}/.claude";
+      dir = paths.CLAUDE_CONFIG_DIR or "${home}/.claude";
     }
     {
       flag = "--codex";
+      selected = cfg.enableCodexIntegration;
+      variable = "CODEX_HOME";
       module = "codex";
-      dir = cfg.environment.CODEX_HOME or "${home}/.codex";
+      dir = paths.CODEX_HOME or "${home}/.codex";
     }
     rec {
       flag = "--pi";
+      selected = cfg.enablePiIntegration;
+      variable = "PI_CODING_AGENT_DIR";
       module = "pi-coding-agent";
-      dir = cfg.environment.PI_CODING_AGENT_DIR or "${home}/.pi/agent";
+      dir = paths.PI_CODING_AGENT_DIR or "${home}/.pi/agent";
       # `brain install` replaces a link to the extension with a file, so one that Home Manager
       # links (the README's `home.file` line) is left to it: the next switch would fail on it.
       unless = "[[ $(realpath -m ${lib.escapeShellArg "${dir}/extensions/brain-brief.ts"}) == ${builtins.storeDir}/* ]]";
@@ -38,7 +64,7 @@ let
     agent:
     let
       used =
-        if config.programs.${agent.module}.enable or false then
+        if agent.selected || (config.programs.${agent.module}.enable or false) then
           "true"
         else
           "[[ -d ${lib.escapeShellArg agent.dir} ]]";
@@ -48,15 +74,13 @@ let
   # The hooks name the profile's `brain`, which updates leave in place, rather than the store
   # path: Codex would ask to trust the hook again after every update.
   profileBin = lib.escapeShellArg "${config.home.profileDirectory}/bin";
-  environment = lib.escapeShellArgs (
-    lib.mapAttrsToList (name: value: "${name}=${value}") cfg.environment
-  );
+  environment = lib.escapeShellArgs (lib.mapAttrsToList (name: value: "${name}=${value}") paths);
   index = lib.optionalString (
     cfg.environment ? BRAIN_DB
   ) "--db ${lib.escapeShellArg cfg.environment.BRAIN_DB}";
   installHooks = ''
     brainHooks=()
-    ${lib.concatMapStringsSep "\n" chooseAgent agents}
+    ${lib.concatMapStringsSep "\n" chooseAgent (if selected == [ ] then agents else selected)}
     if (( ''${#brainHooks[@]} )); then
       run env PATH=${profileBin}:"$PATH" ${environment} ${lib.getExe cfg.package} ${index} \
         install --quiet "''${brainHooks[@]}" \
@@ -87,28 +111,13 @@ in
         "package"
         "pollInterval"
         "environment"
-      ]
-    # Claude Code and Codex write their own settings files. Setting their hooks through Home
-    # Manager either replaced those files or made them read-only, so the hooks are left to
-    # `brain install`, which adds them to the files as they are.
-    ++
-      map
-        (
-          name:
-          lib.mkRemovedOptionModule [ "programs" "brain" name ] ''
-            Home Manager no longer writes the agents' settings for brain's hooks. Set
-            `programs.brain.installHooks = true;` instead: at every switch it runs
-            `brain install`, which adds the hook to each agent's own settings and leaves the rest
-            of them alone. See "Agent hooks with Home Manager" in brain's README.
-          ''
-        )
-        [
-          "enableClaudeIntegration"
-          "enableCodexIntegration"
-          "enablePiIntegration"
-        ];
+      ];
 
   options.programs.brain = {
+    enableClaudeIntegration = legacyOption;
+    enableCodexIntegration = legacyOption;
+    enablePiIntegration = legacyOption;
+
     enable = lib.mkEnableOption "brain, with continuous indexing of local agent conversation history";
 
     package = lib.mkOption {
@@ -147,14 +156,15 @@ in
 
     installHooks = lib.mkOption {
       type = lib.types.bool;
-      default = false;
+      default = selected != [ ];
+      defaultText = lib.literalExpression "enableClaudeIntegration || enableCodexIntegration || enablePiIntegration";
       example = true;
       description = ''
-        Whether to run `brain install` at every switch for Claude Code, Codex and Pi: each one
-        Home Manager configures, and each whose directory exists. It adds brain's first-prompt
-        hooks to the agent's own settings, or Pi's extension, and changes nothing else in them;
-        it prints only what it changed. The hooks name the profile's `brain`, so they stay as
-        they are across updates, and so does Codex's trust in its hook.
+        Run `brain install` at every switch for Claude Code, Codex and Pi. If an
+        existing configuration selects individual agents, only those agents get hooks.
+        Otherwise Brain detects agents configured by Home Manager or present on disk.
+        The installer merges hooks into writable settings and uses the stable profile
+        path. An explicit `false` skips installation in either case.
 
         A settings file Home Manager links from the store cannot be changed: the switch carries
         on with a warning, and the hook is declared in Nix instead (see brain's README). Turning
@@ -199,7 +209,7 @@ in
       Unit.Description = "Index Claude Code, Codex and Pi conversation history";
       Service = {
         ExecStart = "${lib.getExe cfg.package} watch --interval ${toString cfg.pollInterval}";
-        Environment = lib.mapAttrsToList (name: value: quoteEnvironment "${name}=${value}") cfg.environment;
+        Environment = lib.mapAttrsToList (name: value: quoteEnvironment "${name}=${value}") paths;
         Restart = "always";
         RestartSec = 30;
         Nice = 10;
