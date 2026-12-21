@@ -8,12 +8,13 @@ from unittest.mock import patch
 
 from hypothesis import given, settings, strategies as st
 
-from brain import Checkpoints, ReplyMatch, TaskMatch, recall
+from brain import Checkpoints, ReplyMatch, TaskMatch, recall, retrieval
 from brain.cli import main
 from brain.retrieval import _candidate, _supported
 from recall_eval import CASES, SILENT, corpus
-from test_brain import Fixture, claude, jsonl
+from test_brain import Fixture, claude, codex, jsonl
 from test_project import git
+from test_records import CODEX
 
 
 class RetrievalQualityTest(unittest.TestCase):
@@ -88,6 +89,37 @@ class RecallTest(Fixture):
         self.write(f"claude/projects/x/{sid}.jsonl", jsonl(*(
             claude(str(i), r, t, cwd=str(top or self.top)) for i, (r, t) in enumerate(parts))))
 
+    @given(st.integers(1, 16), st.lists(st.tuples(st.sampled_from(["codex", "pi"]),
+                                                   st.integers(1, 12).map(str)), max_size=100))
+    def test_hit_window_includes_the_top_hits_and_first_hit_of_each_top_session(self, limit, keys):
+        rows = [(a, s, i) for i, (a, s) in enumerate(keys)]
+        found, additional = retrieval._window(self.db, rows, limit)
+        expected_sessions = list(dict.fromkeys(keys))[:limit]
+        selected = set(range(min(limit, len(keys))))
+        expected = selected | {keys.index(key) for key in expected_sessions}
+        self.assertEqual(list(found), expected_sessions)
+        self.assertEqual(additional, set(expected_sessions) - set(keys[:limit]))
+        self.assertEqual({i for hits in found.values() for i in hits}, expected)
+        self.assertLessEqual(len(expected), 2 * limit - 1)
+
+    @settings(max_examples=50, deadline=None)
+    @given(st.lists(st.tuples(st.booleans(), st.integers(3, 4), st.integers(0, 3)), max_size=10))
+    def test_rivals_can_only_suppress_the_existing_answer(self, cases):
+        words = ("invoice", "webhooks", "ledger", "delivery")
+        choices = []
+        all_replies = []
+        for i, (extra, score, text) in enumerate(cases):
+            reply = retrieval._Rival if extra else ReplyMatch
+            item = reply("pi", str(i), i + 1, i, f"Report number {text} is complete.", words[:score])
+            if not extra:
+                choices.append(item)
+            all_replies.append(item)
+        with patch.object(retrieval, "_replies", side_effect=[choices, all_replies]):
+            before, after = self.ask(" ".join(words)), self.ask(" ".join(words))
+        if after is not None:
+            self.assertIs(type(after), ReplyMatch)
+            self.assertEqual(after, before)
+
     def test_exclusions_precede_the_candidate_limit(self):
         outside = self.top.parent / "outside"
         outside.mkdir()
@@ -116,6 +148,40 @@ class RecallTest(Fixture):
         self.conversation("two", ("user", self.query), ("assistant", "Deduplicate only by invoice ID."))
         self.brain.index()
         self.assertIsNone(self.ask())
+
+    def test_a_long_session_cannot_crowd_out_another_agents_objection(self):
+        turns = [("user", f"{self.query} {i}") for i in range(100)]
+        self.conversation("long", *turns, ("assistant", self.reply))
+        self.brain.index()
+        selected = self.ask()
+        self.assertEqual(selected.session_id, "long")
+        self.write(CODEX, jsonl(
+            {"type": "session_meta", "payload": {"cwd": str(self.top)}},
+            codex("message", role="user", content="Investigate invoice webhooks delivery in the payments ledger"),
+            codex("message", role="assistant", content="Use only the invoice ID.")))
+        self.brain.index()
+        self.assertIsNone(self.ask())
+        self.assertEqual(self.ask(exclude=["b"]), selected)
+
+    def test_a_displaced_session_can_never_supply_a_new_hint(self):
+        # The first 64 hits have no answer at all. The only completed turn
+        # belongs to a session outside the selection window.
+        self.conversation("unfinished", *(("user", f"{self.query} {i}") for i in range(100)))
+        self.conversation("other", ("user", "Investigate invoice webhooks delivery in the payments ledger"),
+                          ("assistant", self.reply))
+        self.brain.index()
+        self.assertIsNone(self.ask())
+        self.assertEqual(self.ask(exclude=["unfinished"]).session_id, "other")
+
+    def test_identical_answer_outside_the_cutoff_cannot_change_the_reference(self):
+        self.conversation("long", *(("user", f"{self.query} {i}") for i in range(100)),
+                          ("assistant", self.reply))
+        self.brain.index()
+        before = self.ask()
+        self.conversation("elsewhere", ("user", "Investigate invoice webhooks delivery in the payments ledger"),
+                          ("assistant", self.reply))
+        self.brain.index()
+        self.assertEqual(self.ask(), before)
 
     def test_never_borrow_an_answer_from_another_turn(self):
         tool = [{"type": "tool_use", "name": "Read", "input": {"path": self.query}}]
