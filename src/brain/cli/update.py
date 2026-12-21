@@ -169,7 +169,11 @@ def run(args) -> None:
     describe(plan)
     if args.check:
         if plan.available:
-            command = ["brain", *(["--db", str(plan.path)] if args.db else []), "self-update"]
+            command = (["brain"] if plan.package.program == package.launcher()
+                       else ["uvx", "--isolated", f"git+{package.UPSTREAM}"])
+            if args.db:
+                command.extend(["--db", str(plan.path)])
+            command.append("self-update")
             if args.local:
                 command.append("--local")
             print(f"Run `{shlex.join(command)}` to apply")
