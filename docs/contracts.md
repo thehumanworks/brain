@@ -187,6 +187,15 @@ and text, including absent transcripts, and check that replay leaves the journal
 
 ## Task recall
 
+**Named handoff** • Before topic matching, recognize a whole request of the form
+`resume task ID`, `continue task ID` or `brain resume ID`, optionally preceded by
+`please`. The ID is one token, optionally in backticks. Match the verb without
+regard to case and the ID exactly. Only that project's current record for the ID
+can qualify, under the same checks as a topic match. Missing directory, missing task
+or failed checks all end the lookup. Uniqueness follows from the journal key.
+
+**Topic lookup**
+
 ```mermaid
 flowchart LR
     Q[Task] --> G{Specific?}

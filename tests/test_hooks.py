@@ -130,6 +130,20 @@ class FirstPromptTest(Fixture):
         with patch.object(Checkpoints, "latest", side_effect=sqlite3.OperationalError("busy")):
             self.assertEqual(self.hook(self.send), "")
 
+    def test_explicit_handoff_offers_one_opaque_reference(self):
+        store = Checkpoints(self.top, db=self.brain.path)
+        store.save("delivery-retries", goal="invoice webhooks", progress="Private",
+                   next_step="Verify replay", source="pi:old")
+        self.hook(self.start)
+        request = dict(self.send, prompt="Continue task delivery-retries")
+        hint = self.hint(self.hook(request))
+        self.assertNotIn("delivery-retries", hint)
+        cmd = shlex.split(hint.splitlines()[-1])
+        with chdir(self.top), redirect_stdout(io.StringIO()) as out:
+            main(cmd[1:])
+        self.assertEqual(json.loads(out.getvalue())["task"], "delivery-retries")
+        self.assertEqual(self.hook(request), "")
+
     def test_unsafe_identifier_never_enters_context(self):
         self.db.execute("UPDATE sessions SET session_id = 'odd name $(x)'")
         self.db.execute("UPDATE messages SET session_id = 'odd name $(x)'")

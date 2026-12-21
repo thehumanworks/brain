@@ -150,3 +150,51 @@ class ReferenceTest(Fixture):
             self.assertEqual(self.cli("--open", value), "null\n")
         with self.assertRaisesRegex(SystemExit, "either"):
             self.cli(self.query, "--open", ref)
+
+    def test_direct_request_uses_the_exact_task_even_if_its_name_is_a_stop_word(self):
+        for name in ("drafts", "fix", "A", "delivery-retries", "Delivery-Retries"):
+            self.store.save(name, goal="invoice webhooks", progress="Stored delivery key",
+                            next_step="Test replay", source="pi:old")
+        for request in ("Resume task drafts", "please continue task `fix`", "brain resume A",
+                        "continue task delivery-retries", "resume task Delivery-Retries"):
+            self.query = request
+            name = request.split()[-1].strip("`")
+            self.assertEqual(self.ask().task, name)
+            self.assertEqual(self.ask().matched, (name,))
+            self.assertIsNone(recall(request, path=self.top, db=self.brain.path, exclude=["old"]))
+        self.query = "continue"
+        self.assertIsNone(self.ask())
+        self.store.save("drafts", expect=1, progress="Retested", next_step="Verify")
+        draft, = self.store.latest(task="drafts")
+        self.assertEqual(draft.revision, 2)
+        self.assertEqual(self.store.latest(task="draft"), [])
+        self.query = "resume task drafts"
+        self.assertEqual(self.ask().revision, 2)
+
+    def test_missing_closed_or_drifted_name_never_searches_transcripts(self):
+        self.write_turn("The payments.py handler uses delivery IDs.")
+        self.brain.index()
+        self.query = "resume task payments.py"
+        self.assertIsNone(self.ask())
+        self.store.save("payments.py", goal="Reconcile invoices", progress="Stored",
+                        next_step="Verify", files=["ledger"])
+        ref = self.ask().ref
+        (self.top / "ledger").touch()
+        self.assertIsNone(self.ask())
+        self.assertIsNone(self.open(ref))
+        self.store.save("payments.py", expect=1, progress="Done", status="done", evidence="Checked")
+        self.assertIsNone(self.ask())
+        self.query = "resume task Payments.py"
+        self.assertIsNone(self.ask())
+
+    def test_absent_project_cannot_supply_an_automatic_handoff(self):
+        project = self.top / "vanishing"
+        project.mkdir()
+        store = Checkpoints(project, db=self.brain.path)
+        store.save("short", goal=self.query, progress="Stored", next_step="Check")
+        options = dict(path=project, db=self.brain.path)
+        ref = recall(self.query, **options).ref
+        project.rename(self.top / "moved")
+        self.assertIsNone(recall("continue task short", **options))
+        self.assertIsNone(recall(self.query, **options))
+        self.assertIsNone(open_reference(ref, **options))
