@@ -648,6 +648,10 @@ For Pi use `brain install --pi` or link `integrations/pi/brain-brief.ts` into
 
 ## What it reads
 
+**Format 5** • Brain retains indexed messages from formats 1–4 and rereads available
+transcripts once. A format 1 Pi reply can appear beside its newly separated blocks.
+Earlier binaries cannot open format 5.
+
 | Agent | Transcripts | Moved with |
 |---|---|---|
 | Claude Code | `~/.claude/projects/*/*.jsonl`, plus `*/subagents/` | `CLAUDE_CONFIG_DIR` |

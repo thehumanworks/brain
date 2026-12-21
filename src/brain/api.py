@@ -195,3 +195,14 @@ class Brain:
         )]
         size = sum(p.stat().st_size for p in (self.path, Path(f"{self.path}-wal")) if p.exists())
         return Stats(self.path, size, agents)
+
+    def verification_counts(self) -> tuple[int, int]:
+        """Total sessions and those with incomplete or unverified transcript scans."""
+        with self.snapshot():
+            if self.db.execute("PRAGMA user_version").fetchone()[0] != dbmod.VERSION:
+                total = self.db.execute("SELECT count(*) FROM sessions").fetchone()[0]
+                return total, total
+            total, unverified = self.db.execute(
+                "SELECT count(*), count(*) FILTER (WHERE recall_state != 1) FROM sessions"
+            ).fetchone()
+            return total, unverified

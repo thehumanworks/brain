@@ -4,6 +4,107 @@ Run `uv run --locked --extra test python -m unittest discover -s tests`.
 The arguments below explain the properties being checked. Generated cases exercise the
 implementation. They do not constitute a proof over all inputs.
 
+## Self-update
+
+```mermaid
+stateDiagram-v2
+    [*] --> Inspect
+    Inspect --> [*]: check only or decline
+    Inspect --> Lock: self-update or accept
+    Lock --> Pause: active owned watcher
+    Lock --> Apply: no active owned watcher
+    Pause --> Apply
+    Apply --> Scan: installed revision verified or software unchanged
+    Apply --> Release: manager failed
+    Scan --> Release: completed or failed
+    Release --> [*]: restore prior watcher state
+```
+
+The terminal browser can offer an update once per day. The check reads the
+revision of the public `main` branch via Git for eligible installations.
+`BRAIN_NO_UPDATE_CHECK=1` disables offers. No prompt text, history, local
+paths or database contents are sent for the check. Agent hooks never enter
+this path. Explicit `brain self-update --check` stops before the lock.
+
+**Guards** • An application change requires explicit consent and an unpinned
+Brain source. Use the [uv tool receipt](https://docs.astral.sh/uv/concepts/tools/)
+or matching [Nix profile](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-profile-upgrade).
+Checkouts must be clean and fast-forwardable on the official main branch.
+For a copied checkout, compare the installed Python and extension files with
+the checkout. A pending marker in the uv environment allows retrying a
+failed reinstall after Git advanced, even when the two revisions now match.
+Pinned or externally managed packages stay with their owner. Compare commits
+even when the Python package version is unchanged.
+
+**Argument** • The update lock excludes a second updater in this user cache.
+The only paths to a scan are local execution or successful package replacement
+followed by a matching installed revision. After replacement the installed
+executable performs the migration. A failed manager call cannot dispatch
+this scan. The service cleanup runs on success, exceptions and cancellation.
+It reuses the original configuration. A stopped watcher is never started.
+
+The manager and SQLite have separate transactions. A failed scan can leave
+new software installed. A hard process kill can interrupt service restoration.
+An independent foreground watcher or a declarative service stays under its
+owner's control. [Update tests](../tests/test_update.py) verify the boundaries.
+
+### Existing integrations
+
+The preview and the installed program each identify the old templates
+independently. A missing file, symlink, disabled integration or different
+executable is ineligible. For Claude Code and Codex, require the generated
+startup matcher and command, including the configured database. Preserve
+that command and append one prompt hook. For Pi, restore the placeholder
+and require the digest of the original packaged template. For the retired
+adapter remove only the generated entry in its dedicated hook file.
+
+Every successful rewrite removes its own triggering condition. A second
+run on unchanged inputs therefore writes nothing. Codex trust stays with
+Codex. A final text comparison before replacement catches intervening edits
+up to that read. This is not a lock on external settings editors.
+[Integration tests](../tests/test_upgrade_hooks.py)
+
+## Automatic format changes
+
+Let M be all original message IDs, keys, timestamps, roles, kinds and text,
+J the task revision history and C the disposable transcript offsets. For a
+supported old format, a successful schema change keeps M, never writes J and
+sets C to empty. Later scans may append messages. Only validated sessions
+can supply automatic replies.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Old
+    Old --> Copying: first writer takes SQLite lock
+    Copying --> Prepared: both available stores copied and checked
+    Prepared --> Published: stage schema edits and publish snapshot
+    Copying --> Old: copy failed
+    Prepared --> Old: edit or publication failed
+    Published --> Old: interrupted before commit
+    Published --> Current: commit schema and version together
+    Current --> Current: later opens
+```
+
+**Argument** • Both creation and migration recheck the version and schema under
+`BEGIN IMMEDIATE`. Unknown offset layouts fail before any rows are cleared.
+At most one writer can commit the transition. A second writer observes
+the committed version or retries from the original. SQLite's
+[backup API](https://www.sqlite.org/backup.html) includes committed WAL
+pages. Brain checks each copy before publishing a private sibling directory
+named `<index>.v<old>-<suffix>`. The journal, when present, is a separate
+snapshot and may advance independently. No SQL in the transition updates
+message contents or deletes messages. Scan offsets and eligibility change
+in the same transaction as the version. After a process exit SQLite can
+therefore expose only the old or the committed schema. New writers check
+the format again in each batch transaction.
+
+The snapshots use disk space and contain private data. A crash can leave
+a `.partial` directory or an extra snapshot. The argument assumes local
+SQLite locking and atomic directory rename. It covers process interruption,
+not arbitrary filesystem damage or old binaries already running without a
+version guard. [Migration tests](../tests/test_migration.py) exercise both
+stores, locked and failed writes, six contenders and an abrupt exit.
+
 ## Transcript recovery
 
 `p` counts decompressed bytes through the last complete line. `M(p)` is the set of
@@ -45,6 +146,21 @@ to the batch. This preserves the prefix invariant even when a later block cannot
 encoded in UTF-8. A torn line still waits. A storage fault still aborts the transaction.
 [Record tests](../tests/test_records.py) generate nested JSON shapes, exercise compressed
 offsets and force a failed SQLite insert.
+
+**Replay order** • Let K be the existing keys in ID order and P the keys of
+a full reread, in order of first occurrence. For automatic recall require K
+to be a prefix of P. At position i in K, a lower rank is a duplicate, rank i
+extends the verified prefix, and a higher or unseen rank proves a mismatch.
+EOF before all of K also fails. Until K is verified or a gap committed, a
+restart begins at zero. This prevents an interrupted reread from forgetting
+the comparison. Once verified, new keys can only append. Generated tests
+compare interrupted replays with the prefix relation, including duplicates,
+insertions, reorderings and truncations.
+
+Full rereads hold one rank per old key in the current session. Incremental
+appends skip this step. Each complete JSON line is decoded before dispatch.
+An escaped type is valid. A broken line or unreadable user turn marks a gap.
+Recognized empty tool receipts do not start a turn.
 
 ## Locality
 
@@ -155,7 +271,7 @@ commentary and aborted Pi replies also stay searchable.
 | --- | --- | --- |
 | Unknown or scanning | Initial migration or intermediate commit | No |
 | Complete | End of file without a detected gap | Only checked dialogue |
-| Gap | A detected malformed record in any committed batch | Never in this index |
+| Gap | A detected malformed record or an incompatible replay order | Never in this index |
 
 The writer commits classifications, scan state and offsets together. Once a gap is
 recorded, later batches preserve it. Only complete sessions enter the candidate set.
@@ -184,6 +300,17 @@ Format 4 discards only scan offsets when upgrading from 2 or 3. It replays avail
 sources into the same unique message keys and updates eligibility separately from
 insertion. [Migration tests](../tests/test_dialogue.py) compare every original ID, key
 and text, including absent transcripts, and check that replay leaves the journal alone.
+
+A migration never deletes a message. A format 1 Pi reply may combine several
+blocks. Preserve the original even when its file still exists. After a crash
+or truncation this may be the only complete copy. A replay can append the
+separate blocks. If the order of keys conflicts, the session stays in
+manual search only.
+
+Format 5 also requires a fresh pass over format 4 sessions. Older scans could
+silently skip a turn before decoding its JSON. The upgrade preserves earlier
+gaps and resets eligible sessions to unknown. The reader withholds automatic
+transcript replies on older formats. Manual history stays available.
 
 ## Task recall
 

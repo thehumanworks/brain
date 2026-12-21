@@ -14,8 +14,9 @@ loads neither the command line nor its terminal UI.
 """
 
 from brain.api import Brain, SessionRef, Since, handovers, project_root
+from brain.brief import current_sessions
 from brain.checkpoints import Checkpoint, CheckpointConflict, Checkpoints
-from brain.db import default_path
+from brain.db import VERSION as INDEX_FORMAT, default_path, index_format
 from brain.errors import AmbiguousSession, BrainError, IndexFormatError, MessageNotFound, SessionNotFound
 from brain.models import (AgentStats, Brief, Commit, Hit, IndexResult, Message, MessagePage,
                           Session, Stats)
@@ -25,6 +26,7 @@ from brain.sources import AGENTS
 
 __all__ = [
     "AGENTS",
+    "INDEX_FORMAT",
     "AgentStats",
     "AmbiguousSession",
     "Brain",
@@ -47,8 +49,10 @@ __all__ = [
     "Since",
     "Stats",
     "TaskMatch",
+    "current_sessions",
     "default_path",
     "handovers",
+    "index_format",
     "open_reference",
     "parse_since",
     "project_root",

@@ -15,9 +15,10 @@ import time
 from compression import zstd
 from pathlib import Path
 
+from brain.db import require_current
 from brain.models import IndexResult
 from brain.project import common_cwd
-from brain.sources import PARSERS, WANTED, SourceFile, codex_root, discover
+from brain.sources import PARSERS, SourceFile, codex_root, discover
 
 # Messages written per transaction: bounds memory on a first read of a large transcript and how
 # long a search waits for the write lock.
@@ -43,6 +44,7 @@ def open_bytes(path: Path):
 def index_all(db: sqlite3.Connection, progress=None, *, recheck: bool = False) -> IndexResult:
     """Index every transcript; `progress(done, total, result)` is called every 100 files."""
     started = time.monotonic()
+    require_current(db)
     result = IndexResult()
     sources = list(discover())
     for n, src in enumerate(sources):
@@ -69,7 +71,7 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult, *, 
     if cp and (cp["path"], cp["size"], cp["mtime_ns"]) == (str(src.path), st.st_size, st.st_mtime_ns):
         return
 
-    parse, wanted = PARSERS[src.agent], WANTED[src.agent]
+    parse = PARSERS[src.agent]
     stat = (st.st_size, st.st_mtime_ns)
     added = 0
     with open_bytes(src.path) as f:
@@ -83,6 +85,14 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult, *, 
                 f.seek(0)
                 result.rereads += 1
 
+        # Full replays retain the old IDs. Only an append can preserve their
+        # first-seen order. Incremental scans never need the old key sequence.
+        ranks = {}
+        if not pos:
+            keys = db.execute("SELECT source_id FROM messages WHERE agent = ? AND session_id = ? "
+                              "ORDER BY id", (src.agent, src.session_id))
+            ranks = {key: i for i, (key,) in enumerate(keys)}
+        verified = 0
         rows, meta = [], {}
         invalid, first_invalid = 0, None
         for line in f:
@@ -91,9 +101,9 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult, *, 
             offset = pos
             pos += len(line)
             last = line
-            if wanted and not any(w in line for w in wanted):
-                continue
             try:
+                # An escaped type can be a real turn boundary. A broken line
+                # without a recognizable type can hide one just as easily.
                 rec = json.loads(line)
                 if not isinstance(rec, dict):
                     raise ValueError("not an object")
@@ -119,12 +129,26 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult, *, 
                     meta[k] = common_cwd(meta.get(k), v)
                 elif v and (k not in meta or k in ("title", "custom_title")):
                     meta[k] = v
+            for row in messages:
+                if verified >= len(ranks):
+                    break
+                rank = ranks.get(row[2], len(ranks))
+                if rank > verified:  # new or reordered key before the old prefix ended
+                    meta["gap"] = True
+                    ranks.clear()
+                    break
+                if rank == verified:  # a lower rank is a duplicate
+                    verified += 1
             rows.extend(messages)
             if len(rows) >= BATCH:
                 # An intermediate commit proves only that [0, pos) was read. Publish
                 # the file's size for the unchanged-file fast path only at EOF.
-                added += write(db, src, rows, meta, pos, last, (-1, st.st_mtime_ns))
+                # Recheck from zero on interruption until the old prefix agrees.
+                offset, tail = (0, b"") if verified < len(ranks) else (pos, last)
+                added += write(db, src, rows, meta, offset, tail, (-1, st.st_mtime_ns))
                 rows, meta = [], {}
+        if verified < len(ranks):  # the rewritten file lost part of the old prefix
+            meta["gap"] = True
         added += write(db, src, rows, meta, pos, last, stat)
 
     if added:
@@ -140,6 +164,7 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
     times = [r[3] for r in rows if r[3] is not None]
     db.execute("BEGIN IMMEDIATE")
     try:
+        require_current(db)
         previous = db.execute("SELECT cwd FROM sessions WHERE agent = ? AND session_id = ?",
                               (src.agent, src.session_id)).fetchone()
         cwd = common_cwd(previous[0] if previous else None, meta.get("cwd"))
@@ -239,6 +264,7 @@ def index_codex_titles(db: sqlite3.Connection, result: IndexResult, *, recheck=F
         result.errors.append(f"{path}: skipped {invalid} malformed title record(s)")
     with db:
         db.execute("BEGIN IMMEDIATE")
+        require_current(db)
         db.executemany(
             "UPDATE sessions SET title = ? WHERE agent = 'codex' AND session_id = ? AND title IS NOT ?",
             [(t, i, t) for i, t in titles.items()],

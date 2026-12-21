@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 from hypothesis import example, given, settings, strategies as st
 
-from brain import Brain, IndexResult, indexer
+from brain import Brain, IndexResult, indexer, open_reference, recall
 from brain.sources import SourceFile
-from test_brain import claude, codex, jsonl, legacy_index
+from test_brain import Fixture, claude, codex, jsonl, legacy_index
 
 
 def line(agent, number):
@@ -47,7 +47,93 @@ def scan(brain, src, stop):
         pass
 
 
+class PrefixTest(Fixture):
+    def test_existing_v4_rechecks_available_originals_and_preserves_known_gaps(self):
+        cwd = str(self.root.resolve())
+
+        def pair(topic):
+            return jsonl(claude("u", "user", topic, cwd=cwd),
+                         claude("a", "assistant", "Verified the new behaviour.", cwd=cwd))
+
+        self.write("claude/projects/x/clean.jsonl", pair("invoice webhooks"))
+        self.write("claude/projects/x/gap.jsonl", pair("delayed retries"))
+        missing = self.write("claude/projects/x/gone.jsonl", pair("site colours"))
+        self.brain.index()
+        missing.unlink()
+        self.db.execute("UPDATE sessions SET recall_state = -1 WHERE session_id = 'gap'")
+        old = self.db.execute("SELECT id, source_id, text FROM messages ORDER BY id").fetchall()
+        self.db.execute("PRAGMA user_version = 4")
+
+        def ask(topic):
+            return recall(topic, path=cwd, db=self.brain.path)
+
+        self.assertTrue(self.hits("invoice webhooks"))
+        self.assertIsNone(ask("invoice webhooks"))
+        with Brain(self.brain.path) as upgraded:
+            self.assertIsNone(ask("invoice webhooks"))
+            self.assertEqual(upgraded.index().messages, 0)
+            self.assertEqual(ask("invoice webhooks").session_id, "clean")
+            for topic in ("delayed retries", "site colours"):
+                self.assertIsNone(ask(topic))
+                self.assertTrue(self.hits(topic))
+            self.assertEqual(self.db.execute(
+                "SELECT id, source_id, text FROM messages ORDER BY id").fetchall(), old)
+            with patch.object(indexer, "open_bytes", side_effect=AssertionError):
+                upgraded.index()
+
+    def test_rediscovered_prompt_cannot_be_appended_after_its_own_answer(self):
+        cwd = str(self.root.resolve())
+        path = "claude/projects/x/a.jsonl"
+        question = jsonl(claude("u", "user", "invoice webhooks", cwd=cwd))
+        answer = jsonl(claude("a", "assistant", "Use navy on white.", cwd=cwd))
+        missed = jsonl(claude("v", "user", "page colour", cwd=cwd)).replace(b'"user"', br'"\u0075ser"')
+        file = self.write(path, question + answer)
+        self.brain.index()
+        ref = recall("invoice webhooks", path=cwd, db=self.brain.path).ref
+        original = self.db.execute("SELECT id, text FROM messages ORDER BY id").fetchall()
+        self.write(path, question + missed + answer)
+        # Interrupt a full replay just before reaching the rediscovered prompt.
+        self.db.execute("DELETE FROM checkpoints")
+        src = SourceFile("claude", file, "a")
+        with patch.object(indexer, "BATCH", 1):
+            scan(self.brain, src, 1)
+            self.assertIsNone(open_reference(ref, path=cwd, db=self.brain.path))
+            scan(self.brain, src, None)
+        self.assertTrue(self.hits("page colour"))
+        self.assertEqual(self.db.execute("SELECT id, text FROM messages ORDER BY id LIMIT 2").fetchall(),
+                         original)
+        self.assertIsNone(open_reference(ref, path=cwd, db=self.brain.path))
+        self.assertIsNone(recall("invoice webhooks", path=cwd, db=self.brain.path))
+        self.assertEqual(self.brain.index(recheck=True).messages, 0)
+        self.assertIsNone(recall("invoice webhooks", path=cwd, db=self.brain.path))
+
+
 class RecoveryTest(unittest.TestCase):
+    @settings(max_examples=50, deadline=None)
+    @given(st.lists(st.integers(0, 4), min_size=1, max_size=10),
+           st.lists(st.integers(0, 4), max_size=10), st.booleans(),
+           st.integers(1, 4), st.integers(1, 4))
+    @example([0, 1], [0, 2, 1], False, 1, 1)
+    @example([0, 1], [0, 0, 1, 2], False, 1, 1)
+    @example([0, 1], [0], False, 1, 1)
+    @example([1, 3, 2], [3, 1, 2], False, 2, 1)
+    def test_replay_requires_old_distinct_keys_to_be_a_prefix(self, before, changes, append, batch, stop):
+        after = before + changes if append else changes
+        old = list(dict.fromkeys(before))
+        expected = old == list(dict.fromkeys(after))[:len(old)]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(indexer, "BATCH", batch):
+            src = SourceFile("claude", Path(tmp) / "transcript", "demo")
+            with Brain(Path(tmp) / "index.db") as brain:
+                src.path.write_bytes(b"".join(line("claude", n) for n in before))
+                scan(brain, src, None)
+                brain.db.execute("DELETE FROM checkpoints")
+                src.path.write_bytes(b"".join(line("claude", n) for n in after))
+                scan(brain, src, stop)
+                scan(brain, src, None)
+                state = brain.db.execute("SELECT recall_state FROM sessions").fetchone()[0]
+                self.assertEqual(state, 1 if expected else -1)
+                self.check_prefix(brain, before + after)
+
     @settings(max_examples=50, deadline=None)
     @given(st.sampled_from(["claude", "codex", "pi", "codex.zst"]),
            st.lists(st.integers(0, 12), min_size=2, max_size=16),
@@ -110,4 +196,4 @@ class RecoveryTest(unittest.TestCase):
                 with Brain(path) as repaired:
                     scan(repaired, src, None)
                     self.check_prefix(repaired, [1, 2])
-                    self.assertEqual(repaired.db.execute("PRAGMA user_version").fetchone()[0], 4)
+                    self.assertEqual(repaired.db.execute("PRAGMA user_version").fetchone()[0], 5)

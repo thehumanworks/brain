@@ -268,7 +268,7 @@ class BrainTest(Fixture):
         self.assertEqual(rows, [("thinking", "check the size"), ("text", "Resizing it now."),
                                 ("tool_call", "bash\ncommand: magick hero.png")])
 
-    def test_upgrade_from_format_1_reads_pi_again_unless_its_transcript_is_gone(self):
+    def test_format_1_keeps_the_only_copy_of_pi_history_even_if_a_source_disappears(self):
         self.write("pi/sessions/--work--/2026-10-28T10-00-00-000Z_p1.jsonl", jsonl(PI_REPLY))
         gone = self.write("pi/sessions/--work--/2026-10-28T10-00-00-000Z_p2.jsonl", jsonl(PI_REPLY))
         self.brain.index()
@@ -277,17 +277,26 @@ class BrainTest(Fixture):
         for sid in ("p1", "p2"):
             self.db.execute("INSERT INTO messages (agent, session_id, source_id, ts, role, kind, text) "
                             "VALUES ('pi', ?, 'old', 0, 'assistant', 'thinking', 'all of it')", (sid,))
+        self.db.execute("UPDATE sessions SET messages = 1")
         legacy_index(self.db, 1)
+        original = [tuple(r) for r in self.db.execute("SELECT * FROM messages ORDER BY id")]
         gone.unlink()
         with Brain(self.brain.path, readonly=True) as reader:  # reads it as it is
             self.assertEqual(len(reader.sessions()), 2)
         with Brain(self.brain.path) as upgraded:
-            upgraded.index()
-            rows = [tuple(r) for r in upgraded.db.execute(
-                "SELECT session_id, kind FROM messages ORDER BY session_id, id")]
-            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 4)
-        self.assertEqual(rows, [("p1", "thinking"), ("p1", "text"), ("p1", "tool_call"),
-                                ("p2", "thinking")])
+            # A process can stop between migration and the first scan.
+            self.assertEqual(len(upgraded.search("all of it")), 2)
+        with Brain(self.brain.path) as resumed:
+            self.assertEqual(resumed.index().messages, 3)
+            self.assertEqual(resumed.index().messages, 0)
+            self.assertEqual(resumed.db.execute("PRAGMA user_version").fetchone()[0], 5)
+            rows = [tuple(r) for r in resumed.db.execute(
+                "SELECT id, agent, session_id, source_id, ts, role, kind, text FROM messages ORDER BY id")]
+            self.assertEqual(rows[:2], original)
+            self.assertEqual([r[6] for r in rows[2:]], ["thinking", "text", "tool_call"])
+            self.assertEqual([tuple(r) for r in resumed.db.execute(
+                "SELECT session_id, messages, recall_state FROM sessions ORDER BY session_id")],
+                [("p1", 4, -1), ("p2", 1, 0)])
 
     def test_query_punctuation_is_literal(self):
         self.assertEqual(query.fts_query("git push --force-with-lease"), '"git" "push" "--force-with-lease"')

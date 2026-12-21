@@ -13,7 +13,7 @@ from pathlib import Path
 from brain.api import Brain
 from brain.brief import CODEX_REQUEST, NOT_PROMPT, bridged, current_sessions
 from brain.checkpoints import Checkpoint, Checkpoints
-from brain.db import default_path
+from brain.db import VERSION, default_path
 from brain.project import project_cwds, project_root
 from brain.sources import AGENTS
 
@@ -230,7 +230,7 @@ def _window(db: sqlite3.Connection, rows: Iterable[tuple[str, str, int]], limit:
 
 def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
              exclude: set[str], *, anchor: int | None = None) -> Iterator[ReplyMatch]:
-    if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+    if db.execute("PRAGMA user_version").fetchone()[0] < VERSION:
         return
     cwds = project_cwds(db, project_root(path))
     if not cwds:
