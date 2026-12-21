@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 from brain.models import Brief, Commit, Session
-from brain.project import checkout, project_cwds, project_root
+from brain.project import checkout, checkout_env, project_cwds, project_root
 from brain.query import SESSION_COLUMNS
 from brain.sources import AGENTS
 
@@ -196,9 +196,9 @@ def in_repo(commits: list[Commit], repo: Path) -> list[Commit]:
     if not hashes or not (repo / ".git").exists():
         return commits
     try:
-        out = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch-check"],
-                             input="\n".join(hashes) + "\n", capture_output=True, text=True,
-                             timeout=5)
+        out = subprocess.run(["git", "-C", str(repo), "--git-dir=.git", "cat-file", "--batch-check"],
+                             input="\n".join(hashes) + "\n", env=checkout_env(),
+                             capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return commits
     if out.returncode:

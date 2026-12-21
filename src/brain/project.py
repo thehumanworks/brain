@@ -5,6 +5,16 @@ import sqlite3
 from pathlib import Path
 
 
+def checkout_env() -> dict[str, str]:
+    """Keep one caller's Git paths from redirecting reads in another checkout."""
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
+                "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_PREFIX", "GIT_NAMESPACE"):
+        env.pop(key, None)
+    return env
+
+
 def _pointer(file: Path, prefix: str = "") -> Path | None:
     """Resolve one of Git's absolute or relative administrative paths."""
     try:

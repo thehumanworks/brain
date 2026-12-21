@@ -250,3 +250,11 @@ Explicit `resume --revision` remains a historical read. A reply reference checks
 cited answer, without re-ranking newly written history or confirming that an old
 answer still describes the code. [Tests](../tests/test_references.py) reuse an ID
 after a rebuild, close a task, change files and append a tool call.
+
+For a checkpoint compare the recorded and receiving checkout's HEAD values.
+If both are unavailable, `head_changed` is unknown. Otherwise it is true exactly
+when they differ. This includes a first commit, a lost HEAD or newly available Git.
+Detected drift blocks automatic recall. Explicit resume still shows the record.
+Git reads target the checkout's own `.git` and clear inherited repository paths,
+following [Git's guidance on foreign checkouts](https://git-scm.com/docs/githooks).
+This does not compare the complete working trees. Only named files are checked.

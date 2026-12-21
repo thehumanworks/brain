@@ -15,7 +15,7 @@ from pathlib import Path
 from brain.brief import SESSION_ENV
 from brain.db import default_path
 from brain.errors import BrainError
-from brain.project import checkout
+from brain.project import checkout, checkout_env
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS revisions (
@@ -77,8 +77,8 @@ def _head(top: Path) -> str | None:
     if (top / ".git").exists():
         try:
             return subprocess.check_output(
-                ["git", "-C", str(top), "rev-parse", "--verify", "HEAD"],
-                text=True, stderr=subprocess.DEVNULL, timeout=1,
+                ["git", "-C", str(top), "--git-dir=.git", "rev-parse", "--verify", "HEAD"],
+                env=checkout_env(), text=True, stderr=subprocess.DEVNULL, timeout=1,
             ).strip()
         except (OSError, subprocess.SubprocessError):
             pass
@@ -122,8 +122,9 @@ def _record(row: sqlite3.Row, verify: Path | None = None) -> Checkpoint:
                 pass
             changed.append(name)
         values["changed_files"] = tuple(changed)
-        if values["head"]:
-            values["head_changed"] = _head(verify) != values["head"]
+        current = _head(verify)
+        if values["head"] is not None or current is not None:
+            values["head_changed"] = current != values["head"]
     return Checkpoint(**values, files=tuple(files))
 
 

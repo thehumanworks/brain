@@ -7,7 +7,8 @@ from functools import reduce
 from itertools import product
 from unittest.mock import patch
 
-from brain import handovers, indexer, project_root, recall
+from brain import Checkpoints, Commit, handovers, indexer, open_reference, project_root, recall
+from brain.brief import in_repo
 from brain.cli import main
 from brain.project import common_cwd
 from test_brain import Fixture, claude, codex, jsonl
@@ -107,6 +108,54 @@ class ProjectTest(Fixture):
             self.assertEqual(reduce(common_cwd, (a, b, c)), common_cwd(a, common_cwd(b, c)))
         self.assertEqual(common_cwd(str(self.repo), str(other)), "")
         self.assertEqual(common_cwd(str(self.repo), str(self.repo / "missing")), "")
+
+    def test_first_commit_requires_a_new_checkpoint(self):
+        store = Checkpoints(self.repo, db=self.brain.path)
+        store.save("delivery", goal="invoice webhooks", progress="Drafted", next_step="Test")
+        options = dict(path=self.repo, db=self.brain.path)
+        ref = recall("invoice webhooks", **options).ref
+        self.assertIsNone(store.resume("delivery").head_changed)
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+            "--allow-empty", "-m", "initial")
+        self.assertTrue(store.resume("delivery").head_changed)
+        self.assertIsNone(open_reference(ref, **options))
+        self.assertIsNone(recall("invoice webhooks", **options))
+        store.save("delivery", expect=1, progress="Rechecked", next_step="Test")
+        self.assertEqual(recall("invoice webhooks", **options).revision, 2)
+
+    def test_an_inherited_git_directory_cannot_mask_a_commit_or_supply_a_brief(self):
+        other = self.root / "unrelated"
+        other.mkdir()
+        commit = ("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m")
+        store = Checkpoints(self.repo, db=self.brain.path)
+        git(other, "init", "-q")
+        for directory in (self.repo, other):
+            git(directory, *commit, directory.name)
+
+        def head(directory):
+            return subprocess.check_output(["git", "-C", directory, "rev-parse", "HEAD"], text=True).strip()
+
+        local, foreign = head(self.repo), head(other)
+        env = {"GIT_DIR": str(other / ".git"), "GIT_COMMON_DIR": str(other / ".git"),
+               "GIT_WORK_TREE": str(other), "GIT_OBJECT_DIRECTORY": str(other / ".git/objects")}
+        with patch.dict(os.environ, env):
+            saved = store.save("delivery", goal="invoice webhooks", progress="Drafted", next_step="Test")
+            self.assertEqual(saved.head, local)
+            commits = [Commit(local, "", "local"), Commit(foreign, "", "elsewhere")]
+            self.assertEqual(in_repo(commits, self.repo), commits[:1])
+            self.assertFalse(store.resume("delivery").head_changed)
+        git(self.repo, *commit, "new commit")
+        with patch.dict(os.environ, env):
+            self.assertTrue(store.resume("delivery").head_changed)
+            self.assertIsNone(recall("invoice webhooks", path=self.repo, db=self.brain.path))
+
+    def test_uninitialized_nested_boundary_cannot_inherit_its_parent_commit(self):
+        git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+            "--allow-empty", "-m", "parent")
+        nested = self.repo / "subproject"
+        (nested / ".git").mkdir(parents=True)
+        task = Checkpoints(nested, db=self.brain.path)
+        self.assertIsNone(task.save("init", goal="Set up", progress="Started", next_step="Commit").head)
 
     def test_boundaries_across_all_three_readers(self):
         git(self.repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
