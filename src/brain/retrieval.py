@@ -96,8 +96,10 @@ def _match(terms: dict[str, bool], text: str) -> tuple[str, ...]:
 
 def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> Iterator[tuple[int, int]]:
     """Pair a genuine request with its own turn-ending reply, never a later turn."""
+    # Ingestion preserves first-seen transcript order. A missing or drifting
+    # provider timestamp must never move a user boundary across an answer.
     rows = db.execute(
-        "SELECT id, role, kind, dialogue FROM messages WHERE agent = ? AND session_id = ? ORDER BY ts, id",
+        "SELECT id, role, kind, dialogue FROM messages WHERE agent = ? AND session_id = ? ORDER BY id",
         (agent, session),
     )
     prompt = answer = None

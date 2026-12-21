@@ -1,8 +1,10 @@
 """Eligibility depends on the source record. Raw history stays available for inspection."""
 
+from itertools import product
 from unittest.mock import patch
 
-from brain import Brain, Checkpoints, indexer, recall
+from brain import Brain, Checkpoints, indexer, open_reference, recall
+from brain.retrieval import _turns
 from brain.sources import SourceFile
 from test_brain import Fixture, claude, codex, jsonl, legacy_index
 from test_records import CLAUDE, CODEX, PI, pi_message
@@ -20,6 +22,34 @@ class DialogueTest(Fixture):
 
     def ask(self, text="invoice webhooks"):
         return recall(text, path=self.top, db=self.brain.path)
+
+    def test_missing_timestamp_cannot_move_a_request_above_the_previous_reply(self):
+        first = "Use a unique delivery ID."
+        second = "Use navy on the white background."
+        self.write(CLAUDE, jsonl(
+            self.claude("one", "user", "invoice webhooks"),
+            self.claude("two", "assistant", first)))
+        self.brain.index()
+        ref = self.ask().ref
+        self.write(CLAUDE, jsonl(
+            claude("three", "user", "site colours", ts=None, cwd=self.cwd),
+            self.claude("four", "assistant", second)), append=True)
+        self.brain.index()
+        self.assertEqual(self.ask().text, first)
+        self.assertEqual(self.ask("site colours").text, second)
+        self.assertEqual(open_reference(ref, path=self.top, db=self.brain.path).text, first)
+        self.assertEqual(self.brain.brief("a").last_prompt, "site colours")
+
+    def test_all_turn_pairings_are_independent_of_provider_clocks(self):
+        lines = [("user", "invoice webhooks"), ("assistant", "Store the delivery ID."),
+                 ("user", "site colours"), ("assistant", "Use navy on white.")]
+        self.write(CLAUDE, jsonl(*(self.claude(str(i), *row) for i, row in enumerate(lines))))
+        self.brain.index()
+        ids = [row[0] for row in self.db.execute("SELECT id FROM messages ORDER BY id")]
+        for times in product((None, 1, 2, 3), repeat=4):
+            self.db.executemany("UPDATE messages SET ts = ? WHERE id = ?", zip(times, ids))
+            actual = list(_turns(self.db, "claude", "a", set(ids)))
+            self.assertEqual(actual, [(ids[0], ids[1]), (ids[2], ids[3])], times)
 
     def test_mixed_claude_text_never_scores_as_a_reply_or_prompt(self):
         self.write(CLAUDE, jsonl(

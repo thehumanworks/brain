@@ -139,6 +139,14 @@ Both ends of a selected turn must qualify independently. This prevents pairing a
 prompt with a reply across a **detected** missing record. It cannot detect omitted
 lines or infer a missing end-of-turn signal from a provider that never wrote one.
 
+**Turn order** • In one append-only session, the writer visits records and blocks
+in file order. Inserting each new key assigns it a larger SQLite row ID. Replays
+of a key keep its ID. Therefore the first-observed order of distinct records is
+independent of provider clocks. Use that order to pair prompts with answers and
+to select the last request in a brief. The tests exhaust 256 timestamp assignments
+for two turns. Rewrites cannot reconstruct the earlier position of a previously
+unseen record. Manual chronological browsing still sorts by timestamp and ID.
+
 Format 4 discards only scan offsets when upgrading from 2 or 3. It replays available
 sources into the same unique message keys and updates eligibility separately from
 insertion. [Migration tests](../tests/test_dialogue.py) compare every original ID, key

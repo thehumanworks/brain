@@ -115,7 +115,7 @@ def brief(db: sqlite3.Connection, s: Session, repo: Path | None = None) -> Brief
         kind = "CASE WHEN kind = 'text' AND dialogue = 0 THEN 'activity' ELSE kind END"
     rows = db.execute(
         f"SELECT id, role, {kind} AS kind, CASE WHEN role = 'user' THEN substr(text, 1, 200) END AS head "
-        "FROM messages WHERE agent = ? AND session_id = ? ORDER BY ts, id", key,
+        "FROM messages WHERE agent = ? AND session_id = ? ORDER BY id", key,
     ).fetchall()
     prompts = [r["id"] for r in rows if is_prompt(r)]
 
