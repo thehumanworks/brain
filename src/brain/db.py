@@ -8,7 +8,8 @@ from brain.errors import IndexFormatError
 from brain.sources import pi_paths
 
 # 2 split Pi replies into blocks. 3 reserves size = -1 for unfinished scans.
-VERSION = 3
+# 4 tracks whether original records support use as dialogue.
+VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     started_at   INTEGER,           -- unix ms
     updated_at   INTEGER,
     messages     INTEGER NOT NULL DEFAULT 0,
+    recall_state INTEGER NOT NULL DEFAULT 0, -- 0 unknown or scanning, 1 complete, -1 known gap
     PRIMARY KEY (agent, session_id)
 );
 
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS messages (
     role       TEXT NOT NULL,
     kind       TEXT NOT NULL,
     text       TEXT NOT NULL,
+    dialogue   INTEGER,            -- null until classified from the original transcript
     UNIQUE (agent, session_id, source_id)
 );
 CREATE INDEX IF NOT EXISTS messages_session ON messages (agent, session_id, ts, id);
@@ -85,13 +88,12 @@ def upgrade(db: sqlite3.Connection, version: int) -> None:
                                (session_id,))
                     db.execute("UPDATE sessions SET messages = 0 WHERE agent = 'pi' AND session_id = ?",
                                (session_id,))
-                    db.execute("DELETE FROM checkpoints WHERE key = ?", (path,))
-        if version in (1, 2):
-            # An old, interrupted batch may have saved the whole file's size.
-            # Offsets are decompressed, so always check compressed tails once.
-            db.execute("UPDATE checkpoints SET size = -1 WHERE key != 'codex:titles' "
-                       "AND (offset != size OR path LIKE '%.zst')")
-            db.execute("DELETE FROM checkpoints WHERE key = 'codex:titles'")
+        if version in (1, 2, 3):
+            # A stored 'text' row alone cannot distinguish a tool argument or
+            # progress report from a final reply. Recheck original records once.
+            db.execute("ALTER TABLE messages ADD COLUMN dialogue INTEGER")
+            db.execute("ALTER TABLE sessions ADD COLUMN recall_state INTEGER NOT NULL DEFAULT 0")
+            db.execute("DELETE FROM checkpoints")  # scan offsets only, never the task journal
             db.execute(f"PRAGMA user_version = {VERSION}")
         db.execute("COMMIT")
     except BaseException:
@@ -103,7 +105,7 @@ def connect(path: Path | None = None, *, readonly: bool = False,
             timeout: float = 30) -> sqlite3.Connection:
     """Open the index, creating it on first use and upgrading an older one. A read-only
     connection never writes, not even to create the index, so it fails unless the index exists;
-    it reads an older format as it is, since the tables are the same."""
+    it reads an older format as it is, without enabling automatic transcript recall."""
     path = path or default_path()
     if readonly:
         db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=timeout,
@@ -119,7 +121,7 @@ def connect(path: Path | None = None, *, readonly: bool = False,
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version == 0 and not readonly:
             db.executescript(f"BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
-        elif version in (1, 2):
+        elif version in (1, 2, 3):
             if not readonly:
                 upgrade(db, version)
         elif version != VERSION:

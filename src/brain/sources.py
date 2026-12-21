@@ -41,6 +41,7 @@ class Message:
     role: str  # user | assistant | tool | system
     kind: str  # text | thinking | tool_call | tool_result | summary | context
     text: str
+    dialogue: bool
 
 
 @dataclass
@@ -112,13 +113,20 @@ def call_text(name, args) -> str:
     return f"{name}\n{json.dumps(args, ensure_ascii=False)}"
 
 
-def message(source_id, ts, role, kind, text) -> Parsed:
+def plain_text(content) -> bool:
+    """The original payload must consist entirely of dialogue blocks."""
+    return isinstance(content, str) or (isinstance(content, list) and all(
+        isinstance(b, str) or (isinstance(b, dict) and b.get("type") in ("text", "input_text", "output_text"))
+        for b in content))
+
+
+def message(source_id, ts, role, kind, text, *, eligible=True) -> Parsed:
     if not isinstance(text, str) or not isinstance(source_id, str):
         raise ValueError("invalid message")
     text = text.strip()
     if not text:
         return Parsed()
-    return Parsed([Message(source_id, ts, role, kind, clip(text))])
+    return Parsed([Message(source_id, ts, role, kind, clip(text), kind == "text" and eligible)])
 
 
 # --- Claude Code ------------------------------------------------------------------------------
@@ -147,7 +155,8 @@ def parse_claude(rec: dict, offset: int) -> Parsed:
     meta = {"cwd": rec["cwd"]} if rec.get("cwd") else {}
     source_id = rec.get("uuid") or f"@{offset}"
     ts = iso_ms(rec.get("timestamp"))
-    content = field_of(rec, "message", dict).get("content")
+    msg = field_of(rec, "message", dict)
+    content = msg.get("content")
     if isinstance(content, str):
         content = [{"type": "text", "text": slash_command(content)}]
     if content is not None and not isinstance(content, list):
@@ -181,7 +190,11 @@ def parse_claude(rec: dict, offset: int) -> Parsed:
     elif rec.get("isMeta"):
         role, what = "system", "context"
 
-    parsed = message(source_id, ts, role or "user", what or "text", "\n".join(parts))
+    # Keep the same historical text and key, even for mixed records. A row
+    # starting with text can contain a tool call, output or thinking after it.
+    eligible = (plain_text(blocks) and not rec.get("isSidechain")
+                and msg.get("stop_reason") in (None, "end_turn", "stop_sequence"))
+    parsed = message(source_id, ts, role or "user", what or "text", "\n".join(parts), eligible=eligible)
     parsed.meta = meta
     return parsed
 
@@ -212,11 +225,12 @@ def parse_codex(rec: dict, offset: int) -> Parsed:
         role = p.get("role")
         text = content_text(p.get("content"))
         if role == "assistant":
-            return message(source_id, ts, "assistant", "text", text)
+            return message(source_id, ts, "assistant", "text", text,
+                           eligible=p.get("phase") in (None, "final_answer") and plain_text(p.get("content")))
         if role == "user":
             if CODEX_CONTEXT.match(text):
                 return message(source_id, ts, "system", "context", text)
-            return message(source_id, ts, "user", "text", text)
+            return message(source_id, ts, "user", "text", text, eligible=plain_text(p.get("content")))
         return Parsed()  # developer: the system prompt, repeated in every session
     if ptype == "reasoning":
         summary = "\n".join(field_of(s, "text", str) for s in field_of(p, "summary", list)
@@ -262,7 +276,7 @@ def parse_pi(rec: dict, offset: int) -> Parsed:
     role = m.get("role")
     content = m.get("content")
     if role == "user":
-        return message(source_id, ts, "user", "text", content_text(content))
+        return message(source_id, ts, "user", "text", content_text(content), eligible=plain_text(content))
     if role == "toolResult":
         return message(source_id, ts, "tool", "tool_result", content_text(content))
     if role == "system":
@@ -274,6 +288,8 @@ def parse_pi(rec: dict, offset: int) -> Parsed:
     # Claude Code writes them, so a reply's text is told apart from the thinking before it.
     parsed = Parsed()
     blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    complete = m.get("stopReason") in (None, "stop") and not m.get("errorMessage") and not any(
+        isinstance(b, dict) and b.get("type") == "toolCall" for b in blocks)
     for n, block in enumerate(blocks):
         if not isinstance(block, dict):
             continue
@@ -288,7 +304,7 @@ def parse_pi(rec: dict, offset: int) -> Parsed:
             continue
         if isinstance(t, str):
             parsed.messages += message(f"{source_id}#{n}" if n else source_id, ts, "assistant", w,
-                                       t).messages
+                                       t, eligible=complete).messages
     return parsed
 
 

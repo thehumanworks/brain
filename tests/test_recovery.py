@@ -10,7 +10,7 @@ from hypothesis import example, given, settings, strategies as st
 
 from brain import Brain, IndexResult, indexer
 from brain.sources import SourceFile
-from test_brain import claude, codex, jsonl
+from test_brain import claude, codex, jsonl, legacy_index
 
 
 def line(agent, number):
@@ -103,11 +103,11 @@ class RecoveryTest(unittest.TestCase):
                 with Brain(path) as writer, patch.object(indexer, "BATCH", 1):
                     scan(writer, src, 1)
                     writer.db.execute("UPDATE checkpoints SET size = ?", (src.path.stat().st_size,))
-                    writer.db.execute("PRAGMA user_version = 2")
+                    legacy_index(writer.db, 2)
                 with Brain(path, readonly=True) as reader:
                     self.check_prefix(reader, [1])
                     self.assertEqual(reader.db.execute("PRAGMA user_version").fetchone()[0], 2)
                 with Brain(path) as repaired:
                     scan(repaired, src, None)
                     self.check_prefix(repaired, [1, 2])
-                    self.assertEqual(repaired.db.execute("PRAGMA user_version").fetchone()[0], 3)
+                    self.assertEqual(repaired.db.execute("PRAGMA user_version").fetchone()[0], 4)

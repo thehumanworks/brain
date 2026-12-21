@@ -110,8 +110,11 @@ def bridged(db: sqlite3.Connection, agent: str, session: str) -> bool:
 def brief(db: sqlite3.Connection, s: Session, repo: Path | None = None) -> Brief:
     """`s` in brief; with `repo`, its commits are those the repository there has."""
     key = (s.agent, s.session_id)
+    kind = "kind"
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 4:
+        kind = "CASE WHEN kind = 'text' AND dialogue = 0 THEN 'activity' ELSE kind END"
     rows = db.execute(
-        "SELECT id, role, kind, CASE WHEN role = 'user' THEN substr(text, 1, 200) END AS head "
+        f"SELECT id, role, {kind} AS kind, CASE WHEN role = 'user' THEN substr(text, 1, 200) END AS head "
         "FROM messages WHERE agent = ? AND session_id = ? ORDER BY ts, id", key,
     ).fetchall()
     prompts = [r["id"] for r in rows if is_prompt(r)]
@@ -122,7 +125,7 @@ def brief(db: sqlite3.Connection, s: Session, repo: Path | None = None) -> Brief
     clean = True
     for i in range(len(rows) - 1, -1, -1):
         r = rows[i]
-        if r["kind"] in ("tool_call", "tool_result"):
+        if r["kind"] in ("tool_call", "tool_result", "activity"):
             clean = False
         elif r["role"] == "user" and r["kind"] == "text":
             clean = True
@@ -130,7 +133,7 @@ def brief(db: sqlite3.Connection, s: Session, repo: Path | None = None) -> Brief
             answer, after = r["id"], i + 1
             break
     finished = answer is not None and not any(
-        r["kind"] in ("tool_call", "tool_result") or is_prompt(r) for r in rows[after:])
+        r["kind"] in ("tool_call", "tool_result", "activity") or is_prompt(r) for r in rows[after:])
 
     text = lambda id_: db.execute("SELECT text FROM messages WHERE id = ?", (id_,)).fetchone()[0]
     last_prompt = text(prompts[-1]) if prompts else None

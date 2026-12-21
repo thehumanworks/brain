@@ -104,12 +104,14 @@ def index_file(db: sqlite3.Connection, src: SourceFile, result: IndexResult) -> 
                         value.encode()
                 # Validate the whole record before extending the batch. An escaped
                 # unpaired surrogate parses as JSON but cannot be bound to SQLite.
-                messages = [(src.agent, src.session_id, message_key(m), m.ts, m.role, m.kind, m.text)
+                messages = [(src.agent, src.session_id, message_key(m), m.ts, m.role, m.kind, m.text,
+                             m.dialogue)
                             for m in parsed.messages]
             except (ValueError, RecursionError):
                 if first_invalid is None:
                     first_invalid = offset
                 invalid += 1
+                meta["gap"] = True
                 continue
             for k, v in parsed.meta.items():
                 if v and (k not in meta or k in ("title", "custom_title")):
@@ -142,18 +144,30 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
                        "(SELECT 1 FROM sessions WHERE agent = 'codex' AND session_id = ?)",
                        (src.session_id,))
         added = db.executemany(
-            "INSERT OR IGNORE INTO messages (agent, session_id, source_id, ts, role, kind, text) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO messages (agent, session_id, source_id, ts, role, kind, text, dialogue) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             rows,
         ).rowcount if rows else 0
+        if added < len(rows):
+            # Migration and replay keep original IDs, contents and FTS postings.
+            # A timestamp-free source can reuse a key after rewriting its text.
+            db.executemany(
+                """UPDATE messages
+                   SET dialogue = (?8 AND ts IS ?4 AND role = ?5 AND kind = ?6 AND text = ?7)
+                   WHERE agent = ?1 AND session_id = ?2 AND source_id = ?3
+                     AND (dialogue IS NULL OR dialogue > ?8 OR
+                          (ts IS NULL AND (role != ?5 OR kind != ?6 OR text != ?7)))""",
+                [r for r in rows if r[5] == "text" or r[3] is None],
+            )
         db.execute(
             """
             INSERT INTO sessions (agent, session_id, parent_id, path, cwd, title, custom_title,
-                                  started_at, updated_at)
+                                  started_at, updated_at, recall_state)
             VALUES (:agent, :session_id, :parent_id, :path, :cwd, :title, :custom_title,
-                    :first, :last)
+                    :first, :last, :recall_state)
             ON CONFLICT (agent, session_id) DO UPDATE SET
                 path = excluded.path,
+                recall_state = CASE WHEN sessions.recall_state = -1 THEN -1 ELSE excluded.recall_state END,
                 parent_id = coalesce(sessions.parent_id, excluded.parent_id),
                 cwd = coalesce(sessions.cwd, excluded.cwd),
                 title = coalesce(excluded.title, sessions.title),
@@ -171,6 +185,7 @@ def write(db, src: SourceFile, rows, meta, pos: int, last: bytes, stat) -> int:
                 "cwd": meta.get("cwd"),
                 "title": meta.get("title"),
                 "custom_title": meta.get("custom_title"),
+                "recall_state": -1 if meta.get("gap") else int(stat[0] >= 0),
                 "first": min(times, default=None),
                 "last": max(times, default=None),
             },
