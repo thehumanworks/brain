@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -396,7 +397,7 @@ def cmd_brief(args) -> None:
         log(f"no earlier sessions in {tilde(str(root))}")
 
 
-def handover_text(left: list[Path]) -> str:
+def handover_text(left: Sequence[Path]) -> str:
     """Where the latest handover is, for an explicit brief."""
     older = len(left) - 1
     return (f"Handover from an earlier session: {tilde(str(left[0]))}, written "
@@ -404,7 +405,7 @@ def handover_text(left: list[Path]) -> str:
             + (f" {older} older beside it." if older else ""))
 
 
-def brief_text(root: Path, briefs: list[Brief], left: list[Path] = ()) -> str:
+def brief_text(root: Path, briefs: list[Brief], left: Sequence[Path] = ()) -> str:
     """The briefs for an agent to read: a few lines a session, about 100 words at most, so
     that three are about 400 tokens. Before them, where the project's latest handover is."""
     out = [handover_text(left)] if left else []

@@ -745,6 +745,7 @@ Without Nix:
 
 ```sh
 uv run --locked --extra test python -m unittest discover -s tests -v
+uvx ty==1.5.0 check src
 ```
 
 Requires Python 3.14+ (for `compression.zstd`) and `prompt-toolkit` 3.x. Both the Python
