@@ -13,58 +13,56 @@ from brain.errors import IndexFormatError
 # 4 tracks dialogue eligibility. 5 checks complete lines and the order of replayed keys.
 VERSION = 5
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS sessions (
-    agent        TEXT NOT NULL,
-    session_id   TEXT NOT NULL,
-    parent_id    TEXT,              -- the session that spawned this one (subagents)
-    path         TEXT NOT NULL,     -- the transcript it was read from
-    cwd          TEXT,
-    title        TEXT,              -- set by the agent
-    custom_title TEXT,              -- set by the user, wins over title
-    started_at   INTEGER,           -- unix ms
-    updated_at   INTEGER,
-    messages     INTEGER NOT NULL DEFAULT 0,
-    recall_state INTEGER NOT NULL DEFAULT 0, -- 0 unknown or scanning, 1 complete, -1 known gap
-    PRIMARY KEY (agent, session_id)
-);
-
-CREATE TABLE IF NOT EXISTS messages (
-    id         INTEGER PRIMARY KEY,
-    agent      TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    source_id  TEXT NOT NULL,       -- time and content hash; the line's id if it has no time
-    ts         INTEGER,
-    role       TEXT NOT NULL,
-    kind       TEXT NOT NULL,
-    text       TEXT NOT NULL,
-    dialogue   INTEGER,            -- null until classified from the original transcript
-    UNIQUE (agent, session_id, source_id)
-);
-CREATE INDEX IF NOT EXISTS messages_session ON messages (agent, session_id, ts, id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    text, content = 'messages', content_rowid = 'id', tokenize = 'unicode61'
-);
-CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts (rowid, text) VALUES (new.id, new.text);
-END;
-CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-    INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
-END;
-
--- How far each transcript has been read. `last_len` and `last_hash` fingerprint the line
--- ending at `offset`, so a transcript rewritten underneath us is noticed and read again.
-CREATE TABLE IF NOT EXISTS checkpoints (
-    key       TEXT PRIMARY KEY,
-    path      TEXT NOT NULL,
-    size      INTEGER NOT NULL,     -- -1 until the scan reaches EOF
-    mtime_ns  INTEGER NOT NULL,
-    offset    INTEGER NOT NULL,
-    last_len  INTEGER NOT NULL,
-    last_hash TEXT NOT NULL
-);
-"""
+SCHEMA = (
+    """CREATE TABLE sessions (
+        agent        TEXT NOT NULL,
+        session_id   TEXT NOT NULL,
+        parent_id    TEXT,              -- the session that spawned this one (subagents)
+        path         TEXT NOT NULL,     -- the transcript it was read from
+        cwd          TEXT,
+        title        TEXT,              -- set by the agent
+        custom_title TEXT,              -- set by the user, wins over title
+        started_at   INTEGER,           -- unix ms
+        updated_at   INTEGER,
+        messages     INTEGER NOT NULL DEFAULT 0,
+        recall_state INTEGER NOT NULL DEFAULT 0, -- 0 unknown or scanning, 1 complete, -1 known gap
+        PRIMARY KEY (agent, session_id)
+    );""",
+    """CREATE TABLE messages (
+        id         INTEGER PRIMARY KEY,
+        agent      TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        source_id  TEXT NOT NULL,       -- time and content hash; the line's id if it has no time
+        ts         INTEGER,
+        role       TEXT NOT NULL,
+        kind       TEXT NOT NULL,
+        text       TEXT NOT NULL,
+        dialogue   INTEGER,            -- null until classified from the original transcript
+        UNIQUE (agent, session_id, source_id)
+    );""",
+    "CREATE INDEX messages_session ON messages (agent, session_id, ts, id);",
+    """CREATE VIRTUAL TABLE messages_fts USING fts5(
+        text, content = 'messages', content_rowid = 'id', tokenize = 'unicode61'
+    );""",
+    """CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts (rowid, text) VALUES (new.id, new.text);
+    END;""",
+    """CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts (messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;""",
+    """
+    -- How far each transcript has been read. `last_len` and `last_hash` fingerprint the line
+    -- ending at `offset`, so a transcript rewritten underneath us is noticed and read again.
+    CREATE TABLE checkpoints (
+        key       TEXT PRIMARY KEY,
+        path      TEXT NOT NULL,
+        size      INTEGER NOT NULL,     -- -1 until the scan reaches EOF
+        mtime_ns  INTEGER NOT NULL,
+        offset    INTEGER NOT NULL,
+        last_len  INTEGER NOT NULL,
+        last_hash TEXT NOT NULL
+    );""",
+)
 
 
 def default_path() -> Path:
@@ -83,31 +81,54 @@ def index_format(path: str | Path | None = None) -> int | None:
     except FileNotFoundError:
         return None
     with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+        db.execute("BEGIN")
         return _format(db, file) or None
 
 
 def _format(db: sqlite3.Connection, path: Path) -> int:
-    # Reject unrelated databases, including Brain's task journal, before
-    # changing journal mode or treating user_version = 0 as a new index.
-    db.execute("BEGIN")  # another creator cannot appear between these two reads
+    """Read the version and schema in the caller's transaction."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    tables = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
-    db.execute("ROLLBACK")
-    if not version and not tables:
+    objects = {name: kind for name, kind in db.execute("SELECT name, type FROM sqlite_schema")}
+    if not version and not objects:
         return 0
-    if version <= 0 or not {"sessions", "messages", "messages_fts", "checkpoints"} <= tables:
+    tables = ("sessions", "messages", "messages_fts", "checkpoints")
+    if version <= 0 or any(objects.get(table) != "table" for table in tables):
         raise IndexFormatError(f"{path} is not a supported Brain index (format {version})")
+    if version < VERSION:
+        # Only this disposable offset table may be cleared on migration.
+        columns = [row[1] for row in db.execute("PRAGMA table_info(checkpoints)")]
+        if (columns != ["key", "path", "size", "mtime_ns", "offset", "last_len", "last_hash"]
+                or any(objects.get(name) != "trigger" for name in ("messages_ai", "messages_ad"))):
+            raise IndexFormatError(f"{path} has an unknown format {version} layout")
     return version
 
 
 def _prepare(db: sqlite3.Connection, path: Path) -> None:
-    version = _format(db, path)
-    if version > VERSION:
-        raise IndexFormatError(f"{path} has index format {version}, this Brain expects {VERSION}")
-    if not version:
-        db.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;")
-    elif version < VERSION:
-        upgrade(db, path)
+    with db:
+        db.execute("BEGIN")
+        if _format(db, path) == VERSION:
+            return
+    with db:
+        # A creator or a different version could have won between transactions.
+        db.execute("BEGIN IMMEDIATE")
+        version = _format(db, path)
+        if version > VERSION:
+            raise IndexFormatError(f"{path} has index format {version}, this Brain expects {VERSION}")
+        if version == VERSION:
+            return
+        if not version:
+            # executescript would commit the transaction and release our lock.
+            for statement in SCHEMA:
+                db.execute(statement)
+        else:
+            with _backup(path, version):
+                if version < 4:
+                    db.execute("ALTER TABLE messages ADD COLUMN dialogue INTEGER")
+                    db.execute("ALTER TABLE sessions ADD COLUMN recall_state INTEGER NOT NULL DEFAULT 0")
+                else:
+                    db.execute("UPDATE sessions SET recall_state = 0 WHERE recall_state = 1")
+                db.execute("DELETE FROM checkpoints")  # scan offsets only, never the task journal
+        db.execute(f"PRAGMA user_version = {VERSION}")
 
 
 def _wal(db: sqlite3.Connection, timeout: float) -> None:
@@ -160,32 +181,6 @@ def require_current(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version != VERSION:
         raise IndexFormatError(f"Index changed to format {version}. Restart Brain.")
-
-
-def upgrade(db: sqlite3.Connection, path: Path) -> None:
-    """Preserve the archive, including unsplit Pi messages from format 1."""
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        version = db.execute("PRAGMA user_version").fetchone()[0]  # another writer may have won
-        if version == VERSION:
-            db.execute("ROLLBACK")
-            return
-        if not 1 <= version < VERSION:
-            raise IndexFormatError(f"Cannot upgrade format {version}")
-        with _backup(path, version):
-            if version < 4:
-                db.execute("ALTER TABLE messages ADD COLUMN dialogue INTEGER")
-                db.execute("ALTER TABLE sessions ADD COLUMN recall_state INTEGER NOT NULL DEFAULT 0")
-            else:
-                # Require original evidence for every previously eligible session.
-                db.execute("UPDATE sessions SET recall_state = 0 WHERE recall_state = 1")
-            db.execute("DELETE FROM checkpoints")  # scan offsets only, never the task journal
-            db.execute(f"PRAGMA user_version = {VERSION}")
-        db.execute("COMMIT")
-    except BaseException:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
-        raise
 
 
 def connect(path: Path | None = None, *, readonly: bool = False,
