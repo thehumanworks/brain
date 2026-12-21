@@ -192,5 +192,5 @@ class Brain:
             "SELECT agent, count(*) AS sessions, coalesce(sum(messages), 0) AS messages, "
             "min(started_at) AS first, max(updated_at) AS last FROM sessions GROUP BY agent"
         )]
-        size = sum(p.stat().st_size for p in self.path.parent.glob(self.path.name + "*"))
+        size = sum(p.stat().st_size for p in (self.path, Path(f"{self.path}-wal")) if p.exists())
         return Stats(self.path, size, agents)

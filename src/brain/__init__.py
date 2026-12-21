@@ -14,6 +14,7 @@ loads neither the command line nor its terminal UI.
 """
 
 from brain.api import Brain, SessionRef, Since, handovers, project_root
+from brain.checkpoints import Checkpoint, CheckpointConflict, Checkpoints
 from brain.db import default_path
 from brain.errors import AmbiguousSession, BrainError, IndexFormatError, MessageNotFound, SessionNotFound
 from brain.models import (AgentStats, Brief, Commit, Hit, IndexResult, Message, MessagePage,
@@ -28,6 +29,9 @@ __all__ = [
     "Brain",
     "BrainError",
     "Brief",
+    "Checkpoint",
+    "CheckpointConflict",
+    "Checkpoints",
     "Commit",
     "Hit",
     "IndexFormatError",

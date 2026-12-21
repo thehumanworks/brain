@@ -64,3 +64,42 @@ Missing anchors produce an error before any message text is returned.
 
 [Window tests](../tests/test_replay.py) compare SQLite's output to an independent
 in-memory slice and count how many message objects were constructed.
+
+## Task checkpoints
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active
+    [*] --> Blocked
+    [*] --> Done: already completed with evidence
+    Active --> Active
+    Active --> Blocked
+    Blocked --> Blocked
+    Blocked --> Active
+    Active --> Done
+    Blocked --> Done
+    Done --> [*]
+```
+
+For each key k = (canonical project, task), let H(k) be a sequence of immutable records.
+Creation uses expected revision 0. Write w is enabled exactly when its fields and paths
+are valid and all of the following hold.
+
+1. `w.expect = length(H(k))` and the last record, if any, is not done.
+2. A new goal is present on creation. Every subsequent record keeps it.
+3. Active and blocked require a next step. Done requires evidence and forbids a next step.
+
+An enabled write appends one snapshot with revision `w.expect + 1`. Every other history
+is unchanged. A rejected write leaves all histories unchanged.
+
+**Safety argument** • The empty history satisfies uniqueness and has no completed task.
+By induction an append preserves its prefix and assigns exactly the next number. The
+done guard makes completion terminal. SQLite serializes `BEGIN IMMEDIATE` transactions
+before reading the current revision. Once one writer commits revision r+1, any other
+writer expecting r fails the guard. A failure before commit leaves no new revision.
+This covers cooperative writers on a local SQLite filesystem. It gives neither an
+exclusive lease on the code nor an atomic snapshot of a changing filesystem.
+
+[Tests](../tests/test_checkpoints.py) exercise all 96 combinations of previous state,
+requested state, revision match, next step and evidence, plus generated interleavings,
+two six-writer races and a handover across real Git worktrees.

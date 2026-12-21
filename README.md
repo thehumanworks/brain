@@ -1,14 +1,52 @@
 # brain
 
-Local full-text search over your Claude Code, Codex and Pi conversation history, for you and
-for your agents. Everything stays on your machine: one SQLite file, no server, no sync. Use it
-through the `brain` command, or from Python as an SDK (see [Scripting](#scripting)).
+Keep a task moving across Claude Code, Codex and Pi. Save a checkpoint for another
+agent or search past sessions with the CLI or [Python SDK](#scripting). Brain runs
+locally with SQLite. It requires no server or sync.
 
 ```sh
 uv tool install --editable ~/brain   # puts `brain` on your PATH
 brain index                          # first run reads every transcript (a few minutes)
 brain install                        # keep it current in the background, and set your agents up
 ```
+
+## Hand off a task
+
+```sh
+# In the first session
+brain checkpoint invoices --goal "Handle duplicate invoice webhooks" \
+  --progress "Persisted delivery IDs" --next "Test replay after a restart" \
+  --file src/webhooks.py --evidence "Unit tests pass. Restart case untested."
+
+# In a new session, including a different harness or linked worktree
+brain resume                 # open task IDs, revisions and goals
+brain resume invoices --json # exact checkpoint plus HEAD and file drift
+
+# After checking the result
+brain checkpoint invoices --expect 1 --status done \
+  --progress "Restart preserves deduplication" --evidence "pytest -k replay passed"
+```
+
+- Create with `--goal`. Updates require the revision you read via `--expect`. If someone
+  else advanced it, re-read and reconcile. Each update replaces the progress summary.
+- A task is `active` by default. Use `--status blocked` with `--next` naming what would
+  unblock it. Closing requires reported evidence and no next step. Completion is final.
+  Use `brain resume invoices --revision 1` to inspect history.
+- `--file` records presence and a content fingerprint of up to eight checkout-local
+  files, each at most 4 MiB. Paths are relative to the caller or `--path`. Later saves
+  recheck the previous list unless given a new one. Resume compares those paths in the
+  **receiving** checkout, even with uncommitted edits. Symlinks are excluded.
+- Evidence is a claim from the writer. Recheck it before relying on it. Brain never runs it.
+  A matching revision says nothing about untracked inputs, dependencies or test validity.
+
+The task journal sits beside the index (`index.db.tasks` by default, `.tasks` appended to
+the resolved `--db` or `BRAIN_DB`). It needs no index or repository writes. Both agents must
+use the same journal and project root on the same machine. Back it up separately. Rebuilding
+the index cannot recover checkpoints. Keep secrets out of both.
+
+[State machine, invariants and checks](docs/contracts.md#task-checkpoints)
+
+## Setup
 
 **Upgrading from the Copilot adapter** — run `brain uninstall --copilot` with the old
 binary first, or remove just the Brain entry from `$COPILOT_HOME/hooks/brain.json`
@@ -447,6 +485,11 @@ can read.
 
 ## Scripting
 
+Use `from brain import Checkpoints` for task state. `Checkpoints(".", db=path)` accepts
+the same index path as `Brain(path)`. Call `save(task, goal=..., progress=..., next_step=...)`,
+`resume(task, revision=None)` or `latest()`. The latter includes completed tasks without file
+comparisons. `resume` checks for drift. A stale `expect` raises `CheckpointConflict`.
+
 The `brain` Python package is an SDK, and the `brain` command is built on it: a script can do
 anything the command does, with typed results instead of text, on the same index. The SDK
 needs only the standard library. `import brain` loads neither the command line nor its
@@ -586,7 +629,7 @@ It adds the brief with the session's first prompt, as context the user doesn't s
 User prompts, assistant replies, thinking, tool calls and tool output are all indexed; each
 message is clipped to 64 KiB. Codex's encrypted reasoning and its repeated system prompt are
 skipped. The index lives at `~/.local/share/brain/index.db` (`BRAIN_DB` or `--db` to move it)
-and can be deleted and rebuilt at any time.
+and can be rebuilt from the transcripts that remain on disk.
 
 ## How it keeps up
 
