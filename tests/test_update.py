@@ -11,6 +11,7 @@ from unittest.mock import patch
 from brain import BrainError, Checkpoints, INDEX_FORMAT, cli, db, index_format
 from brain.cli import package, service, update
 from test_brain import Fixture, claude, jsonl, legacy_index
+from test_project import git
 
 OLD, NEW = "1" * 40, "2" * 40
 
@@ -174,6 +175,18 @@ class UpdateTest(Fixture):
             self.assertEqual(path.read_text(), text)
 
     @patch("brain.cli.service.platform.system", return_value="Darwin")
+    def test_broken_plist_cannot_block_browsing_or_trigger_a_change(self, _):
+        path = service.plist_path()
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'<?xml version="1.0"?><plist><broken>')
+        update.offer(self.brain.path)
+        self.assertEqual(self.output.getvalue(), "")
+        with self.assertRaisesRegex(SystemExit, "Cannot read"):
+            self.command("self-update")
+        self.latest.assert_not_called()
+        self.upgrade.assert_not_called()
+
+    @patch("brain.cli.service.platform.system", return_value="Darwin")
     def test_launchd_restores_existing_plist_even_after_interruption(self, _):
         path = service.plist_path()
         path.parent.mkdir(parents=True)
@@ -236,6 +249,7 @@ class PackageTest(Fixture):
     def test_edited_checkout_never_fetches_or_changes_branch(self):
         (self.root / ".git").mkdir()
         self.receipt(f'editable = "{self.root}"')
+        self.metadata.write_text(json.dumps({"url": self.root.as_uri(), "dir_info": {"editable": True}}))
         answers = ["main", "origin", package.UPSTREAM + ".git", OLD]
         with patch.object(package, "run", side_effect=answers * 2 + [" M README.md"]) as run:
             app = package._uv(self.prefix, self.program)
@@ -243,6 +257,65 @@ class PackageTest(Fixture):
             with self.assertRaisesRegex(BrainError, "local changes"):
                 package.upgrade(app, NEW)
             self.assertFalse(any("fetch" in call.args or "merge" in call.args for call in run.call_args_list))
+
+    def test_copy_can_be_stale_even_when_checkout_matches_main(self):
+        (self.root / ".git").mkdir()
+        self.receipt(f'directory = "{self.root}"')
+        with self.assertRaisesRegex(BrainError, "checkout differ"):
+            package._uv(self.prefix, self.program)
+        self.metadata.write_text(json.dumps({"url": self.root.as_uri(), "dir_info": {}}))
+        source = self.root / "src/brain/cli.py"
+        copy = self.metadata.parents[1] / "brain/cli.py"
+        for file, text in ((source, "new"), (copy, "old")):
+            file.parent.mkdir(parents=True)
+            file.write_text(text)
+        answers = ["main", "origin", package.UPSTREAM, NEW]
+        with patch.object(package, "run", side_effect=answers * 3):
+            for expected in (True, False, True):
+                app = package._uv(self.prefix, self.program)
+                self.assertEqual(app.refresh, expected)
+                copy.write_text("new")
+                if not expected:
+                    source.with_name("added.ts").touch()
+
+    def test_retry_after_uv_failure_at_current_checkout(self):
+        # A real fast-forward. Only the package manager call is simulated.
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "GIT_ALLOW_PROTOCOL": "file",
+                                                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}))
+        upstream = self.root.resolve() / "upstream"
+        checkout = self.root.resolve() / "checkout"
+        upstream.mkdir()
+        git(upstream, "init", "-b", "main")
+        git(upstream, "config", "user.name", "Fixture")
+        git(upstream, "config", "user.email", "fixture@example.org")
+        git(upstream, "commit", "--allow-empty", "-m", "old")
+        git(self.root, "clone", str(upstream), str(checkout))
+        git(checkout, "remote", "set-url", "origin", package.UPSTREAM)
+        git(checkout, "config", f"url.{upstream.as_uri()}.insteadOf", package.UPSTREAM)
+        git(upstream, "commit", "--allow-empty", "-m", "next")
+        target = package.run("git", "-C", str(upstream), "rev-parse", "HEAD")
+        self.receipt(f'editable = "{checkout}"')
+        self.metadata.write_text(json.dumps({"url": checkout.as_uri(), "dir_info": {"editable": True}}))
+        run = package.run
+        manager = iter([False, True])
+
+        def once(*args, **kwargs):
+            if args[0] != "uv":
+                return run(*args, **kwargs)
+            if not next(manager):
+                raise BrainError("interrupted")
+            return ""
+
+        with patch.object(package, "run", side_effect=once):
+            app = package._uv(self.prefix, self.program)
+            self.assertNotEqual(app.revision, target)
+            with self.assertRaisesRegex(BrainError, "interrupted"):
+                package.upgrade(app, target)
+            stale = package._uv(self.prefix, self.program)
+            self.assertTrue(stale.refresh)
+            self.assertEqual(stale.revision, target)
+            package.upgrade(stale, target)
+            self.assertFalse(package._uv(self.prefix, self.program).refresh)
 
     def test_nix_only_upgrades_the_matching_unpinned_profile_entry(self):
         def profile(rev, url=package.FLAKE):

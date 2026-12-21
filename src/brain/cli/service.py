@@ -10,6 +10,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from brain import BrainError
 
@@ -78,7 +79,12 @@ def watcher(program: Path) -> dict[str, str] | None:
     if path is None or path.is_symlink():
         return None
     if path == plist_path():
-        data = plistlib.loads(path.read_bytes())
+        try:
+            data = plistlib.loads(path.read_bytes())
+        except (ValueError, ExpatError) as exc:
+            raise BrainError(f"Cannot read {path}. Left the watcher unchanged.") from exc
+        if data.get("Label") != LABEL:
+            return None
         args = data.get("ProgramArguments", [])
         env = data.get("EnvironmentVariables", {})
     else:
@@ -96,6 +102,8 @@ def watcher(program: Path) -> dict[str, str] | None:
         env["BRAIN_DB"] = args[2]
     elif args[1:] != ["watch"]:
         return None
+    if any(not isinstance(value, str) for value in env.values()):
+        raise BrainError(f"Cannot read the watcher environment in {path}")
     return {k: env[k] for k in PASSED_ENV if env.get(k)}
 
 

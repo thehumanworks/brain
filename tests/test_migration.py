@@ -25,6 +25,22 @@ def history(conn):
 
 
 class PreservationTest(unittest.TestCase):
+    def test_newer_creator_wins_before_the_write_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "new"
+
+            def create_before_lock(statement):
+                if statement == "BEGIN IMMEDIATE":
+                    with Brain(path) as newer:
+                        newer.db.execute("PRAGMA user_version = 999")
+
+            with closing(sqlite3.connect(path, isolation_level=None)) as waiting:
+                waiting.set_trace_callback(create_before_lock)
+                with self.assertRaisesRegex(IndexFormatError, "format 999"):
+                    db._prepare(waiting, path)
+                self.assertEqual(waiting.execute("PRAGMA user_version").fetchone()[0], 999)
+            self.assertFalse(list(Path(tmp).glob("*.v*-*")))
+
     def test_parallel_first_starts_share_one_empty_index(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(6) as pool:
             barrier = threading.Barrier(6)
@@ -190,3 +206,11 @@ Brain(sys.argv[1])
                 Brain(path)
             self.assertEqual(path.read_bytes(), original)
         self.unchanged()
+
+    def test_unknown_checkpoint_layout_never_loses_a_column(self):
+        self.db.execute("ALTER TABLE checkpoints ADD COLUMN notes TEXT DEFAULT 'keep'")
+        with self.assertRaisesRegex(IndexFormatError, "unknown format"):
+            Brain(self.brain.path)
+        self.assertEqual(self.db.execute("SELECT notes FROM checkpoints").fetchone()[0], "keep")
+        self.assertEqual(self.db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertFalse(list(self.root.glob("*.v*-*")))

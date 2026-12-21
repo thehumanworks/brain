@@ -25,7 +25,7 @@ class Plan:
 
     @property
     def replace(self) -> bool:
-        return bool(self.target and self.target != self.package.revision)
+        return bool(self.target and (self.package.refresh or self.target != self.package.revision))
 
     @property
     def migrate(self) -> bool:
@@ -70,7 +70,9 @@ def inspect(db: Path | None, *, local: bool, automatic: bool = False) -> Plan:
 
 def describe(plan: Plan) -> None:
     app = plan.package
-    if plan.replace:
+    if plan.replace and plan.target == app.revision:
+        print(f"Refresh the installed copy from {app.checkout} at {plan.target[:8]}")
+    elif plan.replace:
         print(f"Brain ({app.owner}) {app.revision[:8]} → {plan.target[:8]} on main")
         if app.checkout:
             print(f"Fast-forward clean checkout at {app.checkout}")
