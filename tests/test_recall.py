@@ -10,12 +10,34 @@ from hypothesis import given, settings, strategies as st
 
 from brain import Checkpoints, ReplyMatch, TaskMatch, recall
 from brain.cli import main
+from brain.retrieval import _candidate, _supported
 from recall_eval import CASES, SILENT, corpus
 from test_brain import Fixture, claude, jsonl
 from test_project import git
 
 
 class RetrievalQualityTest(unittest.TestCase):
+    @given(st.lists(st.booleans(), min_size=2, max_size=16),
+           st.integers(0, 65535), st.lists(st.integers(0, 65535), max_size=8))
+    def test_partial_support_cannot_improve_by_adding_rivals(self, signals, mask, rivals):
+        terms = {str(i): strong for i, strong in enumerate(signals)}
+
+        def select(bits):
+            return tuple(t for t in terms if bits & (1 << int(t)))
+
+        matched = select(mask)
+        if not _candidate(terms, matched):
+            return
+        self.assertTrue({t for t, strong in terms.items() if strong} <= set(matched))
+        others = [select(bits) for bits in rivals]
+        if _supported(terms, matched, others):
+            self.assertTrue(_supported(terms, matched, others[:-1]))
+            if len(matched) * 4 < len(terms) * 3:
+                self.assertTrue(any(signals))
+                self.assertGreaterEqual(len(matched), 3)
+                self.assertGreaterEqual(len(matched) * 2, len(terms))
+                self.assertGreaterEqual(len(set(matched).difference(*others)), 2)
+
     def test_evidence_and_abstention_floor(self):
         with corpus() as (f, top):
             hits = 0
@@ -123,6 +145,41 @@ class RecallTest(Fixture):
         self.brain.index()
         self.assertEqual(self.ask("ledger.py").session_id, "file")
         self.assertIsNone(self.ask("ledger"))
+
+    def test_partial_match_needs_an_identifier_and_distinguishing_evidence(self):
+        query = "ledger.py invoice webhooks delayed duplicates"
+        self.conversation("one", ("user", "ledger.py invoice webhooks"), ("assistant", self.reply))
+        self.brain.index()
+        self.assertEqual(self.ask(query).matched, ("ledger.py", "invoice", "webhooks"))
+        self.assertIsNone(self.ask(query + " retry_handler"))
+        self.assertIsNone(self.ask(query + " latency overflow"))
+        self.assertIsNone(self.ask("ledger invoice webhooks delayed duplicates"))
+        self.conversation("two", ("user", "invoice totals in ledger.py"), ("assistant", self.reply))
+        self.brain.index()
+        self.assertIsNone(self.ask(query))
+        self.assertEqual(self.ask(query, exclude=["two"]).session_id, "one")
+
+    def test_overlapping_subtopics_suppress_a_close_partial_match(self):
+        self.conversation("one", ("user", "invoice queue webhooks"), ("assistant", self.reply))
+        self.conversation("two", ("user", "queue backlog"), ("assistant", self.reply))
+        self.conversation("three", ("user", "invoice totals"), ("assistant", self.reply))
+        self.conversation("four", ("user", "webhooks cleanup"), ("assistant", self.reply))
+        self.brain.index()
+        query = "delayed invoice queue webhooks"
+        self.assertEqual(self.ask(query).session_id, "one")  # two-term lead
+        self.conversation("five", ("user", "invoice queue"), ("assistant", self.reply))
+        self.brain.index()
+        self.assertIsNone(self.ask(query))
+        self.assertEqual(self.ask("invoice queue webhooks").session_id, "one")
+
+    def test_partial_completed_task_vetoes_transcript(self):
+        query = "ledger.py invoice webhooks delayed duplicates"
+        self.conversation("old", ("user", "ledger.py invoice webhooks"), ("assistant", self.reply))
+        self.brain.index()
+        self.assertIsInstance(self.ask(query), ReplyMatch)
+        self.store.save("deliveries", goal="ledger.py invoice webhooks", progress="Shipped",
+                        status="done", evidence="passed")
+        self.assertIsNone(self.ask(query))
 
     def test_only_open_unique_checkpoint_from_another_session_no_index_needed(self):
         db = self.top / "missing.db"
