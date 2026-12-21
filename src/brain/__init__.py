@@ -1,4 +1,4 @@
-"""Local full-text search over Claude Code, Codex and Pi conversation history.
+"""Local task handoffs and conversation search across Claude Code, Codex and Pi.
 
 This package is the SDK; the `brain` command (`brain.cli`) is built on it. Importing `brain`
 loads neither the command line nor its terminal UI.

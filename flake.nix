@@ -1,5 +1,5 @@
 {
-  description = "Local full-text search over Claude Code, Codex and Pi conversation history";
+  description = "Local task handoffs and conversation search across Claude Code, Codex and Pi";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

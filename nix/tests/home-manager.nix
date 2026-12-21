@@ -309,7 +309,7 @@ pkgs.runCommand "brain-home-manager-check" { } ''
   profile=$(sed "s|^/home/brain-test|$HOME|" <<< ${lib.escapeShellArg profileBin})
   mkdir -p "$profile" "$HOME/.claude" "$HOME/.codex" "$HOME/.pi/agent/extensions"
   ln -s ${exe} "$profile/brain"
-  # Pi's extension as the README's `home.file` line links it.
+  # Pi's extension as the `home.file` example in docs/setup.md links it.
   ln -s ${brain}/share/brain/pi/brain-brief.ts "$HOME/.pi/agent/extensions/brain-brief.ts"
   sed "s|/home/brain-test|$HOME|g" ${pkgs.writeText "brain-hooks" (hookStep hooksAlone).data} > hooks.sh
   run() { "$@"; }
