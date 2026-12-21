@@ -56,7 +56,7 @@ let
       module = "pi-coding-agent";
       dir = paths.PI_CODING_AGENT_DIR or "${home}/.pi/agent";
       # `brain install` replaces a link to the extension with a file, so one that Home Manager
-      # links (the README's `home.file` line) is left to it: the next switch would fail on it.
+      # links (the `home.file` example in docs/setup.md) stays under Home Manager control.
       unless = "[[ $(realpath -m ${lib.escapeShellArg "${dir}/extensions/brain-brief.ts"}) == ${builtins.storeDir}/* ]]";
     }
   ];
@@ -167,7 +167,7 @@ in
         path. An explicit `false` skips installation in either case.
 
         A settings file Home Manager links from the store cannot be changed: the switch carries
-        on with a warning, and the hook is declared in Nix instead (see brain's README). Turning
+        on with a warning. Declare the hook in Nix (see Brain's docs/setup.md). Turning
         this off leaves the hooks in place; `brain uninstall --claude --codex --pi` removes them.
       '';
     };
