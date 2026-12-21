@@ -1,6 +1,7 @@
 {
   lib,
   git,
+  nodejs,
   python314Packages,
 }:
 let
@@ -27,6 +28,7 @@ python314Packages.buildPythonApplication {
   doCheck = true;
   nativeCheckInputs = [
     git
+    nodejs
     python314Packages.hypothesis
   ];
   checkPhase = ''

@@ -1,6 +1,5 @@
 """Set `brain` up on this machine in one step: the background watcher (`brain.cli.service`), the
-SessionStart hook that starts each Claude Code and Codex session with `brain brief`, and the Pi
-extension that does the same.
+first-prompt hooks for Claude Code and Codex and the Pi extension.
 
 Each part can be installed, checked and removed alone. Installing twice changes nothing, and
 whatever else an agent's settings hold is left as it is. A settings file that cannot be written,
@@ -21,11 +20,13 @@ from pathlib import Path
 from brain.cli import service
 
 PARTS = ("service", "claude", "codex", "pi")
-# Only sessions someone starts: `brain brief --hook` also leaves out resumed and compacted ones.
-MATCHER = "^(startup|clear)$"
+# Listen to all starts so a resume or compaction also clears pending state.
+EVENTS = ("SessionStart", "UserPromptSubmit")
+LEGACY_MATCHER = "^(startup|clear)$"
 EXTENSION = "brain-brief.ts"
 # The line of the Pi extension that names the command, and what `brain install` puts for the name.
 EXTENSION_NAME = '|| "brain";'
+EXTENSION_ARGS = 'const ARGS = ["brief", "--hook"];'
 
 
 class CannotInstall(Exception):
@@ -82,11 +83,11 @@ def hook_command(db: Path | None) -> str:
 
 
 def hook_entry(command: str) -> dict:
-    return {"matcher": MATCHER, "hooks": [{"type": "command", "command": command, "timeout": 5}]}
+    return {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
 
 
 def hook_snippet(command: str) -> str:
-    return json.dumps({"hooks": {"SessionStart": [hook_entry(command)]}}, indent=2)
+    return json.dumps({"hooks": {event: [hook_entry(command)] for event in EVENTS}}, indent=2)
 
 
 def words(command: object) -> list[str] | None:
@@ -100,9 +101,15 @@ def words(command: object) -> list[str] | None:
 
 
 def is_brief_hook(command: object) -> bool:
-    """Whether a hook runs `brain brief --hook`, however `brain` is named in it."""
+    """Recognize standalone Brain commands, leaving user pipelines and wrappers alone."""
     argv = words(command)
-    return bool(argv) and Path(argv[0]).name == "brain" and "brief" in argv and "--hook" in argv
+    if not argv or Path(argv[0]).name != "brain":
+        return False
+    args = argv[3:] if argv[1:2] == ["--db"] else argv[1:]
+    if args[:1] != ["brief"] or "--hook" not in args:
+        return False
+    extras = [a for a in args[1:] if a != "--hook"]
+    return not extras or (len(extras) == 2 and extras[0] in ("-n", "--limit") and extras[1].isdecimal())
 
 
 def resolved(argv: list[str]) -> list[str]:
@@ -135,13 +142,14 @@ def read_settings(path: Path) -> tuple[dict, str]:
     return data, text
 
 
-def brief_hooks(data: dict) -> list[dict]:
+def brief_hooks(data: dict, event: str) -> list[dict]:
     """The hooks in a settings file that run `brain brief --hook`."""
     hooks = data.get("hooks")
-    entries = hooks.get("SessionStart") if isinstance(hooks, dict) else None
-    return [hook for entry in entries or [] if isinstance(entry, dict)
-            for hook in entry.get("hooks") or []
-            if isinstance(hook, dict) and is_brief_hook(hook.get("command"))]
+    entries = hooks.get(event) if isinstance(hooks, dict) else None
+    if not isinstance(entries, list):
+        return []
+    return [hook for entry in entries if isinstance(entry, dict) and isinstance(entry.get("hooks"), list)
+            for hook in entry["hooks"] if isinstance(hook, dict) and is_brief_hook(hook.get("command"))]
 
 
 def write_settings(path: Path, data: dict, before: str, command: str | None = None) -> None:
@@ -170,56 +178,73 @@ def write_file(path: Path, text: str, by_hand: str = "") -> None:
 
 
 def set_hook(path: Path, command: str) -> str:
-    """Make a settings file run `command` at the start of a session: 'added', 'updated' when it
-    ran another `brain`, or 'kept' when it ran this one already and nothing was written."""
+    """Install both events with a single write. Preserve shared settings and custom timeouts."""
     data, before = read_settings(path)
-    found = brief_hooks(data)
-    if found and all(same_command(hook["command"], command) for hook in found):
-        return "kept"
-    for hook in found:
-        hook["command"] = command
-    if not found:
-        hooks = data.setdefault("hooks", {})
-        entries = hooks.setdefault("SessionStart", []) if isinstance(hooks, dict) else None
+    hooks = data.setdefault("hooks", {})
+    changed = existing = False
+    for event in EVENTS:
+        entries = hooks.setdefault(event, []) if isinstance(hooks, dict) else None
         if not isinstance(entries, list):
             raise CannotInstall(f"the hooks in {tilde(path)} are not in the shape brain knows; "
                                 f"add this to it:\n{hook_snippet(command)}")
-        entries.append(hook_entry(command))
+        found = brief_hooks(data, event)
+        if not found:
+            entries.append(hook_entry(command))
+            changed = True
+            continue
+        existing = True
+        for hook in found:
+            if not same_command(hook["command"], command):
+                hook["command"] = command
+                changed = True
+        for entry in entries:
+            if (event == "SessionStart" and isinstance(entry, dict)
+                    and entry.get("matcher") == LEGACY_MATCHER and entry.get("hooks")
+                    and all(h in found for h in entry["hooks"])):
+                del entry["matcher"]
+                changed = True
+    if not changed:
+        return "kept"
     write_settings(path, data, before, command)
-    return "updated" if found else "added"
+    return "updated" if existing else "added"
 
 
 def remove_hook(path: Path) -> bool:
-    """Take `brain brief --hook` out of a settings file, and nothing else: whether it was there."""
+    """Remove only Brain's commands, including legacy start-only installations."""
     data, before = read_settings(path)
-    found = brief_hooks(data)
-    if not found:
-        return False
-    hooks = data["hooks"]
-    entries = []
-    for entry in hooks["SessionStart"]:
-        ours = [hook for hook in entry.get("hooks") or [] if any(hook is f for f in found)] \
-            if isinstance(entry, dict) else []
-        if ours:
-            entry["hooks"] = [hook for hook in entry["hooks"] if not any(hook is f for f in ours)]
-        # An entry that held nothing but brain's hook goes with it.
-        if not ours or entry["hooks"]:
-            entries.append(entry)
-    hooks["SessionStart"] = entries
-    if not hooks["SessionStart"]:
-        del hooks["SessionStart"]
-    if not hooks:
-        del data["hooks"]
-    write_settings(path, data, before)
-    return True
+    changed = False
+    for event in EVENTS:
+        found = brief_hooks(data, event)
+        if not found:
+            continue
+        changed = True
+        entries = data["hooks"][event]
+        for entry in entries.copy():
+            if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+                continue
+            kept = [h for h in entry["hooks"] if h not in found]
+            if len(kept) != len(entry["hooks"]):
+                if kept:
+                    entry["hooks"] = kept
+                else:
+                    entries.remove(entry)
+        if not entries:
+            del data["hooks"][event]
+    if changed:
+        if not data["hooks"]:
+            del data["hooks"]
+        write_settings(path, data, before)
+    return changed
 
 
 def hook_state(path: Path, command: str) -> str:
-    """'installed', 'stale' when the hook runs another `brain`, or 'missing'."""
-    found = brief_hooks(read_settings(path)[0])
-    if not found:
+    data, _ = read_settings(path)
+    found = [brief_hooks(data, event) for event in EVENTS]
+    if not any(found):
         return "missing"
-    return "installed" if all(same_command(h["command"], command) for h in found) else "stale"
+    if not all(found) or any(not same_command(h["command"], command) for group in found for h in group):
+        return "stale"
+    return "installed"
 
 
 # --- Codex: hooks run only with the feature turned on ---------------------------------------------
@@ -282,10 +307,13 @@ def enable_codex_hooks(path: Path) -> bool:
 # --- Pi: an extension, copied with the full path of `brain` in it ---------------------------------
 
 
-def extension_text(brain: str) -> str:
+def extension_text(brain: str, db: Path | None = None) -> str:
     source = resources.files("brain").joinpath("integrations", "pi", EXTENSION).read_text()
-    if source.count(EXTENSION_NAME) != 1:
-        raise CannotInstall("brain's Pi extension has no line naming the command; this is a bug")
+    if source.count(EXTENSION_NAME) != 1 or source.count(EXTENSION_ARGS) != 1:
+        raise CannotInstall("brain's Pi extension is missing the expected command or arguments")
+    if db:
+        args = ["--db", str(db.resolve()), "brief", "--hook"]
+        source = source.replace(EXTENSION_ARGS, f"const ARGS = {json.dumps(args)};")
     return source.replace(EXTENSION_NAME, f"|| {json.dumps(brain)};")
 
 
@@ -362,16 +390,16 @@ def install_part(part: str, db: Path | None) -> tuple[bool, str]:
     if part == "service":
         return True, quiet(service.install, db)
     if part == "pi":
-        change = install_pi(extension_text(brain_command(None)[0]))
+        change = install_pi(extension_text(brain_command(None)[0], db))
         verb = {"added": "wrote", "updated": "updated", "kept": "already has"}[change]
         return change != "kept", f"{verb} {tilde(pi_extension())}"
     command = hook_command(db)
     if part == "claude":
         change = set_hook(claude_settings(), command)
-        return change != "kept", f"{VERB[change]} the SessionStart hook in {tilde(claude_settings())}"
+        return change != "kept", f"{VERB[change]} the first-prompt hooks in {tilde(claude_settings())}"
     change = set_hook(codex_hooks(), command)
     changed = change != "kept"
-    text = f"{VERB[change]} the SessionStart hook in {tilde(codex_hooks())}"
+    text = f"{VERB[change]} the first-prompt hooks in {tilde(codex_hooks())}"
     try:
         if enable_codex_hooks(codex_config()):
             changed = True
@@ -391,7 +419,7 @@ def uninstall_part(part: str) -> tuple[bool, str]:
         removed, text = uninstall_pi(), f"removed {tilde(pi_extension())}"
     else:
         path = claude_settings() if part == "claude" else codex_hooks()
-        removed, text = remove_hook(path), f"removed the SessionStart hook from {tilde(path)}"
+        removed, text = remove_hook(path), f"removed the first-prompt hooks from {tilde(path)}"
     return removed, text if removed else "was not installed"
 
 
@@ -400,16 +428,16 @@ def check_part(part: str, db: Path | None) -> tuple[bool, str]:
         path = service.installed_path()
         return (True, f"installed: {tilde(path)}") if path else (False, "not installed")
     if part == "pi":
-        state = pi_state(extension_text(brain_command(None)[0]))
+        state = pi_state(extension_text(brain_command(None)[0], db))
         where = tilde(pi_extension())
     else:
         path = claude_settings() if part == "claude" else codex_hooks()
         state = hook_state(path, hook_command(db))
-        where = f"SessionStart hook in {tilde(path)}"
+        where = f"first-prompt hooks in {tilde(path)}"
         if part == "codex" and state == "installed" and not codex_hooks_on(codex_config()):
             return False, f"{where}, but hooks are off in {tilde(codex_config())}"
     return {"installed": (True, f"installed: {where}"),
-            "stale": (False, f"out of date: {where} is not as this brain writes it"),
+            "stale": (False, f"out of date: {where} differs from this installation"),
             "missing": (False, f"not installed: no {where}")}[state]
 
 

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from brain import (AGENTS, AmbiguousSession, Brain, BrainError, Brief, Checkpoints, SessionNotFound,
                    default_path, handovers, parse_since, project_root, short_id)
-from brain.cli import install, recall, service
+from brain.cli import hooks, install, recall, service
 
 HOME = str(Path.home())
 TOOL_KINDS = ("tool_call", "tool_result")
@@ -99,8 +99,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("-n", "--limit", type=int, default=3, help="how many sessions (default 3)")
     p.add_argument("--exclude", action="append", default=[], metavar="SESSION",
                    help="leave out this session id, as well as the one this runs in")
-    p.add_argument("--hook", action="store_true", help="run as a Claude Code or Codex "
-                   "SessionStart hook: read the session from stdin, and never fail")
+    p.add_argument("--hook", action="store_true", help="read a harness event on stdin and offer "
+                   "at most one task reference on the first prompt")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_brief)
 
@@ -113,7 +113,7 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_service)
 
     p = sub.add_parser("install", help="set brain up here: the background service, the "
-                       "session-start hook for Claude Code and Codex, and the Pi extension")
+                       "first-prompt hooks for Claude Code and Codex, and the Pi extension")
     add_parts(p, "set up")
     p.add_argument("--check", action="store_true", help="change nothing: say what is set up, "
                    "and exit with status 1 if a part is not")
@@ -141,9 +141,9 @@ def add_parts(p: argparse.ArgumentParser, verb: str) -> None:
     """The parts of a setup; with none named, a command takes all of them."""
     p.add_argument("--service", action="store_true", help=f"{verb} the background service that "
                    "keeps the index current (`brain service`)")
-    p.add_argument("--claude", action="store_true", help=f"{verb} Claude Code's SessionStart "
-                   "hook, in ~/.claude/settings.json")
-    p.add_argument("--codex", action="store_true", help=f"{verb} Codex's SessionStart hook, in "
+    p.add_argument("--claude", action="store_true", help=f"{verb} Claude Code's first-prompt "
+                   "hooks, in ~/.claude/settings.json")
+    p.add_argument("--codex", action="store_true", help=f"{verb} Codex's first-prompt hooks, in "
                    "~/.codex/hooks.json")
     p.add_argument("--pi", action="store_true", help=f"{verb} Pi's extension, in "
                    "~/.pi/agent/extensions")
@@ -375,7 +375,7 @@ def cmd_show(args) -> None:
 
 def cmd_brief(args) -> None:
     if args.hook:
-        return hook_brief(args)
+        return hooks.run(args)
     root = project_root(args.path)
     left = handovers(args.path, exclude=args.exclude)
     briefs = []
@@ -394,37 +394,8 @@ def cmd_brief(args) -> None:
         log(f"no earlier sessions in {tilde(str(root))}")
 
 
-def hook_brief(args) -> None:
-    """The brief as a SessionStart hook prints it: Claude Code and Codex add a hook's output to
-    the new session's context. A hook must not get in the way of starting a session, so any
-    failure prints nothing."""
-    if os.environ.get("PI_CODING_AGENT"):
-        return  # Pi adds the brief itself, also when it runs Claude Code as its model
-    if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
-        return  # `claude -p` and Agent SDK runs: scripts, not someone starting work
-    try:
-        event = json.loads(sys.stdin.read() or "{}")
-        if event.get("agent_id") or "sessionId" in event:
-            return  # subagent, or an obsolete hook still installed
-        if event.get("source") not in (None, "startup", "clear"):
-            return  # resumed or compacted: the session has its context already
-        path = event.get("cwd") or "."
-        exclude = [event.get("session_id"), *args.exclude]
-        briefs = []
-        try:
-            with Brain(args.db, readonly=True, timeout=2) as brain:
-                briefs = brain.recent_work(path, limit=args.limit, exclude=exclude)
-        except Exception:
-            pass  # no index, or one that is busy: a handover can be named without it
-        left = handovers(path, exclude=exclude)
-        if briefs or left:
-            print(brief_text(project_root(path), briefs, left))
-    except Exception:
-        pass
-
-
 def handover_text(left: list[Path]) -> str:
-    """Where the latest handover is, for an agent to read before anything else."""
+    """Where the latest handover is, for an explicit brief."""
     older = len(left) - 1
     return (f"Handover from an earlier session: {tilde(str(left[0]))}, written "
             f"{ago(int(left[0].stat().st_mtime * 1000))}. Unverified project note."

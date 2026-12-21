@@ -12,8 +12,8 @@ from brain.cli import install, main
 
 BRAIN = "/opt/brain/bin/brain"
 COMMAND = f"{BRAIN} brief --hook"
-ENTRY = {"matcher": "^(startup|clear)$",
-         "hooks": [{"type": "command", "command": COMMAND, "timeout": 5}]}
+ENTRY = {"hooks": [{"type": "command", "command": COMMAND, "timeout": 5}]}
+BOTH = {"SessionStart": [ENTRY], "UserPromptSubmit": [ENTRY]}
 OTHER = {"hooks": [{"type": "command", "command": "rex session-start"}]}
 
 
@@ -57,7 +57,7 @@ class Home(unittest.TestCase):
 class HookTest(Home):
     def test_added_to_a_file_that_is_not_there(self):
         self.assertEqual(install.set_hook(self.settings, COMMAND), "added")
-        self.assertEqual(json.loads(self.settings.read_text()), {"hooks": {"SessionStart": [ENTRY]}})
+        self.assertEqual(json.loads(self.settings.read_text()), {"hooks": BOTH})
         self.assertTrue(self.settings.read_text().endswith("}\n"))
 
     def test_everything_else_in_the_file_is_kept_as_it_was(self):
@@ -70,6 +70,7 @@ class HookTest(Home):
         after = json.loads(text)
         self.assertEqual(after["hooks"]["SessionStart"], [OTHER, ENTRY])
         after["hooks"]["SessionStart"].pop()
+        self.assertEqual(after["hooks"].pop("UserPromptSubmit"), [ENTRY])
         self.assertEqual(after, before)
         self.assertEqual(list(after), list(before))  # the order of the keys, too
         self.assertIn('\n    "model"', text)
@@ -90,7 +91,7 @@ class HookTest(Home):
                         f"'{real}'  brief  --hook"):
             with self.subTest(written=written):
                 entry = {"hooks": [{"type": "command", "command": written}]}
-                text = json.dumps({"hooks": {"SessionStart": [entry]}}, indent=2) + "\n"
+                text = json.dumps({"hooks": {"SessionStart": [entry], "UserPromptSubmit": [entry]}}, indent=2) + "\n"
                 self.put(self.settings, text)
                 self.assertEqual(install.set_hook(self.settings, f"{real} brief --hook"), "kept")
                 self.assertEqual(self.settings.read_text(), text)
@@ -103,13 +104,31 @@ class HookTest(Home):
         self.assertEqual(install.hook_state(self.settings, COMMAND), "stale")
         self.assertEqual(install.set_hook(self.settings, COMMAND), "updated")
         new = {"matcher": "startup", "hooks": [{"type": "command", "command": COMMAND, "timeout": 9}]}
-        self.assertEqual(json.loads(self.settings.read_text()), {"hooks": {"SessionStart": [OTHER, new]}})
+        self.assertEqual(json.loads(self.settings.read_text()), {"hooks": {"SessionStart": [OTHER, new], "UserPromptSubmit": [ENTRY]}})
 
     def test_the_index_it_was_given_is_part_of_the_command(self):
         self.assertEqual(install.hook_command(Path("/data/my index.db")),
                          f"{BRAIN} --db '/data/my index.db' brief --hook")
         install.set_hook(self.settings, COMMAND)
         self.assertEqual(install.hook_state(self.settings, install.hook_command(Path("/x.db"))), "stale")
+
+    def test_upgrade_start_only_preserves_other_prompt_hooks(self):
+        legacy = dict(ENTRY, matcher="^(startup|clear)$")
+        self.put(self.settings, json.dumps({"hooks": {"SessionStart": [legacy], "UserPromptSubmit": [OTHER]}}))
+        self.assertEqual(install.hook_state(self.settings, COMMAND), "stale")
+        self.assertEqual(install.set_hook(self.settings, COMMAND), "updated")
+        self.assertEqual(json.loads(self.settings.read_text())["hooks"],
+                         {"SessionStart": [ENTRY], "UserPromptSubmit": [OTHER, ENTRY]})
+        self.assertEqual(install.hook_state(self.settings, COMMAND), "installed")
+        self.assertTrue(install.remove_hook(self.settings))
+        self.assertEqual(json.loads(self.settings.read_text()), {"hooks": {"UserPromptSubmit": [OTHER]}})
+
+    def test_failed_second_event_validation_cannot_partially_install(self):
+        original = '{"hooks": {"UserPromptSubmit": {}}}'
+        self.put(self.settings, original)
+        with self.assertRaises(install.CannotInstall):
+            install.set_hook(self.settings, COMMAND)
+        self.assertEqual(self.settings.read_text(), original)
 
     def test_remove_takes_brains_hook_and_nothing_else(self):
         shared = {"hooks": [OTHER["hooks"][0], ENTRY["hooks"][0]]}
@@ -143,7 +162,7 @@ class HookTest(Home):
         self.settings.symlink_to(real)
         install.set_hook(self.settings, COMMAND)
         self.assertTrue(self.settings.is_symlink())
-        self.assertEqual(json.loads(real.read_text()), {"model": "opus", "hooks": {"SessionStart": [ENTRY]}})
+        self.assertEqual(json.loads(real.read_text()), {"model": "opus", "hooks": BOTH})
 
     @unittest.skipIf(os.geteuid() == 0, "root writes anywhere")
     def test_a_file_that_cannot_be_written_says_what_to_add(self):
@@ -166,6 +185,7 @@ class HookTest(Home):
                         "/nix/store/abc-brain-0.1.0/bin/brain --db /a/b.db brief -n 5 --hook"):
             self.assertTrue(install.is_brief_hook(command), command)
         for command in ("brainstorm brief --hook", "echo brain brief --hook", "brain watch",
+                        "brain brief --hook | custom", "brain brief --hook && another",
                         "brain brief", '"brain brief --hook', "", None, 5):
             self.assertFalse(install.is_brief_hook(command), command)
 
@@ -234,7 +254,7 @@ class PiTest(Home):
         text = self.extension.read_text()
         self.assertIn(f'const BRAIN = process.env.BRAIN_BIN || "{BRAIN}";', text)
         self.assertNotIn('|| "brain"', text)
-        self.assertIn("pi.exec(BRAIN, args", text)
+        self.assertIn("execFile(BRAIN, ARGS", text)
         odd = install.extension_text('/a "b"\\c/brain')
         self.assertIn('|| "/a \\"b\\"\\\\c/brain";', odd)
 
@@ -298,7 +318,7 @@ class CommandTest(Home):
         self.assertEqual(out.splitlines(), [
             "service  installed ~/Library/LaunchAgents/local.brain.plist",
             "         brain watch now runs in the background",
-            "claude   added the SessionStart hook in ~/.claude/settings.json",
+            "claude   added the first-prompt hooks in ~/.claude/settings.json",
             "codex    skipped: ~/.codex does not exist (brain install --codex sets it up anyway)",
             "pi       skipped: ~/.pi/agent does not exist (brain install --pi sets it up anyway)",
         ])
@@ -311,8 +331,8 @@ class CommandTest(Home):
         self.assertEqual(status, 1)
         self.assertEqual(out.splitlines(), [
             "service  not installed",
-            "claude   not installed: no SessionStart hook in ~/.claude/settings.json",
-            "codex    not installed: no SessionStart hook in ~/.codex/hooks.json",
+            "claude   not installed: no first-prompt hooks in ~/.claude/settings.json",
+            "codex    not installed: no first-prompt hooks in ~/.codex/hooks.json",
             "pi       not installed: no ~/.pi/agent/extensions/brain-brief.ts",
             "",
             "brain install sets up what is missing",
@@ -322,13 +342,13 @@ class CommandTest(Home):
         out, status = self.brain("install")
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines()[2:], [
-            "claude   added the SessionStart hook in ~/.claude/settings.json",
-            "codex    added the SessionStart hook in ~/.codex/hooks.json",
+            "claude   added the first-prompt hooks in ~/.claude/settings.json",
+            "codex    added the first-prompt hooks in ~/.codex/hooks.json",
             "         turned hooks on in ~/.codex/config.toml",
             "         Codex runs a new hook only once you trust it: review it with /hooks in Codex",
             "pi       wrote ~/.pi/agent/extensions/brain-brief.ts",
         ])
-        hooks = {"hooks": {"SessionStart": [ENTRY]}}
+        hooks = {"hooks": BOTH}
         self.assertEqual(json.loads(self.settings.read_text()), hooks)
         self.assertEqual(json.loads((self.home / ".codex" / "hooks.json").read_text()), hooks)
 
@@ -336,16 +356,16 @@ class CommandTest(Home):
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines(), [
             f"service  installed: ~/Library/LaunchAgents/local.brain.plist",
-            "claude   installed: SessionStart hook in ~/.claude/settings.json",
-            "codex    installed: SessionStart hook in ~/.codex/hooks.json",
+            "claude   installed: first-prompt hooks in ~/.claude/settings.json",
+            "codex    installed: first-prompt hooks in ~/.codex/hooks.json",
             "pi       installed: ~/.pi/agent/extensions/brain-brief.ts",
         ])
 
         out, status = self.brain("install", "--claude", "--codex", "--pi")
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines(), [
-            "claude   already has the SessionStart hook in ~/.claude/settings.json",
-            "codex    already has the SessionStart hook in ~/.codex/hooks.json",
+            "claude   already has the first-prompt hooks in ~/.claude/settings.json",
+            "codex    already has the first-prompt hooks in ~/.codex/hooks.json",
             "pi       already has ~/.pi/agent/extensions/brain-brief.ts",
         ])
 
@@ -353,8 +373,8 @@ class CommandTest(Home):
         self.assertEqual(status, 0)
         self.assertEqual(out.splitlines(), [
             "service  removed the brain launchd agent",
-            "claude   removed the SessionStart hook from ~/.claude/settings.json",
-            "codex    removed the SessionStart hook from ~/.codex/hooks.json",
+            "claude   removed the first-prompt hooks from ~/.claude/settings.json",
+            "codex    removed the first-prompt hooks from ~/.codex/hooks.json",
             "pi       removed ~/.pi/agent/extensions/brain-brief.ts",
         ])
         self.assertEqual(json.loads(self.settings.read_text()), {})
@@ -387,12 +407,12 @@ class CommandTest(Home):
         self.assertEqual(status, 1)
         self.assertEqual(self.err, "service  failed: no systemd user manager is running here; run "
                                    "`brain watch` instead\n")
-        self.assertEqual(out.splitlines()[0], "claude   added the SessionStart hook in ~/.claude/settings.json")
+        self.assertEqual(out.splitlines()[0], "claude   added the first-prompt hooks in ~/.claude/settings.json")
 
     def test_quietly_only_what_changed_or_failed_is_said(self):
         (self.home / ".claude").mkdir()
         out, status = self.brain("install", "--quiet", "--claude", "--pi")
-        self.assertEqual(out.splitlines(), ["claude   added the SessionStart hook in ~/.claude/settings.json",
+        self.assertEqual(out.splitlines(), ["claude   added the first-prompt hooks in ~/.claude/settings.json",
                                             "pi       wrote ~/.pi/agent/extensions/brain-brief.ts"])
         self.assertEqual(self.brain("install", "--quiet", "--claude", "--pi"), ("", 0))
         self.settings.write_text("[]")
@@ -407,7 +427,7 @@ class CommandTest(Home):
         self.assertIn("add `hooks = true` under `[features]` in ~/.codex/config.toml", out)
         out, status = self.brain("install", "--check", "--codex")
         self.assertEqual(status, 1)
-        self.assertEqual(out.splitlines()[0], "codex    SessionStart hook in ~/.codex/hooks.json, "
+        self.assertEqual(out.splitlines()[0], "codex    first-prompt hooks in ~/.codex/hooks.json, "
                                               "but hooks are off in ~/.codex/config.toml")
 
     def test_the_index_and_the_agents_own_directories_are_followed(self):
@@ -420,7 +440,8 @@ class CommandTest(Home):
         for path in (self.home / "cc" / "settings.json", self.home / "cx" / "hooks.json"):
             self.assertEqual(json.loads(path.read_text())["hooks"]["SessionStart"][0]["hooks"][0]["command"],
                              command)
-        self.assertTrue((self.home / "p" / "extensions" / "brain-brief.ts").exists())
+        extension = (self.home / "p" / "extensions" / "brain-brief.ts").read_text()
+        self.assertIn('["--db", "/data/index.db", "brief", "--hook"]', extension)
         self.assertIn("~/cc/settings.json", out)
 
 

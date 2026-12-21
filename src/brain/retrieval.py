@@ -149,6 +149,9 @@ def recall(task: str, *, path: str | Path = ".", db: str | Path | None = None,
     """Prefer verified-local open work. Ties across distinct tasks or replies abstain."""
     if len(task) > 4096:
         return None
+    task = task.split(CODEX_REQUEST, 1)[-1].strip()
+    if NOT_PROMPT.match(task):
+        return None
     terms = _terms(task)
     if len(terms) > 16 or (len(terms) < 2 and not any(terms.values())):
         return None

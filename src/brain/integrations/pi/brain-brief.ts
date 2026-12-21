@@ -1,17 +1,33 @@
-// brain's Pi extension: a new session starts with a brief of the latest earlier sessions in its
-// project, as `brain brief` prints it, added with the first prompt as context the user doesn't
-// see. `brain install --pi` copies it into ~/.pi/agent/extensions.
+// A single optional reference on the first real prompt of a new interactive session.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { execFile } from "node:child_process";
 
-// `brain install` writes the full path of `brain` in place of the name, so Pi needs no PATH for it.
+// `brain install --pi` pins the executable and any explicit --db.
 const BRAIN = process.env.BRAIN_BIN || "brain";
+const ARGS = ["brief", "--hook"];
+
+function lookup(event: object): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    // pi.exec has no stdin option. Keep the prompt out of argv and shell history.
+    const proc = execFile(BRAIN, ARGS, { timeout: 5000, maxBuffer: 4096 }, (error, stdout) => {
+      if (error || Buffer.byteLength(stdout) > 512) return resolve(undefined);
+      try {
+        const data = JSON.parse(stdout).hookSpecificOutput;
+        const hint = data?.hookEventName === "UserPromptSubmit" && data.additionalContext;
+        resolve(typeof hint === "string" ? hint : undefined);
+      } catch {
+        resolve(undefined);
+      }
+    });
+    proc.stdin?.on("error", () => resolve(undefined));
+    proc.stdin?.end(JSON.stringify(event));
+  });
+}
 
 export default function (pi: ExtensionAPI) {
   let pending = false;
 
   pi.on("session_start", (event, ctx) => {
-    // Only a session someone starts in the terminal, not a print run, bot or workflow agent; and
-    // not one resumed, reloaded or forked, which has its context already.
     pending = ctx.mode === "tui" && (event.reason === "startup" || event.reason === "new") &&
       !ctx.sessionManager.getBranch().some((e) => e.type === "message");
   });
@@ -19,11 +35,14 @@ export default function (pi: ExtensionAPI) {
   pi.on("before_agent_start", async (event, ctx) => {
     if (!pending || event.messageType !== "user") return;
     pending = false;
-    const args = ["brief", ctx.cwd, "--exclude", ctx.sessionManager.getSessionId()];
-    const result = await pi.exec(BRAIN, args, { timeout: 5000 })
-      .catch(() => undefined);
-    const brief = result?.code === 0 ? result.stdout.trim() : "";
-    // `brain` leaves this message type out of its index, so briefs don't repeat in later ones.
-    if (brief) return { message: { customType: "brain-brief", content: brief, display: false } };
+    if (event.prompt.length > 4096) return;
+    const content = await lookup({
+      hook_event_name: "PiFirstPrompt",
+      session_id: ctx.sessionManager.getSessionId(),
+      cwd: ctx.cwd,
+      prompt: event.prompt,
+    }).catch(() => undefined);
+    // The transcript parser ignores this custom type to prevent feedback.
+    if (content) return { message: { customType: "brain-brief", content, display: false } };
   });
 }
