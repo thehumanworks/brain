@@ -167,6 +167,16 @@ class BrowserTest(IndexFixture, unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text(text)
         await asyncio.sleep(0)  # Give the real input processor a chance to wake up.
 
+    async def wait_for_reader(self):
+        # Visual movement needs the rendered viewport. The database task may
+        # finish before the first frame or while it still shows "Loading…".
+        def ready():
+            info = self.browser.body.window.render_info
+            return (self.browser.active is not None and not self.browser.loading and info is not None
+                    and info.ui_content.line_count == self.browser.body.document.line_count)
+
+        await self.wait(ready)
+
     async def stop(self):
         if not self.running.done():
             self.pipe.send_text("\x11")  # Ctrl-Q, the actual quit binding.
@@ -183,7 +193,7 @@ class BrowserTest(IndexFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Fix deploy", "".join(t for _, t in browser.result_text()))
         self.assertEqual(browser.rows[0].id, ids[45])
         await self.keys("\r")
-        await self.wait(lambda: browser.active is not None and not browser.loading)
+        await self.wait_for_reader()
         self.assertEqual(browser.active.agent, "claude")
         self.assertTrue(browser.body.document.current_line.startswith("▶ MATCH"))
         self.assertIn("unique needle", browser.body.text)
@@ -253,9 +263,7 @@ class BrowserTest(IndexFixture, unittest.IsolatedAsyncioTestCase):
         self.session(texts=(paragraph,))
         browser = await self.start()
         await self.keys("\t\t\r")
-        await self.wait(lambda: browser.active is not None and not browser.loading
-                        and browser.body.window.render_info is not None
-                        and browser.body.window.render_info.ui_content.line_count > 1)
+        await self.wait_for_reader()
 
         def visible_span():
             info = browser.body.window.render_info
