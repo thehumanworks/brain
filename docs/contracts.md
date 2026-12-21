@@ -53,3 +53,14 @@ different repository later occupying the **same** path remains indistinguishable
 
 [Project fixtures](../tests/test_project.py) exercise the same membership assertions
 for search, list and briefs using an actual linked worktree and a nested repository.
+
+## Evidence windows
+
+Within a single snapshot, resolve one (agent, session) and require that the anchor
+belongs to it. Filter out hidden tools except the anchor. Order by timestamp (nulls
+first) and then message ID. For anchor rank i starting at zero and radius c ≥ 0,
+the returned slice is [max(0, i − c), min(n, i + c + 1)). Its length is at most 2c + 1.
+Missing anchors produce an error before any message text is returned.
+
+[Window tests](../tests/test_replay.py) compare SQLite's output to an independent
+in-memory slice and count how many message objects were constructed.

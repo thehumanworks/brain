@@ -15,7 +15,7 @@ loads neither the command line nor its terminal UI.
 
 from brain.api import Brain, SessionRef, Since, handovers, project_root
 from brain.db import default_path
-from brain.errors import AmbiguousSession, BrainError, IndexFormatError, SessionNotFound
+from brain.errors import AmbiguousSession, BrainError, IndexFormatError, MessageNotFound, SessionNotFound
 from brain.models import (AgentStats, Brief, Commit, Hit, IndexResult, Message, MessagePage,
                           Session, Stats)
 from brain.query import parse_since, short_id
@@ -33,6 +33,7 @@ __all__ = [
     "IndexFormatError",
     "IndexResult",
     "Message",
+    "MessageNotFound",
     "MessagePage",
     "Session",
     "SessionNotFound",

@@ -376,6 +376,12 @@ brain brief                                 # the latest sessions in this projec
 brain stats
 ```
 
+To check evidence, use `brain show <session> --agent <agent> --at <msg> -C 2`.
+This returns the anchor and up to two messages per side, even if the anchor is a
+tool call hidden by `--no-tools`. A missing or foreign anchor fails with no transcript.
+If different agents share an ID, specify `--agent` to pick one. Search, list, show
+and stats open the index read-only. Run `brain index` first to create or upgrade it.
+
 Add `--json` to `search`, `list`, `show` or `brief` for machine-readable output.
 Use `--here` on `search` or `list` for the same [project scope](#briefs) as `brief`
 (`within="."` in Python). Leave it off for the full archive. `--project` is a separate
@@ -485,7 +491,7 @@ and run `uv run script.py`:
 | `watch(interval=5)` | an endless iterator of `IndexResult`, one per run | `brain watch` |
 | `search(text, agent=, project=, within=, since=, role=, limit=20, per_session=2, any_term=False, raw=False)` | `list[Hit]` | `brain search` |
 | `sessions(agent=, project=, within=, since=, limit=20, subagents=False)` | `list[Session]` | `brain list` |
-| `session(ref)`, `find_sessions(ref)` | `Session`, `list[Session]` | `brain show <session>` |
+| `session(ref, agent=)`, `find_sessions(ref, agent=)` | `Session`, `list[Session]` | `brain show <session>` |
 | `messages(session, at=None, context=10, tools=True)` | `list[Message]` | `brain show` |
 | `page(session, offset=0, limit=30, anchor=None, context=5, tools=True, keep=None)` | `MessagePage` | the `brain tui` reader |
 | `recent_work(path=".", limit=3, exclude=())` | `list[Brief]` | `brain brief` |
@@ -502,7 +508,8 @@ and run `uv run script.py`:
   the `sqlite3` connection, for SQL of your own; like it, a `Brain` belongs to the thread that
   opened it.
 - `brain.session(ref)` raises `SessionNotFound`, or `AmbiguousSession` with the candidates
-  in `.matches`; an index of another format raises `IndexFormatError`. All three are
+  in `.matches`. Missing anchors raise `MessageNotFound`. An unsupported index format
+  raises `IndexFormatError`. All are
   `BrainError`s. SQLite and file errors pass through unchanged.
 
 ## Letting agents use it

@@ -123,19 +123,16 @@ class Brain:
             filters = query.Filters(agent, project, since_ms(since), cwds=self._scope(within, project))
             return query.sessions(self.db, filters, limit, subagents=subagents)
 
-    def find_sessions(self, ref: str) -> list[Session]:
-        """Up to 10 sessions whose id is `ref`, starts with it or (hyphens aside, from 6
-        characters) ends with it, most recently updated first."""
-        return query.find_sessions(self.db, ref)
+    def find_sessions(self, ref: str, *, agent: str | None = None) -> list[Session]:
+        """Up to 10 matches, exact ids first, then prefixes and suffixes by recency."""
+        return query.find_sessions(self.db, ref, agent)
 
-    def session(self, ref: str) -> Session:
-        """The session `ref` names: a full id, or the start or end of one (as `brain list`
-        shows it). If several match, the most recently updated wins only if its id is exactly
-        `ref`; otherwise this raises AmbiguousSession. Raises SessionNotFound if none match."""
-        found = self.find_sessions(ref)
+    def session(self, ref: str, *, agent: str | None = None) -> Session:
+        """Resolve an id or abbreviation. An exact id wins only if unique across agents."""
+        found = self.find_sessions(ref, agent=agent)
         if not found:
             raise SessionNotFound(ref)
-        if len(found) > 1 and found[0].session_id != ref:
+        if len(found) > 1 and (found[0].session_id != ref or found[1].session_id == ref):
             raise AmbiguousSession(ref, found)
         return found[0]
 
@@ -143,9 +140,11 @@ class Brain:
                  tools: bool = True) -> list[Message]:
         """A session's messages in order. With `at` (a message id, such as `Hit.id`), only the
         `context` messages either side of it. `tools=False` leaves out tool calls and their
-        results, other than `at` itself."""
-        agent, session_id = self.locate(session)
-        return query.messages(self.db, agent, session_id, at, context, tools)
+        results, other than `at` itself. Missing anchors raise MessageNotFound."""
+        with self.snapshot():
+            agent, session_id = self.locate(session)
+            return query.page(self.db, agent, session_id, limit=None, anchor=at,
+                              context=context, tools=tools, keep=at).messages
 
     def page(self, session: SessionRef, *, offset: int = 0, limit: int = 30,
              anchor: int | None = None, context: int = 5, tools: bool = True,
@@ -154,8 +153,8 @@ class Brain:
         paging through long sessions. With `anchor` (a message id) the page starts `context`
         messages before it instead, which works even when `anchor` is hidden. `tools=False`
         leaves out tool calls and their results other than `keep`."""
-        agent, session_id = self.locate(session)
         with self.snapshot():
+            agent, session_id = self.locate(session)
             return query.page(self.db, agent, session_id, offset, limit, anchor, context,
                               tools, keep)
 
@@ -163,7 +162,7 @@ class Brain:
         """A session in a few lines: its prompts, the reply it ended on, and the files it
         changed and commits it made (that its project's repository has, if it still exists)."""
         if isinstance(session, Hit):
-            session = self.session(session.session_id)
+            session = self.session(session.session_id, agent=session.agent)
         elif isinstance(session, str):
             session = self.session(session)
         repo = project_root(session.cwd) if session.cwd and Path(session.cwd).is_dir() else None
