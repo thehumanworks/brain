@@ -12,7 +12,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from brain import (AGENTS, AmbiguousSession, Brain, BrainError, Brief, SessionNotFound,
+from brain import (AGENTS, AmbiguousSession, Brain, BrainError, Brief, Checkpoints, SessionNotFound,
                    default_path, handovers, parse_since, project_root, short_id)
 from brain.cli import install, service
 
@@ -29,6 +29,27 @@ def main(argv: list[str] | None = None) -> None:
                         "~/.local/share/brain/index.db)")
     sub = parser.add_subparsers(dest="command")
     parser.set_defaults(func=cmd_tui)
+
+    p = sub.add_parser("checkpoint", help="save the next revision of a project task")
+    p.add_argument("task", help="stable task id, e.g. invoice-retries")
+    p.add_argument("--path", default=".", help="directory in the project (default: here)")
+    p.add_argument("--expect", type=int, default=0, help="revision read with resume (0 creates)")
+    p.add_argument("--goal", help="stable goal, required on creation")
+    p.add_argument("--progress", required=True, help="current state, replacing the prior summary")
+    p.add_argument("--next", dest="next_step", help="next action or unblock condition")
+    p.add_argument("--evidence", help="reported check and result, required for done")
+    p.add_argument("--file", action="append", help="track file contents for drift, repeat up to 8 times")
+    p.add_argument("--source", help="agent:session (default: infer from environment)")
+    p.add_argument("--status", choices=["active", "blocked", "done"], default="active")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_checkpoint)
+
+    p = sub.add_parser("resume", help="read a task checkpoint or list open task summaries")
+    p.add_argument("task", nargs="?", help="exact task id")
+    p.add_argument("--path", default=".", help="directory in the project (default: here)")
+    p.add_argument("--revision", type=int, help="inspect an earlier revision")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_resume)
 
     p = sub.add_parser("tui", help="browse and search interactively (default in a terminal)")
     p.add_argument("query", nargs="*", help="initial search words")
@@ -111,7 +132,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(130)
     except BrokenPipeError:
         sys.stderr.close()
-    except (BrainError, sqlite3.Error) as e:
+    except (BrainError, sqlite3.Error, OSError) as e:
         sys.exit(str(e))
 
 
@@ -197,6 +218,49 @@ def tilde(path: str | None) -> str:
 
 
 # --- Commands ---------------------------------------------------------------------------------
+
+
+def cmd_checkpoint(args) -> None:
+    saved = Checkpoints(args.path, db=args.db).save(
+        args.task, expect=args.expect, goal=args.goal, progress=args.progress,
+        next_step=args.next_step, evidence=args.evidence, files=args.file, source=args.source,
+        status=args.status,
+    )
+    if args.json:
+        dump(saved)
+    else:
+        print(f"{saved.task} r{saved.revision} · {saved.status}")
+
+
+def cmd_resume(args) -> None:
+    store = Checkpoints(args.path, db=args.db)
+    if args.task is None:
+        if args.revision is not None:
+            raise BrainError("--revision needs a task id")
+        rows = [c for c in store.latest() if c.status != "done"]
+        if args.json:
+            dump([dict(task=c.task, revision=c.revision, status=c.status, goal=c.goal) for c in rows])
+        else:
+            for c in rows:
+                print(f"{c.task} r{c.revision} · {c.status} · {c.goal}")
+        return
+    c = store.resume(args.task, revision=args.revision)
+    if args.json:
+        dump(c)
+        return
+    print(f"{c.task} r{c.revision} · {c.status} · {c.goal}")
+    if c.changed_files:
+        print("  Changed or unreadable since checkpoint: " + ", ".join(c.changed_files))
+    if c.head_changed:
+        print("  HEAD differs from the recorded commit.")
+    print(f"  Progress: {c.progress}")
+    if c.next_step:
+        print(f"  Next: {c.next_step}")
+    if c.evidence:
+        print(f"  Reported evidence: {c.evidence}")
+    if c.files:
+        print("  Files: " + ", ".join(c.files))
+    print("  " + " · ".join(filter(None, (c.source, c.head and c.head[:12], ago(c.recorded_at)))))
 
 
 def cmd_tui(args) -> None:

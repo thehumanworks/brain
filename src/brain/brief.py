@@ -15,7 +15,7 @@ from brain.query import SESSION_COLUMNS
 from brain.sources import AGENTS
 
 # Where each agent tells the commands it runs which session they run in.
-SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID")
+SESSION_ENV = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "pi": "PI_SESSION_ID"}
 
 # User messages the agent wrote rather than the user: command output, notifications, context,
 # interruptions, a summary carried over from an earlier session, and slash commands like /model.
@@ -67,7 +67,7 @@ def handovers(path: str | Path, exclude: list[str]) -> list[Path]:
 
 
 def current_sessions() -> list[str]:
-    return [v for name in SESSION_ENV if (v := os.environ.get(name))]
+    return [v for name in SESSION_ENV.values() if (v := os.environ.get(name))]
 
 
 def recent(db: sqlite3.Connection, path: str | Path, limit: int,
