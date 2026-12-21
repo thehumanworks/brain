@@ -72,19 +72,19 @@ def _match(terms: dict[str, bool], text: str) -> tuple[str, ...]:
 def _turns(db: sqlite3.Connection, agent: str, session: str, hits: set[int]) -> Iterator[tuple[int, int]]:
     """Pair a genuine request with its own turn-ending reply, never a later turn."""
     rows = db.execute(
-        "SELECT id, role, kind FROM messages WHERE agent = ? AND session_id = ? ORDER BY ts, id",
+        "SELECT id, role, kind, dialogue FROM messages WHERE agent = ? AND session_id = ? ORDER BY ts, id",
         (agent, session),
     )
     prompt = answer = None
-    for mid, role, kind in chain(rows, [(None, "user", "text")]):
+    for mid, role, kind, dialogue in chain(rows, [(None, "user", "text", False)]):
         if role == "user" and kind == "text":
             if prompt and answer and (prompt in hits or answer in hits):
                 yield prompt, answer
-            prompt, answer = mid, None
-        elif kind in ("tool_call", "tool_result"):
+            prompt, answer = mid if dialogue else None, None
+        elif kind in ("tool_call", "tool_result", "thinking"):
             answer = None
         elif role == "assistant" and kind == "text":
-            answer = mid
+            answer = mid if dialogue else None
 
 
 def _excerpt(text: str, matched: tuple[str, ...]) -> str:
@@ -100,6 +100,8 @@ def _excerpt(text: str, matched: tuple[str, ...]) -> str:
 
 def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
              exclude: set[str]) -> Iterator[ReplyMatch]:
+    if db.execute("PRAGMA user_version").fetchone()[0] < 4:
+        return
     cwds = project_cwds(db, project_root(path))
     if not cwds:
         return
@@ -110,6 +112,7 @@ def _replies(db: sqlite3.Connection, path: str | Path, terms: dict[str, bool],
             FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
             JOIN sessions s USING (agent, session_id)
             WHERE messages_fts MATCH ? AND m.kind = 'text' AND m.role IN ('user', 'assistant')
+              AND m.dialogue = 1 AND s.recall_state = 1
               AND s.parent_id IS NULL AND s.cwd IN (SELECT value FROM json_each(?))
               AND m.session_id NOT IN (SELECT value FROM json_each(?))
               AND m.agent IN (SELECT value FROM json_each(?))

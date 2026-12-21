@@ -111,6 +111,31 @@ exclusive lease on the code nor an atomic snapshot of a changing filesystem.
 requested state, revision match, next step and evidence, plus generated interleavings,
 two six-writer races and a handover across real Git worktrees.
 
+## Dialogue eligibility
+
+The raw archive and task recall have different acceptance rules. A text row is eligible
+only after an original record with matching identity, timestamp, role, kind and text
+confirms it. An absent original cannot confer eligibility. Disqualifying observations
+take precedence over duplicates. A mixed Claude record stays whole for search. Codex
+commentary and aborted Pi replies also stay searchable.
+
+| Session state | Transition | Automatic eligibility |
+| --- | --- | --- |
+| Unknown or scanning | Initial migration or intermediate commit | No |
+| Complete | End of file without a detected gap | Only checked dialogue |
+| Gap | A detected malformed record in any committed batch | Never in this index |
+
+The writer commits classifications, scan state and offsets together. Once a gap is
+recorded, later batches preserve it. Only complete sessions enter the candidate set.
+Both ends of a selected turn must qualify independently. This prevents pairing a
+prompt with a reply across a **detected** missing record. It cannot detect omitted
+lines or infer a missing end-of-turn signal from a provider that never wrote one.
+
+Format 4 discards only scan offsets when upgrading from 2 or 3. It replays available
+sources into the same unique message keys and updates eligibility separately from
+insertion. [Migration tests](../tests/test_dialogue.py) compare every original ID, key
+and text, including absent transcripts, and check that replay leaves the journal alone.
+
 ## Task recall
 
 ```mermaid

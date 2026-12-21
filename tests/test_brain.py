@@ -29,6 +29,13 @@ def jsonl(*records) -> bytes:
     return b"".join(json.dumps(r).encode() + b"\n" for r in records)
 
 
+def legacy_index(db, version):
+    """Recreate the actual pre-classification schema for upgrade tests."""
+    db.execute("ALTER TABLE messages DROP COLUMN dialogue")
+    db.execute("ALTER TABLE sessions DROP COLUMN recall_state")
+    db.execute(f"PRAGMA user_version = {version}")
+
+
 def claude(uuid, kind, content, ts="2026-10-28T10:00:00Z", **extra):
     return {"type": kind, "uuid": uuid, "timestamp": ts, "cwd": "/work/app",
             "message": {"role": kind, "content": content}, **extra}
@@ -270,7 +277,7 @@ class BrainTest(Fixture):
         for sid in ("p1", "p2"):
             self.db.execute("INSERT INTO messages (agent, session_id, source_id, ts, role, kind, text) "
                             "VALUES ('pi', ?, 'old', 0, 'assistant', 'thinking', 'all of it')", (sid,))
-        self.db.execute("PRAGMA user_version = 1")
+        legacy_index(self.db, 1)
         gone.unlink()
         with Brain(self.brain.path, readonly=True) as reader:  # reads it as it is
             self.assertEqual(len(reader.sessions()), 2)
@@ -278,7 +285,7 @@ class BrainTest(Fixture):
             upgraded.index()
             rows = [tuple(r) for r in upgraded.db.execute(
                 "SELECT session_id, kind FROM messages ORDER BY session_id, id")]
-            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(upgraded.db.execute("PRAGMA user_version").fetchone()[0], 4)
         self.assertEqual(rows, [("p1", "thinking"), ("p1", "text"), ("p1", "tool_call"),
                                 ("p2", "thinking")])
 

@@ -674,11 +674,18 @@ rebuild. Upgrading to format 2 reads Pi sessions again, so that a reply's thinki
 calls become a message each; a Pi session whose transcript is gone keeps its messages as they
 were.
 
-Format 3 repairs interrupted scans. On the first write it rechecks unfinished tails, including
-compressed rollouts whose on-disk sizes cannot be compared with decompressed offsets. It
-keeps the messages already indexed. Read-only clients can still open formats 1 and 2. An
-older binary cannot open format 3, so update the watcher and CLI together.
-See the [recovery invariant](docs/contracts.md#transcript-recovery).
+Format 3 distinguishes a committed batch from a finished scan. **Format 4 does one full
+pass over available transcripts** to check which messages can supply task context.
+Update the watcher and CLI together and run `brain index`. Older binaries cannot open
+the upgraded index. Read-only searches work on formats 1–3 before upgrading.
+
+Existing format 2 and 3 rows keep their IDs and text. History with missing sources
+remains searchable but cannot automatically supply a reply until the original records
+are checked. Mixed Claude blocks, Codex commentary and incomplete Pi replies stay
+available in raw history. A detected malformed gap excludes the session from recall.
+Task checkpoints are independent throughout. See the
+[recovery invariant](docs/contracts.md#transcript-recovery) and
+[dialogue checks](docs/contracts.md#dialogue-eligibility).
 
 ## Development
 
