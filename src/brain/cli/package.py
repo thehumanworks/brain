@@ -26,6 +26,7 @@ class Package:
     uv: Path | None = None
     checkout: Path | None = None
     profile: str = ""
+    refresh: bool = False
 
 
 def run(*command: str, timeout: int = 10, **extra: str) -> str:
@@ -71,6 +72,17 @@ def _nix(program: Path) -> Package:
     return managed
 
 
+def _matches(source: Path, copy: Path) -> bool:
+    """A directory install can lag behind Git even when the checkout is current."""
+    def files(root: Path) -> set[Path]:
+        return {p.relative_to(root) for p in root.rglob("*")
+                if p.suffix in (".py", ".ts", ".typed") and p.is_file()}
+
+    expected = files(source)
+    return bool(expected) and expected == files(copy) and all(
+        (source / path).read_bytes() == (copy / path).read_bytes() for path in expected)
+
+
 def _uv(prefix: Path, program: Path | None) -> Package:
     info = tomllib.loads((prefix / "uv-receipt.toml").read_text())["tool"]
     entry, = [e for e in info["entrypoints"] if e["name"] == "brain"]
@@ -83,23 +95,33 @@ def _uv(prefix: Path, program: Path | None) -> Package:
     if requirement.get("name") != "brain":
         raise BrainError("Unexpected uv tool receipt")
     url = requirement.get("git", "").removesuffix("?rev=main").removesuffix(".git")
-    if url == UPSTREAM:
+    source = requirement.get("editable") or requirement.get("directory")
+    if url == UPSTREAM or source:
         metadata, = prefix.glob("lib/python*/site-packages/brain-*.dist-info/direct_url.json")
         direct = json.loads(metadata.read_text())
+    else:
+        return Package(executable, "pinned or custom uv source")
+    if url == UPSTREAM:
         vcs = direct["vcs_info"]
         if (direct["url"].removesuffix(".git") == UPSTREAM and vcs.get("vcs") == "git"
                 and vcs.get("requested_revision", "main") == "main"
                 and COMMIT.fullmatch(vcs.get("commit_id", ""))):
             return Package(executable, "uv", vcs["commit_id"], prefix)
-    source = requirement.get("editable") or requirement.get("directory")
     if source:
         root = Path(source).resolve()
+        editable = bool(requirement.get("editable"))
+        if (direct.get("url") != root.as_uri()
+                or direct.get("dir_info", {}).get("editable", False) != editable):
+            raise BrainError("The installed package and uv checkout differ. Nothing updated.")
         git = ("git", "-C", str(root))
         if ((root / ".git").exists() and run(*git, "branch", "--show-current") == "main"
                 and "origin" in run(*git, "remote").splitlines()
                 and run(*git, "config", "--local", "--get", "remote.origin.url").removesuffix(".git")
                 in (UPSTREAM, "git@github.com:thehumanworks/brain")):
-            return Package(executable, "uv checkout", run(*git, "rev-parse", "HEAD"), prefix, root)
+            refresh = (prefix / ".brain-refresh").is_file() or (
+                not editable and not _matches(root / "src/brain", metadata.parents[1] / "brain"))
+            return Package(executable, "uv checkout", run(*git, "rev-parse", "HEAD"), prefix, root,
+                           refresh=refresh)
     return Package(executable, "pinned or custom uv source")
 
 
@@ -151,11 +173,15 @@ def upgrade(package: Package, target: str) -> None:
                 raise BrainError("Brain's checkout or update target changed. Try again.")
             if run(*git, "merge-base", "HEAD", target) != package.revision:
                 raise BrainError("Brain's checkout has independent commits. Kept it unchanged.")
+            # If uv fails after the fast-forward, retry even though HEAD now matches.
+            (package.uv / ".brain-refresh").touch(mode=0o600)
             run(*git, "merge", "--ff-only", "--no-overwrite-ignore", target)
         run("uv", "--no-config", "tool", "upgrade", "brain", "--reinstall-package", "brain",
             timeout=600, UV_TOOL_DIR=str(package.uv.parent), UV_TOOL_BIN_DIR=str(package.program.parent))
+        if root:
+            (package.uv / ".brain-refresh").unlink(missing_ok=True)
         current = _uv(package.uv, package.program)
     else:
         raise BrainError("This installation is managed externally")
-    if current.revision != target:
+    if current.revision != target or current.refresh:
         raise BrainError("The installed revision differs from the update target. Run `brain self-update` again.")

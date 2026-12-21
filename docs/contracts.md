@@ -30,6 +30,9 @@ this path. Explicit `brain self-update --check` stops before the lock.
 Brain source. Use the [uv tool receipt](https://docs.astral.sh/uv/concepts/tools/)
 or matching [Nix profile](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-profile-upgrade).
 Checkouts must be clean and fast-forwardable on the official main branch.
+For a copied checkout, compare the installed Python and extension files with
+the checkout. A pending marker in the uv environment allows retrying a
+failed reinstall after Git advanced, even when the two revisions now match.
 Pinned or externally managed packages stay with their owner. Compare commits
 even when the Python package version is unchanged.
 
