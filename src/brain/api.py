@@ -11,17 +11,12 @@ from brain import brief as briefmod, db as dbmod, indexer, query
 from brain.errors import AmbiguousSession, SessionNotFound
 from brain.models import (AgentStats, Brief, Hit, IndexResult, Message, MessagePage, Session,
                           Stats)
+from brain.project import project_cwds, project_root
 
 # Where a session can be given: a Session, a Hit, or an id as `Brain.session` takes it.
 type SessionRef = Session | Hit | str
 # A point in time: unix ms, a datetime, or `7d`, `12h`, `2w` or an ISO date.
 type Since = int | datetime | str
-
-
-def project_root(path: str | Path = ".") -> Path:
-    """The project `path` is in: the main checkout of its git repository, or `path` itself
-    outside git."""
-    return briefmod.checkout(path)[1]
 
 
 def handovers(path: str | Path = ".", *, exclude: Iterable[str | None] = ()) -> list[Path]:
@@ -95,28 +90,38 @@ class Brain:
 
     # --- Reading ------------------------------------------------------------------------------
 
+    def _scope(self, within: str | Path | None, project: str | None) -> list[str] | None:
+        if within is None:
+            return None
+        if project is not None:
+            raise ValueError("use either within or project")
+        return project_cwds(self.db, project_root(within))
+
     def search(self, text: str, *, agent: str | None = None, project: str | None = None,
-               since: Since | None = None, role: str | None = None, limit: int = 20,
+               within: str | Path | None = None, since: Since | None = None,
+               role: str | None = None, limit: int = 20,
                per_session: int = 2, any_term: bool = False, raw: bool = False) -> list[Hit]:
         """Messages matching `text`, best first, at most `per_session` from each session.
 
         Every word must match (`any_term`: any of them), a "quoted phrase" matches as a whole,
         `prefix*` matches a prefix, and other punctuation is literal; `raw` hands `text` to
-        SQLite FTS5 as it is. `project` is a substring of the session's working directory,
+        SQLite FTS5 as it is. `project` is a literal directory substring. `within` scopes to
+        the project containing a directory (mutually exclusive with `project`).
         `since` filters on the message's time and `role` is user, assistant, tool or system.
         """
-        filters = query.Filters(agent, project, since_ms(since), role)
         with self.snapshot():
+            filters = query.Filters(agent, project, since_ms(since), role, self._scope(within, project))
             return query.search(self.db, text, filters, limit=limit, per_session=per_session,
                                 raw=raw, any_term=any_term)
 
     def sessions(self, *, agent: str | None = None, project: str | None = None,
-                 since: Since | None = None, limit: int = 20,
+                 within: str | Path | None = None, since: Since | None = None, limit: int = 20,
                  subagents: bool = False) -> list[Session]:
         """The `limit` most recently updated sessions, with subagents only if asked for.
         `since` filters on when the session was last updated."""
-        filters = query.Filters(agent, project, since_ms(since))
-        return query.sessions(self.db, filters, limit, subagents=subagents)
+        with self.snapshot():
+            filters = query.Filters(agent, project, since_ms(since), cwds=self._scope(within, project))
+            return query.sessions(self.db, filters, limit, subagents=subagents)
 
     def find_sessions(self, ref: str) -> list[Session]:
         """Up to 10 sessions whose id is `ref`, starts with it or (hyphens aside, from 6
@@ -168,8 +173,8 @@ class Brain:
     def recent_work(self, path: str | Path = ".", *, limit: int = 3,
                     exclude: Iterable[str | None] = ()) -> list[Brief]:
         """Briefs of the `limit` latest sessions in `path`'s project (`project_root`), newest
-        first: sessions there or below, such as in worktrees, and in directories of the
-        project's name that no longer exist, where it was before it moved. Left out are
+        first. Includes live Git worktrees and excludes nested repositories. Outside Git
+        the directory must match exactly. Left out are
         subagents, Claude Code's copies of Pi sessions, reruns of a title already listed,
         sessions with nothing to report, the session this process runs in (as the agent's
         environment variables tell) and any session id in `exclude`."""
