@@ -21,6 +21,7 @@ from unittest.mock import patch
 import duckdb
 
 from brain import Brain, recall
+from brain.retrieval import _terms
 
 FILES = {
     "Experience": "e10d452123257fabc604e77985e34184ad7504788106ee3ac3e7e8f621303610",
@@ -112,11 +113,22 @@ def measure(counts, db, project, query, expected):
         hits = db.search(query.title, limit=2, within=project, role="assistant", any_term=any_term)
         record(method, hits[0].session_id if hits else None, any(h.session_id != expected for h in hits))
 
-    def pick(exclude):
-        found = recall(query.title, db=db.path, path=project, exclude=exclude)
-        return found.session_id if found else None
-
-    record("recall", pick([]), pick([expected]))
+    found = recall(query.title, db=db.path, path=project)
+    withheld = recall(query.title, db=db.path, path=project, exclude=[expected])
+    record("recall", found.session_id if found else None, withheld)
+    if found and found.session_id == expected:
+        # Score only what an agent can read in the returned text. Repetition earns
+        # no credit, and the separate matched-terms metadata is not the excerpt.
+        terms = _terms(query.title)
+        matched = set(found.matched)
+        names = {t for t in matched if terms[t]}
+        visible = {t for t in matched if re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)",
+                                                   found.text.casefold())}
+        counts["correct_excerpts"].update(
+            correct=1, characters=len(found.text), matched=len(matched), visible=len(visible),
+            identifiers=len(names), visible_identifiers=len(names & visible),
+            complete=int(matched == visible), empty=int(not visible),
+        )
 
 
 def evaluate(folder, split):

@@ -2,7 +2,7 @@
 
 A public, retrieval-only test built from [SWE Context Bench](https://arxiv.org/abs/2602.08316).
 It uses issue reports as artificial session notes. It does **not** score patches,
-agent success or the usefulness of the excerpt. No solution, code or repository
+agent success or the meaning of the excerpt. No solution, code or repository
 checkout is required. Ratings here are a proxy for topic selection.
 
 | Probe | Query | Eligible archive | One credited answer |
@@ -39,6 +39,17 @@ Use `--split held-out` for the confirmation run or `--split all` for both.
 The split is fixed by the parity of the sum of the query ID's UTF-8 bytes.
 Even is development. The split separates queries, **not repositories**. The
 same historical notes can appear as candidates for both splits.
+
+`correct_excerpts` counts distinct matched terms visible as whole words in the
+returned text on correct selections only. `identifiers` is the subset marked as
+code identifiers by the query parser. `complete` counts excerpts showing all
+matched terms. `characters` counts the text, including omission markers. This
+measures the SDK response before a CLI byte budget is applied.
+
+To compare a different Brain checkout with the same measurement code, prefix
+the command with `PYTHONPATH=/path/to/that/checkout/src`. For the passage
+comparison in [#17](https://github.com/thehumanworks/brain/pull/17), compare
+`eebbb4a` and `5833d10` on `--split all` and sum each counter across both probes.
 
 ## Development baseline at `702ee7b`
 
