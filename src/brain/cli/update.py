@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from brain import INDEX_FORMAT, Brain, BrainError, current_sessions, default_path, index_format
-from brain.cli import package, service
+from brain.cli import install, package, service
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,7 @@ class Plan:
     path: Path
     version: int | None
     watcher: dict[str, str] | None
+    legacy: tuple[str, ...]
 
     @property
     def replace(self) -> bool:
@@ -30,6 +31,22 @@ class Plan:
     def migrate(self) -> bool:
         return self.version is not None and self.version < INDEX_FORMAT
 
+    @property
+    def available(self) -> bool:
+        return self.replace or self.migrate or bool(self.legacy)
+
+
+@contextmanager
+def _paths(watcher: dict[str, str] | None):
+    """Preserve configured transcript locations without rewriting the service."""
+    defaults = {k: v for k, v in (watcher or {}).items() if k not in os.environ}
+    os.environ.update(defaults)
+    try:
+        yield
+    finally:
+        for name in defaults:
+            os.environ.pop(name, None)
+
 
 def inspect(db: Path | None, *, local: bool, automatic: bool = False) -> Plan:
     try:
@@ -38,13 +55,9 @@ def inspect(db: Path | None, *, local: bool, automatic: bool = False) -> Plan:
         watcher = service.watcher(app.program)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
         raise BrainError("Cannot identify this installation or watcher. Nothing updated.") from exc
-    saved = watcher or {}
-    if db is None and not os.environ.get("BRAIN_DB"):
-        if saved.get("BRAIN_DB"):
-            db = Path(saved["BRAIN_DB"])
-        elif saved.get("XDG_DATA_HOME") and not os.environ.get("XDG_DATA_HOME"):
-            db = Path(saved["XDG_DATA_HOME"]) / "brain" / "index.db"
-    path = (db or default_path()).resolve()
+    with _paths(watcher):
+        path = (db or default_path()).resolve()
+        legacy = install.legacy_hooks(app.program)
     version = index_format(path)
     try:
         target = package.latest(timeout=2 if automatic else 10) if app.revision else ""
@@ -52,7 +65,7 @@ def inspect(db: Path | None, *, local: bool, automatic: bool = False) -> Plan:
         if not automatic:
             raise
         target = ""  # an unreachable upstream must not hide a local migration
-    return Plan(app, target, path, version, watcher)
+    return Plan(app, target, path, version, watcher, legacy)
 
 
 def describe(plan: Plan) -> None:
@@ -75,6 +88,8 @@ def describe(plan: Plan) -> None:
         print(f"Index format {plan.version} needs a newer Brain")
     else:
         print(f"Index format {INDEX_FORMAT} is current")
+    if plan.legacy:
+        print("Existing integrations to refresh · " + ", ".join(plan.legacy))
 
 
 def cache() -> Path:
@@ -97,8 +112,7 @@ def locked():
         yield
 
 
-def finish(path: Path) -> None:
-    """Run inside the installed version, including after a package replacement."""
+def _scan(path: Path) -> None:
     previous = index_format(path)
     if previous is None:
         return
@@ -115,29 +129,34 @@ def finish(path: Path) -> None:
             print(error, file=sys.stderr)
 
 
+def finish(path: Path) -> None:
+    """Run inside the installed version, including after a package replacement."""
+    _scan(path)
+    changed = install.legacy_hooks(package.launcher(), write=True)
+    if changed:
+        print("Updated · " + ", ".join(changed))
+    if "Codex" in changed:
+        print("Codex requires review of new commands in /hooks.")
+
+
 def apply(plan: Plan) -> None:
     if not plan.replace and plan.version is not None and plan.version > INDEX_FORMAT:
         raise BrainError(f"Index format {plan.version} is newer than this Brain. Left it unchanged.")
     pause = plan.watcher is not None and (plan.replace or plan.migrate)
     with locked(), service.paused() if pause else nullcontext():
-        # Preserve configured transcript locations without rewriting the service.
-        defaults = {k: v for k, v in (plan.watcher or {}).items() if k not in os.environ}
         if plan.replace or plan.package.program != package.launcher():
             sys.stdout.flush()
             if plan.replace:
                 package.upgrade(plan.package, plan.target)
             # Do not migrate a new index with code imported before the update.
             command = [str(plan.package.program), "--db", str(plan.path), "self-update", "--finish"]
-            result = subprocess.run(command, env=defaults | dict(os.environ), stdin=subprocess.DEVNULL)
+            with _paths(plan.watcher):
+                result = subprocess.run(command, stdin=subprocess.DEVNULL)
             if result.returncode:
                 raise BrainError("Software updated. Local setup failed. Retry `brain self-update --local`.")
         else:
-            os.environ.update(defaults)
-            try:
+            with _paths(plan.watcher):
                 finish(plan.path)
-            finally:
-                for name in defaults:
-                    os.environ.pop(name, None)
 
 
 def run(args) -> None:
@@ -149,7 +168,7 @@ def run(args) -> None:
     plan = inspect(args.db, local=args.local)
     describe(plan)
     if args.check:
-        if plan.replace or plan.migrate:
+        if plan.available:
             command = (["brain"] if plan.package.program == package.launcher()
                        else ["uvx", "--isolated", f"git+{package.UPSTREAM}"])
             if args.db:
@@ -172,13 +191,13 @@ def offer(path: Path) -> None:
         if stamp.exists() and 0 <= time.time() - stamp.stat().st_mtime < 86400:
             return
         plan = inspect(path, local=bool(os.environ.get("UV_OFFLINE")), automatic=True)
-        if not plan.package.revision and not plan.migrate:
+        if not plan.package.revision and not plan.available:
             return
         stamp.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         stamp.touch(mode=0o600)
     except (BrainError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, SystemExit):
         return
-    if not plan.replace and not plan.migrate:
+    if not plan.available:
         return
     describe(plan)
     try:

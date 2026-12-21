@@ -48,6 +48,22 @@ new software installed. A hard process kill can interrupt service restoration.
 An independent foreground watcher or a declarative service stays under its
 owner's control. [Update tests](../tests/test_update.py) verify the boundaries.
 
+### Existing integrations
+
+The preview and the installed program each identify the old templates
+independently. A missing file, symlink, disabled integration or different
+executable is ineligible. For Claude Code and Codex, require the generated
+startup matcher and command, including the configured database. Preserve
+that command and append one prompt hook. For Pi, restore the placeholder
+and require the digest of the original packaged template. For the retired
+adapter remove only the generated entry in its dedicated hook file.
+
+Every successful rewrite removes its own triggering condition. A second
+run on unchanged inputs therefore writes nothing. Codex trust stays with
+Codex. A final text comparison before replacement catches intervening edits
+up to that read. This is not a lock on external settings editors.
+[Integration tests](../tests/test_upgrade_hooks.py)
+
 ## Automatic format changes
 
 Let M be all original message IDs, keys, timestamps, roles, kinds and text,
