@@ -61,6 +61,14 @@ different repository later occupying the **same** path remains indistinguishable
 [Project fixtures](../tests/test_project.py) exercise the same membership assertions
 for search, list and briefs using an actual linked worktree and a nested repository.
 
+A session may change directories. Fold its reported locations in transcript order.
+No location is the identity. A conflict is absorbing, even after a return to the
+original checkout. Two identical paths, or two existing paths with the same verified
+root, retain the first. Any other pair conflicts. On a stable filesystem this is
+associative because agreement on a root is an equivalence relation. Thus batching
+cannot affect ownership. The tests check all 216 triples of six representative states.
+Local readers exclude conflicts. Explicit, unfiltered history retains their messages.
+
 ## Evidence windows
 
 Within a single snapshot, resolve one (agent, session) and require that the anchor

@@ -24,8 +24,8 @@ TITLE = """coalesce(s.custom_title, s.title, (
     ORDER BY p.ts, p.id LIMIT 1))"""
 
 # A `Session`'s fields, from `sessions s`.
-SESSION_COLUMNS = f"""agent, session_id, parent_id, cwd, {TITLE} AS title, started_at, updated_at,
-    messages, path"""
+SESSION_COLUMNS = f"""agent, session_id, parent_id, nullif(cwd, '') AS cwd, {TITLE} AS title,
+    started_at, updated_at, messages, path"""
 
 
 @dataclass
@@ -101,7 +101,7 @@ def search(db: sqlite3.Connection, query: str, filters: Filters, limit: int = 20
             SELECT *, row_number() OVER (PARTITION BY agent, session_id ORDER BY score) AS nth
             FROM hits
         )
-        SELECT r.*, s.cwd, {TITLE} AS title, s.parent_id
+        SELECT r.*, nullif(s.cwd, '') AS cwd, {TITLE} AS title, s.parent_id
         FROM ranked r JOIN sessions s USING (agent, session_id)
         WHERE r.nth <= :per_session
         ORDER BY r.score

@@ -59,6 +59,8 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=cmd_tui)
 
     p = sub.add_parser("index", help="add new transcript lines to the index, once")
+    p.add_argument("--recheck", action="store_true",
+                   help="read available files from the start and keep historical rows")
     p.set_defaults(func=cmd_index)
 
     p = sub.add_parser("watch", help="keep the index up to date, in the foreground")
@@ -280,7 +282,7 @@ def cmd_index(args) -> None:
             log(f"  {done}/{total} transcripts, {result.messages} new messages")
 
     with Brain(args.db) as brain:
-        result = brain.index(progress)
+        result = brain.index(progress, recheck=args.recheck)
     for err in result.errors:
         log(f"error: {err}")
     log(f"indexed {result.messages} new messages from {result.files} transcripts "

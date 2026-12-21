@@ -492,6 +492,8 @@ b707f78f · claude · 19 days ago · in .claude/worktrees/openai-login · "Opena
   administrative files point back to them. Nested repositories are separate. Outside Git,
   in the home directory and above, only the exact directory matches. Missing directories
   and relocated projects need an explicit search. Handover discovery ignores symlinks.
+  A session reporting unrelated working directories has no single project. Find it
+  through unfiltered search or `show`. Its content stays out of project-local results.
 - **Left out:** subagents, the session `brain` runs in, Claude Code's copies of Pi sessions
   (from Pi's claude-bridge provider), earlier runs of a task with the same title (scheduled
   ones), and sessions with nothing to tell.
@@ -556,7 +558,7 @@ and run `uv run script.py`:
 
 | `Brain` method | Returns | Command |
 |---|---|---|
-| `index(progress=None)` | `IndexResult` | `brain index` |
+| `index(progress=None, *, recheck=False)` | `IndexResult` | `brain index` |
 | `watch(interval=5)` | an endless iterator of `IndexResult`, one per run | `brain watch` |
 | `search(text, agent=, project=, within=, since=, role=, limit=20, per_session=2, any_term=False, raw=False)` | `list[Hit]` | `brain search` |
 | `sessions(agent=, project=, within=, since=, limit=20, subagents=False)` | `list[Session]` | `brain list` |
@@ -656,6 +658,10 @@ A malformed complete record can be skipped without hiding the rest of the file. 
 `IndexResult.errors` and on stderr give counts and the first bad decompressed byte offset
 for detected transcript errors. They omit the contents. A skipped record stays skipped
 until the file is read again from the beginning.
+Use `brain index --recheck` to reread available files, including files with unchanged
+timestamps and sizes. This can recover missed records or discover a project change.
+It preserves historical messages and keeps known gaps ineligible for automatic recall.
+Use it once if you tested an earlier format 4 build before mixed-project detection.
 
 A run skips files whose size and modification time haven't changed, reads only the new lines
 of the rest, and starts a file over if the bytes at its checkpoint no longer match (the
