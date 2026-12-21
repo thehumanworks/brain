@@ -223,11 +223,30 @@ hint. It cannot repeat one. In Pi the equivalent is a flag cleared synchronously
 awaiting a subprocess. This relies on ordered harness events and a unique session ID.
 A fresh start or clear may arm again.
 
-The hook accepts only restricted IDs and generates a command from an ID, agent, numeric
-anchor or revision and the configured database path. It never interpolates a quote,
-query, goal or next action. The optional JSON envelope is at most 512 bytes including
-the newline. The command is offered for inspection. Brain does not run it.
+The hook generates a command from a reference and the configured database path.
+It never interpolates a session title or ID, quote, query, goal or next action.
+The optional JSON envelope is at most 512 bytes including the newline. Brain offers
+the command only if the corresponding lookup would fit the default 1024-byte budget.
 
 [Hook tests](../tests/test_hooks.py) compare generated event sequences to a two-state
 model, race six real CLI processes and run the installed Pi extension's callbacks
 against the CLI with a conflicting database environment variable.
+
+## Reference validity
+
+`brain recall --open` has just two possible results, the cited excerpt or silence.
+There is no fallback search. The reference contains a local equality fingerprint.
+It grants no permissions. No query or excerpt is stored to support a lookup.
+
+| Citation | Required at lookup |
+| --- | --- |
+| Task | Same project and current revision, still open and eligible, drift checks still pass |
+| Reply | Same project, harness, session, ID, time, content and excerpt position, still a qualifying turn end |
+
+Assume unchanged serialization and no fingerprint collisions. A successful lookup
+must pass the eligibility rules and reproduce the reference. Changing any bound field
+therefore invalidates it. A task that advances can never return to an earlier revision.
+Explicit `resume --revision` remains a historical read. A reply reference checks the
+cited answer, without re-ranking newly written history or confirming that an old
+answer still describes the code. [Tests](../tests/test_references.py) reuse an ID
+after a rebuild, close a task, change files and append a tool call.

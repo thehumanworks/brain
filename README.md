@@ -22,8 +22,10 @@ Brain looks for a matching request and its own turn-ending reply. It skips curre
 sessions, subagents and Claude copies of Pi sessions. The CLI includes a short quote and
 a command to inspect the source. Treat all past text as unverified. Check the code.
 
-`--json` returns one object with `kind`, `text`, `ts` (Unix ms if known) and `matched`
-terms. For a `checkpoint` use `task` and `revision` with `resume`. For a `reply` use
+`--json` returns one object with `kind`, `text`, `ref`, `ts` (Unix ms if known) and
+`matched` terms. Use `brain recall --open <ref> --json` to recheck that evidence before
+acting. A stale reference returns `null`. Lookup keeps no query, so `matched` is empty.
+For explicit history, use a `checkpoint`’s `task` and `revision` with `resume`. For a `reply` use
 `session_id`, `agent` and `id` with `show --agent … --at … -C 0`. A weak or ambiguous
 match, a completed or changed matching task, or output over the UTF-8 budget
 (default 1024 bytes) gives `null` and no text in plain mode.
@@ -511,7 +513,8 @@ never send this text.
 
 `from brain import recall` gives the same selection as the CLI. Use
 `recall("invoice webhooks", path=".", db=None, exclude=())` for a `TaskMatch`,
-`ReplyMatch` or `None`. Output budgets apply when the CLI serializes a match.
+`ReplyMatch` or `None`. Revalidate `result.ref` with `brain.open_reference(result.ref)`
+in the receiving checkout. Output budgets apply when the CLI serializes a match.
 
 Use `from brain import Checkpoints` for task state. `Checkpoints(".", db=path)` accepts
 the same index path as `Brain(path)`. Call `save(task, goal=..., progress=..., next_step=...)`,
@@ -600,8 +603,8 @@ Add this to `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and Pi's `~/.pi/agent/AG
 ### First-prompt hooks
 
 A new session starts empty. On the **first** user prompt Brain applies the same selection
-rules as `recall`. A match offers an optional `brain show` or `brain resume` command.
-The entire response fits in 512 bytes. No prompt, transcript text, task prose or handover
+rules as `recall`. A match offers an optional `brain recall --open <ref> --json` command.
+The hint fits in 512 bytes and the checked lookup in 1024. No prompt, transcript text, task prose or handover
 contents are copied into the hint. Even an unanswered first prompt consumes the opportunity.
 Call `brain recall` explicitly when changing tasks.
 

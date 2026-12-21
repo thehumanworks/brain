@@ -32,5 +32,5 @@ const [{ message }] = responses.filter(Boolean);
 assert.equal(responses.filter(Boolean).length, 1);
 assert.equal(message.display, false);
 assert.equal(message.customType, "brain-brief");
-assert.match(message.content, /show earlier --agent claude --at \d+ -C 0 --no-tools --json/);
-assert.doesNotMatch(message.content, /invoice|Private|webhooks/);
+assert.match(message.content, /recall --open r\.\d+\.\d+\.[0-9a-f]{24} --json/);
+assert.doesNotMatch(message.content, /invoice|Private|webhooks|earlier/);
