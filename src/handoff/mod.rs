@@ -140,7 +140,7 @@ fn checkpoint_with(
                 "another agent changed the handover, read it again"
             );
             if promote {
-                records::remove_draft(&tx, p, &link.handle)?;
+                records::name_draft(&tx, p, &link.handle, &edit.task)?;
                 note = before;
             }
             attach = true;

@@ -168,11 +168,23 @@ pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn remove_draft(tx: &Transaction, p: &Project, id: &str) -> Result<()> {
+fn remove_draft(tx: &Transaction, p: &Project, id: &str) -> Result<()> {
     ensure!(id.starts_with('@'), "expected automatic draft");
     tx.execute(
         "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
         params![p.key(), id],
+    )?;
+    Ok(())
+}
+
+/// Naming a draft moves every session that shares it. Otherwise a correction from
+/// the original author would start a new note and leave the named plan current.
+pub(super) fn name_draft(tx: &Transaction, p: &Project, id: &str, task: &str) -> Result<()> {
+    remove_draft(tx, p, id)?;
+    tx.execute(
+        "UPDATE session_links SET data=json_set(data,'$.link.handle',?3)
+            WHERE project=?1 AND json_extract(data,'$.link.handle')=?2",
+        params![p.key(), id, task],
     )?;
     Ok(())
 }

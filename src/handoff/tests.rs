@@ -559,6 +559,79 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
 }
 
 #[test]
+fn naming_a_shared_draft_keeps_the_other_sessions_corrections_attached() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, "Run the retry test");
+    f.event("sender", "Stop", 1, "Ready");
+    let r = f.offer("other");
+    let seen = open(&f.store, &f.p, &r, Some("codex:other"))?.unwrap();
+    let edit = Save {
+        task: "retries".into(),
+        goal: Some("Fix retries".into()),
+        progress: "One check passed".into(),
+        next_step: Some("Roll out".into()),
+        files: Some(vec!["input".into()]),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, seen["turn"].as_str())?;
+    assert_eq!(read(&f.store, &f.p, "retries", None)?["kind"], "checkpoint");
+    f.submit(2, "Do not roll out");
+    let after = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(after["reason"], "concurrent_work", "{after}");
+    assert!(after["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn a_reply_continued_by_another_stop_hook_replaces_the_early_one() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, "Run the retry test");
+    f.event("sender", "Stop", 1, "Finished");
+    let mut e = json!({"hook_event_name":"Stop","cwd":f.p.cwd,"session_id":"sender",
+        "turn_id":"t1","stop_hook_active":true,"last_assistant_message":"Lint found a failure"});
+    assert_eq!(
+        hook(&f.store, "codex", e.to_string().as_bytes()).as_deref(),
+        Some("{}")
+    );
+    assert_eq!(f.get("sender")["reported_reply"], "Lint found a failure");
+    e["turn_id"] = json!("t0");
+    e["last_assistant_message"] = json!("An older turn");
+    hook(&f.store, "codex", e.to_string().as_bytes());
+    assert_eq!(f.get("sender")["reported_reply"], "Lint found a failure");
+    Ok(())
+}
+
+#[test]
+fn a_session_can_return_to_its_own_task_or_mistype_one_without_losing_corrections() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    f.submit(2, "Resume task typo");
+    f.event("sender", "Stop", 2, "No such task");
+    f.submit(3, "Stop rollout");
+    let review = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(review["latest_request"], "Stop rollout", "{review}");
+
+    let edit = Save {
+        task: "docs".into(),
+        source: Some("codex:sender".into()),
+        goal: Some("Write docs".into()),
+        progress: "Started".into(),
+        next_step: Some("Review".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, None)?;
+    assert!(
+        f.event("sender", "UserPromptSubmit", 4, "Resume task retries")
+            .is_some(),
+        "an exact request must offer the session's earlier task"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Result<()> {
     let f = Fixture::new(true);
     f.first();
@@ -591,5 +664,29 @@ fn a_missed_event_pauses_only_enrolled_projects() -> Result<()> {
         assert_eq!(f.store.gap(&f.p), enrolled);
         assert_eq!(f.store.paused(&f.p), enrolled);
     }
+    Ok(())
+}
+
+#[test]
+fn changing_directory_keeps_a_session_in_the_project_it_started_in() -> Result<()> {
+    let f = Fixture::new(true);
+    let project = |cwd: &std::path::Path| {
+        let p = events::session_project(&f.store, cwd, Some(&f.p.top)).unwrap();
+        (p.root, p.top)
+    };
+    let submodule = f.p.top.join("vendor");
+    fs::create_dir_all(submodule.join(".git"))?;
+    let linked = f._dir.path().canonicalize()?.join("linked");
+    git(
+        &f.p.top,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+    let started = (f.p.root.clone(), f.p.top.clone());
+    assert_eq!(project(&submodule), started);
+    assert_eq!(project(&f.p.top.join("deleted")), started);
+    assert_eq!(project(&linked), (f.p.root.clone(), linked));
+    // Without enrollment there is nothing to protect. Use the current directory.
+    f.store.enroll(&f.p, false)?;
+    assert_eq!(project(&submodule), (submodule.clone(), submodule.clone()));
     Ok(())
 }

@@ -236,7 +236,10 @@ pub(super) fn select(
             .or_else(|| saved.and_then(|c| c.source.as_deref()));
         // Never bring pre-enrollment records from a reused path to another
         // harness. Legacy tasks remain available via an explicit manual read.
-        c.note.is_some() && source != Some(from) && !saved.is_some_and(|s| s.status == "done")
+        // A session can name its own earlier task, but never gets it by default.
+        c.note.is_some()
+            && (explicit.is_some() || source != Some(from))
+            && !saved.is_some_and(|s| s.status == "done")
     });
     Ok(found)
 }

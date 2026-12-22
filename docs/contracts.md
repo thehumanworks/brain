@@ -3,6 +3,7 @@
 A project is the nearest Git checkout. Verified linked worktrees share a key
 with their main checkout. Outside Git the exact canonical directory is the
 project. A common name, remote or parent directory does not merge projects.
+Claude Code sessions stay with the enrolled project they started in after a `cd`.
 
 ## Capture and delivery
 
@@ -26,10 +27,10 @@ fork and compaction do not trigger an implicit lookup. A later explicit
 3. A new conversation can ask to continue. Brain checks an exact short phrase,
    including `continue` and `continue where I left off`. For a precise choice,
    use `Resume task ID`, `Continue task ID` or `brain resume ID`. Task IDs are
-   case-sensitive. A longer message with extra constraints is ordinary input.
+   case-sensitive. An unknown ID leaves the session on its current task. A longer message with extra constraints is ordinary input.
    Use a fresh session for a new topic. Brain cannot infer arbitrary task switches.
 4. A lookup considers current, open handovers within this project. It excludes
-   the same source session and unrelated history. A blocked or stale task still
+   unrelated history and, unless named exactly, the same source session's work. A blocked or stale task still
    counts when deciding whether the choice is ambiguous. An exact unknown ID
    never falls back to a different one. A menu contains at most five entries.
 5. The prompt hook emits at most 512 UTF-8 bytes, including the JSON envelope.

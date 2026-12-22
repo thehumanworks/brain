@@ -51,7 +51,10 @@ pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
     if !cwd.is_absolute() {
         return neutral;
     }
-    let p = Project::discover(cwd).ok()?;
+    let start = (harness == "claude")
+        .then(|| env::var_os("CLAUDE_PROJECT_DIR"))
+        .flatten();
+    let p = session_project(store, cwd, start.as_deref().map(Path::new))?;
     match capture(store, &p, &source, name, &data) {
         Ok(hint) => hint.or(neutral),
         Err(_) => {
@@ -63,6 +66,25 @@ pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
             }
             neutral
         }
+    }
+}
+
+/// Claude Code reports the directory after any `cd`, such as into a submodule.
+/// A correction typed there still belongs to the project the session started in.
+pub(super) fn session_project(store: &Store, cwd: &Path, start: Option<&Path>) -> Option<Project> {
+    let here = Project::discover(cwd).ok();
+    let start = start
+        .filter(|dir| dir.is_absolute())
+        .and_then(|dir| Project::discover(dir).ok());
+    match (start, here) {
+        // Keep the directory within one project. It can be a linked worktree.
+        (Some(start), here)
+            if here.as_ref().is_none_or(|p| p.key() != start.key())
+                && store.enrolled(&start).unwrap_or(true) =>
+        {
+            Some(start)
+        }
+        (_, here) => here,
     }
 }
 
@@ -79,7 +101,7 @@ fn skip(data: &Value, harness: &str) -> bool {
         || !data["agent_id"].is_null()
         || !data["agentId"].is_null()
         || !data["sessionId"].is_null()
-        || data["stop_hook_active"] == true
+        || (data["stop_hook_active"] == true && data["hook_event_name"] != "Stop")
         || env::var_os("BRAIN_NO_CAPTURE").is_some()
     {
         return true;
@@ -204,9 +226,13 @@ fn capture(
                     s.turn = Some(nonce()?);
                 }
                 Some(exact) if !attach && (was_armed || exact.is_some()) => {
-                    s.link = None;
                     let found = select(&tx, p, source, exact, time)?;
-                    if !found.is_empty() {
+                    if found.is_empty() {
+                        // A mistyped ID selects nothing. Stay on the current
+                        // task so that the next correction still reaches it.
+                        s.awaiting = false;
+                    } else {
+                        s.link = None;
                         let reference = format!("h.{}", nonce()?);
                         if let Some(hint) = hint(store, &reference)? {
                             s.offer = Some(Offer {
@@ -244,7 +270,13 @@ fn capture(
             }
         }
         "Stop" | "Interrupt" | "StopFailure" => {
-            if !s.awaiting {
+            // Another tool's Stop hook can send the agent back to work. The
+            // reply to that same prompt replaces the one already recorded.
+            let continued = name == "Stop"
+                && data["stop_hook_active"] == true
+                && id.is_some()
+                && id == s.native_id;
+            if !s.awaiting && !continued {
                 return Ok(None);
             }
             if id.is_some() && s.native_id.is_some() && id != s.native_id {
