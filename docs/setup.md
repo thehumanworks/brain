@@ -145,6 +145,12 @@ Add this input to your configuration’s `flake.nix`.
 inputs.brain.url = "github:thehumanworks/brain";
 ```
 
+From the configuration directory, `brain self-update --flake .` updates the local
+lock for a single unpinned Brain input. Add `--check` to preview. With an older CLI,
+use `nix flake update brain` (replace `brain` with your input name).
+`--flake` takes the local configuration directory. A GitHub URL points Nix at a
+read-only checkout. Activate the configuration as usual, then check `brain --version`.
+
 Pass `inputs` via `extraSpecialArgs = { inherit inputs; };` in standalone Home Manager,
 `specialArgs = { inherit inputs; };` in NixOS or nix-darwin, or `home-manager.extraSpecialArgs`
 in Home Manager inside either. For a package-only installation on a flake target use this Home Manager module.

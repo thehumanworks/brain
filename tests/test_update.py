@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import patch
 
 from brain import BrainError, Checkpoints, INDEX_FORMAT, cli, db, index_format
@@ -41,6 +42,59 @@ class UpdateTest(Fixture):
 
     def version(self):
         return self.db.execute("PRAGMA user_version").fetchone()[0]
+
+    def test_flake_update_targets_only_the_named_consumer_input(self):
+        root = self.root / "home manager"
+        root.mkdir()
+        lock = root / "flake.lock"
+        (root / "flake.nix").touch()
+        source = {"type": "github", "owner": "thehumanworks", "repo": "brain"}
+        data = {"root": "top", "nodes": {
+            "top": {"inputs": {"my-brain": "brain_2", "alias": ["my-brain"]}},
+            "brain_2": {"original": source | {"ref": "main"}, "locked": source | {"rev": OLD}},
+        }}
+        original = json.dumps(data)
+        lock.write_text(original)
+
+        def nix(*args, **kwargs):
+            if args[2] == "metadata":
+                self.assertIn("--no-update-lock-file", args)
+                return
+            self.assertEqual(args[:7], ("nix", "flake", "update", "my-brain", "--flake",
+                                        str(root.resolve()), "--refresh"))
+            out = Path(args[8]) if args[7:] else lock
+            out.write_text(original.replace(OLD, NEW))
+
+        with patch.object(package, "run", side_effect=nix):
+            cli.main(["self-update", "--flake", str(root), "--check"])
+            self.assertEqual(lock.read_text(), original)
+            self.assertIn("Preview", self.output.getvalue())
+            cli.main(["self-update", "--flake", str(root)])
+            self.assertEqual(lock.read_text(), original.replace(OLD, NEW))
+            cli.main(["self-update", "--flake", str(root)])
+            self.assertIn("already at", self.output.getvalue())
+        self.installed.assert_not_called()
+        self.upgrade.assert_not_called()
+
+    def test_flake_rejects_remote_targets_pins_and_ambiguous_inputs_before_running_nix(self):
+        (self.root / "flake.nix").touch()
+        lock = self.root / "flake.lock"
+        source = {"type": "github", "owner": "thehumanworks", "repo": "brain"}
+        with patch.object(package, "run") as run:
+            for ref, inputs in [({"ref": "v0.2.0"}, ["brain"]), ({"rev": OLD}, ["brain"]),
+                                ({"owner": "fork"}, ["brain"]), ({}, ["brain", "second"])]:
+                data = {"root": "root", "nodes": {
+                    "root": {"inputs": dict.fromkeys(inputs, "brain")},
+                    "brain": {"original": source | ref, "locked": source | {"rev": OLD}},
+                }}
+                lock.write_text(json.dumps(data))
+                with self.assertRaisesRegex(SystemExit, "unpinned"):
+                    cli.main(["self-update", "--flake", str(self.root)])
+            with self.assertRaisesRegex(SystemExit, "local configuration"):
+                cli.main(["self-update", "--flake", package.FLAKE])
+            with self.assertRaisesRegex(SystemExit, "--flake"):
+                cli.main(["self-update", "--local", "--flake", str(self.root)])
+            run.assert_not_called()
 
     def test_fresh_and_newer_stores_are_never_rebuilt(self):
         missing = self.root / "absent" / "first"

@@ -48,6 +48,16 @@ new software installed. A hard process kill can interrupt service restoration.
 An independent foreground watcher or a declarative service stays under its
 owner's control. [Update tests](../tests/test_update.py) verify the boundaries.
 
+### Local Nix configurations
+
+`self-update --flake DIR` takes a separate path before installation discovery.
+Require exactly one direct, unpinned Brain input and a lock consistent with the
+configuration. Resolve its name from the root input map, even when the node ID
+differs. Pass that name to [Nix](https://nix.dev/manual/nix/latest/command-ref/new-cli/nix3-flake-update.html)
+and leave any dependency changes to Nix. Preview directs the result to a temporary
+file. Neither path switches generations, touches agent settings or opens the index.
+This assumes no concurrent edits to the configuration while Nix runs.
+
 ### Existing integrations
 
 The preview and the installed program each identify the old templates

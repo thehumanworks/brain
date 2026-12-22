@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,6 +52,56 @@ def latest(timeout: int = 10) -> str:
     if not COMMIT.fullmatch(revision) or name != "refs/heads/main":
         raise BrainError("Cannot identify Brain's main branch")
     return revision
+
+
+def _brain_input(lock: Path) -> tuple[str, str]:
+    """Resolve one direct, unpinned GitHub input. Aliases can differ from node IDs."""
+    source = {"type": "github", "owner": "thehumanworks", "repo": "brain"}
+    try:
+        data = json.loads(lock.read_text())
+        nodes = data["nodes"]
+        inputs = nodes[data["root"]]["inputs"]
+        matches = []
+        for name, key in inputs.items():
+            if not isinstance(key, str):  # follows another input
+                continue
+            node = nodes[key]
+            if node["original"] not in (source, source | {"ref": "main"}):
+                continue
+            locked = node["locked"]
+            if (all(locked.get(k) == v for k, v in source.items())
+                    and COMMIT.fullmatch(locked["rev"]) and re.fullmatch(r"[A-Za-z_][\w'-]*", name)):
+                matches.append((name, locked["rev"]))
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise BrainError(f"Cannot read Nix inputs in {lock}") from exc
+    if len(matches) != 1:
+        raise BrainError("Expected one direct, unpinned github:thehumanworks/brain input in flake.lock.")
+    return matches[0]
+
+
+def update_flake(directory: Path, *, check: bool) -> None:
+    """Let Nix update the consumer lock. Never activate a generation or edit flake.nix."""
+    root = directory.resolve()
+    lock = root / "flake.lock"
+    if not (root / "flake.nix").is_file() or not lock.is_file() or lock.is_symlink():
+        raise BrainError("Use --flake with a local configuration directory containing flake.nix and flake.lock.")
+    name, before = _brain_input(lock)
+    # Reject stale declarations (including new pins) before Nix can reconcile
+    # unrelated inputs. The consumer's outputs need not evaluate yet.
+    run("nix", "flake", "metadata", "--no-update-lock-file", "--json", str(root), timeout=120)
+    with tempfile.TemporaryDirectory() as tmp:
+        result = Path(tmp) / "preview.lock" if check else lock
+        preview = ["--output-lock-file", str(result)] if check else []
+        run("nix", "flake", "update", name, "--flake", str(root), "--refresh", *preview, timeout=600)
+        updated, after = _brain_input(result)
+    if updated != name:
+        raise BrainError(f"Brain’s input changed during the update. Inspect {lock}.")
+    if before == after:
+        print(f"{lock} · {name} already at {before[:8]}")
+    else:
+        print(f"{'Preview' if check else 'Updated'} {lock} · {name} {before[:8]} → {after[:8]}")
+    if not check:
+        print("Activate your configuration to use the locked version. Check it with `brain --version`.")
 
 
 def _nix(program: Path) -> Package:
