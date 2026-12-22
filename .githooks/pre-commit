@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+git diff --cached --check
+
+# Test the exact staged files, including partial commits, without stashing work.
+staged=$(mktemp -d "${TMPDIR:-/tmp}/brain-index.XXXXXXXX")
+trap 'rm -r "$staged"' EXIT
+git checkout-index --all --prefix="$staged/"
+for name in $(git rev-parse --local-env-vars); do unset "$name"; done
+case "${CARGO_TARGET_DIR:-target}" in
+    /*) ;;
+    *) export CARGO_TARGET_DIR="$PWD/${CARGO_TARGET_DIR:-target}" ;;
+esac
+"$staged/scripts/check" --pre-commit

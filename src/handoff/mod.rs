@@ -1,0 +1,290 @@
+//! Durable manual revisions and short-lived automatic notes share a transaction.
+//! The only transition that creates a binding in a receiving session is a
+//! successful, checked open. Selecting a candidate does not claim the task.
+mod events;
+mod records;
+mod view;
+
+use crate::{
+    journal::{self, Checkpoint, Save},
+    project::Project,
+    store::{self, Store, digest, now},
+};
+use anyhow::{Context, Result, ensure};
+use records::{Note, OFFER_LIFETIME, Session};
+use rusqlite::{Connection, TransactionBehavior};
+use serde_json::{Value, json};
+use view::{Candidate, select, stamp};
+
+pub use events::hook;
+
+pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
+    let Some(db) = store.existing(false)? else {
+        return Ok(Vec::new());
+    };
+    let tx = db.unchecked_transaction()?;
+    store::check_identity(&tx, p)?;
+    Ok(Candidate::list(&tx, p, now())?
+        .iter()
+        .map(Candidate::summary)
+        .collect())
+}
+
+pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> Result<Value> {
+    let db = store
+        .existing(false)?
+        .context("no handovers in this project")?;
+    let tx = db.unchecked_transaction()?;
+    store::check_identity(&tx, p)?;
+    if let Some(rev) = revision {
+        let mut c = journal::read(&tx, p, handle, Some(rev))?
+            .context("no matching revision in this project")?;
+        journal::verify(&mut c, p);
+        let mut out = serde_json::to_value(c)?;
+        out["kind"] = json!("historical");
+        return Ok(out);
+    }
+    let mut found =
+        Candidate::read(&tx, p, handle, now())?.context("no matching handover in this project")?;
+    found.verify(p);
+    found.detail(store.gap(p))
+}
+
+pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>> {
+    let Some(db) = store.existing(false)? else {
+        return Ok(None);
+    };
+    let tx = db.unchecked_transaction()?;
+    if !store::enabled(&tx, p)? || store.gap(p) {
+        return Ok(None);
+    }
+    let time = now();
+    let Some(s) = Session::get(&tx, p, source, time)? else {
+        return Ok(None);
+    };
+    let (Some(link), Some(turn)) = (s.link, s.turn) else {
+        return Ok(None);
+    };
+    let Some(mut entry) = Candidate::read(&tx, p, &link.handle, time)? else {
+        return Ok(None);
+    };
+    if entry.note.as_ref().map(|n| &n.version) != Some(&link.version) {
+        return Ok(None);
+    }
+    entry.verify(p);
+    let mut out = entry.detail(false)?;
+    out["turn"] = json!(turn);
+    Ok(Some(out))
+}
+
+/// Attach only if the writer still holds its turn. A token-less manual save
+/// remains possible, but must never clear a newer request.
+pub fn checkpoint(
+    store: &Store,
+    p: &Project,
+    mut edit: Save,
+    turn: Option<&str>,
+) -> Result<Checkpoint> {
+    let mut db = store.init()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let time = now();
+    store::remember_identity(&tx, p)?;
+    records::cleanup(&tx, time)?;
+    if let Some(token) = turn {
+        ensure!(
+            !store.gap(p) && store::enabled(&tx, p)?,
+            "capture is unavailable for this project"
+        );
+        let source = Session::by_turn(&tx, p, token, time)?
+            .context("stale or unknown turn, read the task again")?;
+        ensure!(
+            edit.source.as_ref().is_none_or(|s| s == &source),
+            "turn is from a different session"
+        );
+        edit.source = Some(source);
+    }
+    let mut session = match edit.source.as_deref() {
+        Some(source) => Session::get(&tx, p, source, time)?,
+        None => None,
+    };
+    if edit.source.is_some() && session.is_none() && store::enabled(&tx, p)? {
+        session = Some(Session::default());
+    }
+    let mut note = Note::read(&tx, p, &edit.task, time)?.unwrap_or_default();
+    let mut attach = false;
+    if let Some(s) = &session
+        && let Some(link) = &s.link
+    {
+        let same_task = link.handle == edit.task;
+        let promote = link.handle.starts_with('@') && edit.expect == 0;
+        if same_task || promote {
+            let before = Note::read(&tx, p, &link.handle, time)?.context("expired handover")?;
+            ensure!(
+                before.version == link.version,
+                "another agent changed the handover, read it again"
+            );
+            if promote {
+                records::remove_draft(&tx, p, &link.handle)?;
+                note = before;
+            }
+            attach = true;
+        }
+    }
+    if let Some(token) = turn {
+        ensure!(
+            attach && session.as_ref().and_then(|s| s.turn.as_deref()) == Some(token),
+            "turn does not identify this task"
+        );
+    }
+    if !attach
+        && edit.status != "done"
+        && let Some(s) = &mut session
+    {
+        // An explicitly sourced save also selects that task when the session
+        // started without a draft or deliberately switched tasks.
+        s.offer = None;
+        s.turn = None;
+        s.awaiting = false;
+        attach = true;
+    }
+    if edit.status == "done" && turn.is_none() && note.generation.is_some() {
+        ensure!(
+            note.covered_revision == Some(edit.expect) && !note.conflict,
+            "a request is unresolved, review it and close with its current --turn token"
+        );
+    }
+    let saved = journal::save(&tx, p, &edit, time)?;
+    if saved.status == "done" {
+        // Completed tasks are terminal and cannot absorb future work.
+        tx.execute(
+            "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
+            [p.key(), &edit.task],
+        )?;
+        if attach && let Some(s) = &mut session {
+            s.link = None;
+            s.turn = None;
+        }
+    } else {
+        if note.generation.is_none() || turn.is_some() {
+            note.covered_revision = Some(saved.revision);
+        }
+        if turn.is_some() {
+            note.conflict = false;
+        }
+        if note.generation.is_none() {
+            note.source = edit.source.clone();
+        }
+        note.save(&tx, p, &edit.task, time)?;
+        if attach && let Some(s) = &mut session {
+            s.bind(&edit.task, &note);
+        }
+    }
+    if attach && let (Some(s), Some(source)) = (&session, edit.source.as_ref()) {
+        s.put(&tx, p, source, time)?;
+    }
+    tx.commit()?;
+    Ok(saved)
+}
+
+struct Lookup {
+    source: String,
+    session: Session,
+    entries: Vec<Candidate>,
+}
+
+fn lookup(db: &Connection, p: &Project, reference: &str, time: i64) -> Result<Option<Lookup>> {
+    if !store::enabled(db, p)? {
+        return Ok(None);
+    }
+    let Some(source) = Session::by_offer(db, p, reference, time)? else {
+        return Ok(None);
+    };
+    let Some(session) = Session::get(db, p, &source, time)? else {
+        return Ok(None);
+    };
+    let Some(offer) = &session.offer else {
+        return Ok(None);
+    };
+    if offer.digest != digest(reference)
+        || !(0..OFFER_LIFETIME).contains(&time.saturating_sub(offer.created))
+    {
+        return Ok(None);
+    }
+    let entries = select(db, p, &source, offer.explicit.as_deref(), time)?;
+    if entries.is_empty() || stamp(&entries)? != offer.selection {
+        return Ok(None);
+    }
+    Ok(Some(Lookup {
+        source,
+        session,
+        entries,
+    }))
+}
+
+pub fn open(
+    store: &Store,
+    p: &Project,
+    reference: &str,
+    source: Option<&str>,
+) -> Result<Option<Value>> {
+    open_with(store, p, reference, source, || Ok(()))
+}
+
+fn open_with(
+    store: &Store,
+    p: &Project,
+    reference: &str,
+    source: Option<&str>,
+    between: impl FnOnce() -> Result<()>,
+) -> Result<Option<Value>> {
+    if !reference.starts_with("h.") || reference.len() != 34 || store.gap(p) {
+        return Ok(None);
+    }
+    let Some(mut db) = store.existing(true)? else {
+        return Ok(None);
+    };
+    let mut pending = {
+        let tx = db.transaction()?;
+        let Some(offer) = lookup(&tx, p, reference, now())? else {
+            return Ok(None);
+        };
+        if source != Some(offer.source.as_str()) {
+            return Ok(None);
+        }
+        offer
+    };
+    // Do the slow filesystem work without holding a SQLite write lock.
+    if let [entry] = pending.entries.as_mut_slice() {
+        entry.verify(p);
+    }
+    between()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let time = now();
+    let Some(mut checked) = lookup(&tx, p, reference, time)? else {
+        return Ok(None);
+    };
+    if store.gap(p)
+        || checked.source != pending.source
+        || stamp(&checked.entries)? != stamp(&pending.entries)?
+    {
+        return Ok(None);
+    }
+    let s = &mut checked.session;
+    s.offer = None;
+    let token = if let [entry] = pending.entries.as_slice() {
+        let n = entry.note.as_ref().context("missing draft")?;
+        s.bind(&entry.handle, n);
+        let token = store::nonce()?;
+        s.turn = Some(token.clone());
+        token
+    } else {
+        String::new()
+    };
+    let result = view::response(&pending.entries, &token)?;
+    s.put(&tx, p, &checked.source, time)?;
+    tx.commit()?;
+    Ok(Some(result))
+}
+
+#[cfg(test)]
+mod tests;

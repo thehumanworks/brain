@@ -1,61 +1,58 @@
 {
   lib,
-  python314Packages,
+  rustPlatform,
+  gitMinimal,
 }:
 let
-  project = (builtins.fromTOML (builtins.readFile ../pyproject.toml)).project;
+  project = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package;
 in
-python314Packages.buildPythonApplication {
+rustPlatform.buildRustPackage {
   pname = project.name;
   inherit (project) version;
-  pyproject = true;
+  cargoLock.lockFile = ../Cargo.lock;
 
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
-      ../pyproject.toml
+      ../Cargo.toml
+      ../Cargo.lock
       ../README.md
+      ../brain.usage.kdl
       ../src
+      ../integrations/pi
+      ../skills
+      ../tests
     ];
   };
 
-  build-system = [ python314Packages.hatchling ];
-  dependencies = [ python314Packages.prompt-toolkit ];
+  nativeCheckInputs = [ gitMinimal ];
+  preCheck = ''
+    export HOME="$TMPDIR/test-home"
+    mkdir -p "$HOME"
+  '';
 
-  # Home Manager builds need a working installed CLI, without a terminal
-  # or the development tools used by the full flake check.
+  # Use the installer itself so the declarative Pi link has exactly the same
+  # contents as a file the CLI recognizes on the next upgrade.
+  postInstall = ''
+    export HOME="$TMPDIR/install-home"
+    mkdir -p "$HOME"
+    "$out/bin/brain" install --pi
+    install -Dm444 "$HOME/.pi/agent/extensions/brain-brief.ts" "$out/share/brain/pi/brain-brief.ts"
+    cp -r skills "$out/share/brain/"
+  '';
+
+  doInstallCheck = true;
   installCheckPhase = ''
     runHook preInstallCheck
-    export HOME="$TMPDIR/home"
-    mkdir -p "$HOME"
-    brain="$out/bin/brain"
-    test "$("$brain" --version)" = "brain ${project.version}"
-    "$brain" index
-    "$brain" stats
-    test "$("$brain" list --json)" = "[]"
-    test "$("$brain" search smoke-test --json)" = "[]"
+    test "$("$out/bin/brain" --version)" = "brain ${project.version}"
+    test "$("$out/bin/brain" resume --json)" = "[]"
     runHook postInstallCheck
   '';
 
-  # The Pi extension as `brain install --pi` writes it, for a Home Manager `home.file` to link.
-  postInstall = ''
-    install -Dm444 src/brain/integrations/pi/brain-brief.ts "$out/share/brain/pi/brain-brief.ts"
-    substituteInPlace "$out/share/brain/pi/brain-brief.ts" \
-      --replace-fail '|| "brain";' "|| \"$out/bin/brain\";"
-  '';
-
-  pythonImportsCheck = [
-    "brain"
-    "brain.cli"
-    "brain.cli.tui"
-    "compression.zstd"
-    "sqlite3"
-  ];
-
   meta = {
     inherit (project) description;
-    homepage = "https://github.com/thehumanworks/brain";
-    mainProgram = "brain";
+    homepage = project.repository;
+    mainProgram = project.name;
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }

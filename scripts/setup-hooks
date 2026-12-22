@@ -1,0 +1,17 @@
+#!/bin/sh
+# Enable only in this clone. Respect hooks set by another tool or the user.
+set -eu
+cd "$(dirname "$0")/.."
+if hooks=$(git config --get core.hooksPath); then
+    if [ "$hooks" = .githooks ]; then exit 0; fi
+    echo "Keeping existing core.hooksPath ($hooks). Run scripts/check manually." >&2
+    exit 1
+fi
+for hook in "$(git rev-parse --git-path hooks)"/*; do
+    case "$hook" in *.sample) continue ;; esac
+    if [ -f "$hook" ] && [ -x "$hook" ]; then
+        echo "Keeping existing hook $hook. Run scripts/check manually." >&2
+        exit 1
+    fi
+done
+git config --local core.hooksPath .githooks

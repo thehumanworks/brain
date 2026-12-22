@@ -1,0 +1,220 @@
+// Run via scripts/test-clients only. The host supplies the client executables.
+// Everything else, including each checkout, its trust settings and the provider,
+// lives under a fresh temporary directory or an isolated loopback interface.
+import assert from 'node:assert/strict'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { networkInterfaces } from 'node:os'
+import { dirname } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { stripVTControlCharacters as clean } from 'node:util'
+import { stream } from './stream.mjs'
+
+assert.equal(process.pid, 1, 'use scripts/test-clients in a fresh PID namespace')
+assert.deepEqual(Object.keys(networkInterfaces()), ['lo'], 'use scripts/test-clients')
+const [root, binary, claude, codex, pi] = process.argv.slice(2)
+assert.match(root, /^\/[a-zA-Z0-9_./-]+$/)
+const clients = { claude, codex, pi }
+const args = {
+  claude: '--model claude-sonnet-4-6 --permission-mode default',
+  codex: '--no-alt-screen',
+  pi: '--model test/fixture --offline',
+}
+const request = 'Investigate the timeout in the retry fixture.'
+const answer = 'Reproduced the timeout on fixture seven.'
+const correction = 'Stop rollout. Reproduce the timeout first.'
+const confirmed = 'Read the fixture handover.'
+const batch = 'Inspect fixture eight in batch mode.'
+const testedBatch = new Set()
+
+async function pair(from, to, crash = false) {
+  const home = mkdtempSync(root + '/home-')
+  const cwd = home + '/checkout'
+  const env = {
+    HOME: home, USER: 'test', TMPDIR: home + '/tmp', SHELL: '/bin/bash', LANG: 'C.UTF-8',
+    TERM: 'xterm-256color', PATH: `${home}:${dirname(process.execPath)}:/usr/bin:/bin`,
+    ANTHROPIC_API_KEY: 'fake', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    DISABLE_AUTOUPDATER: '1', PI_OFFLINE: '1',
+  }
+  // The journal needs to be writable for single-use opens in Codex's sandbox.
+  const db = env.TMPDIR + '/fixture'
+  const run = (bin, ...args) => execFileSync(bin, args, { cwd, env, encoding: 'utf8', timeout: 5000 })
+  const brain = (...args) => run(home + '/brain', '--db', db, ...args)
+  const write = (file, data) => {
+    mkdirSync(dirname(home + file), { recursive: true })
+    writeFileSync(home + file, typeof data === 'string' ? data : JSON.stringify(data))
+  }
+  mkdirSync(cwd)
+  mkdirSync(env.TMPDIR)
+  copyFileSync(binary, home + '/brain')
+  run('git', 'init', '-q')
+  run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'start')
+  brain('install', '--claude', '--codex', '--pi', '--here')
+
+  let agent, failure, opened, command, awaitingCorrection
+  const server = createServer(async (req, res) => {
+    try {
+      const parts = []
+      for await (const chunk of req) parts.push(chunk)
+      const body = JSON.parse(Buffer.concat(parts).toString() || '{}')
+      // Clients also ask for session titles. Only agent turns have tools.
+      if (!body.tools?.length) return stream(res, agent, body.model, 'Fixture')
+      const input = JSON.stringify(body.messages ?? body.input)
+      if (agent === from) {
+        assert(!input.includes('resume --open h.'))
+        if (input.includes(batch)) return stream(res, agent, body.model, 'Fixture eight inspected.')
+        assert(input.includes(request))
+        if (crash && input.includes(correction)) {
+          // Hold the second request in flight until the source is killed.
+          awaitingCorrection = true
+          return
+        }
+        return stream(res, agent, body.model, answer)
+      }
+      if (!command) {
+        assert(![request, answer, correction].some(s => input.includes(s)), 'prose leaked into prompt')
+        const ref = input.match(/\bh\.[0-9a-f]{32}\b/)?.[0]
+        assert(ref, 'missing pointer')
+        // Reconstruct the only permitted command. Never run model-supplied text.
+        command = `brain --db ${db} resume --open ${ref} --json`
+        assert(input.includes(command), 'wrong database or command')
+        return stream(res, agent, body.model, '', command)
+      }
+      const last = (body.messages ?? body.input).at(-1)
+      const output = last.output ?? last.content.find(block => block.type === 'tool_result').content
+      const note = JSON.parse(output.match(/\{".*\}/)?.[0] ?? 'null')
+      assert.equal(note?.source, from, output)
+      assert.equal(note.kind, crash ? 'review' : 'draft')
+      assert.equal(note.latest_request, crash ? correction : request)
+      assert.equal(note.reported_reply, crash ? undefined : answer)
+      if (crash) {
+        assert.equal(note.status, 'pending')
+        assert.equal(note.next_step, null)
+      }
+      assert(note.turn)
+      opened = true
+      stream(res, agent, body.model, confirmed)
+    } catch (err) {
+      failure = err
+      res.end()
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const url = env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:' + server.address().port
+  write('/.claude.json', {
+    hasCompletedOnboarding: true, theme: 'dark', projects: { [cwd]: { hasTrustDialogAccepted: true } },
+    customApiKeyResponses: { approved: ['fake'] },
+  })
+  write('/.pi/agent/models.json', {
+    providers: { test: { baseUrl: url, api: 'anthropic-messages', apiKey: 'fake', models: [{ id: 'fixture' }] } },
+  })
+  write('/.codex/config.toml', `model_provider = "mock"
+model = "gpt-5.4"
+check_for_update_on_startup = false
+[model_providers.mock]
+name = "Mock"
+base_url = "${url}/v1"
+wire_api = "responses"
+[projects."${cwd}"]
+trust_level = "trusted"
+`)
+
+  async function turn(name, prompt, result) {
+    agent = name
+    const script = `stty cols 150 rows 40; echo $$ > "$HOME/client.pid"; exec "$CLIENT" ${args[name]} "$PROMPT"`
+    const child = spawn('script', ['-qefc', script, '/dev/null'], {
+      cwd, env: { ...env, CLIENT: clients[name], PROMPT: prompt },
+    })
+    const closed = once(child, 'close')
+    let log = '', trusted = false, approved = false, corrected = false, killed = false
+    child.stdout.on('data', data => {
+      const raw = data.toString()
+      if (raw.includes('\x1b[6n')) child.stdin.write('\x1b[1;1R')
+      if (raw.includes('\x1b[c')) child.stdin.write('\x1b[?1;2c')
+      log = (log + clean(raw)).slice(-3000)
+      // Only this generated home with four freshly installed Brain hooks.
+      if (name === 'codex' && !trusted && log.includes('4 hooks are new') && log.includes('Trust all and continue')) {
+        trusted = true
+        setTimeout(() => child.stdin.write('2\r'), 200)
+      }
+      // Claude's one-time approval for the fixed lookup in this fixture.
+      if (name === 'claude' && command && !approved && log.includes('Bash command') && log.includes('1. Yes')) {
+        approved = true
+        setTimeout(() => child.stdin.write('\r'), 300)
+      }
+    })
+    try {
+      for (let i = 0; i < 160 && child.exitCode == null; i++) {
+        await sleep(125)
+        if (failure) throw failure
+        const [row] = JSON.parse(brain('resume', '--json'))
+        if (corrected && awaitingCorrection && row?.status === 'pending') {
+          assert.equal(row.goal, correction)
+          const pid = Number(readFileSync(home + '/client.pid', 'utf8'))
+          assert(Number.isInteger(pid) && pid > 1)
+          process.kill(pid, 'SIGKILL')
+          killed = true
+          return
+        }
+        if (row?.status !== 'answered' || corrected) continue
+        const note = JSON.parse(brain('resume', row.task, '--json'))
+        if (note.reported_reply !== result) continue
+        if (name !== from || !crash) return
+        corrected = true
+        await sleep(400)
+        child.stdin.write(correction)
+        await sleep(400)
+        child.stdin.write('\r')
+      }
+      assert.fail(`${name} did not finish. ${log}`)
+    } finally {
+      if (!killed && child.exitCode == null) {
+        child.stdin.write('\x03')
+        await sleep(80)
+        child.stdin.write('\x03')
+      }
+      const timeout = setTimeout(() => child.kill(), 1000)
+      await closed
+      clearTimeout(timeout)
+    }
+  }
+  try {
+    await turn(from, request, answer)
+    // Run batch mode only after trusting this client's hooks interactively.
+    if (!testedBatch.has(from)) {
+      const before = brain('resume', '--json')
+      const flags = from === 'codex' ? ['exec'] : [...args[from].split(' '), '-p']
+      const child = spawn(clients[from], [...flags, batch], {
+        cwd, env, stdio: ['ignore', 'pipe', 'ignore'], timeout: 20000,
+      })
+      let reply = ''
+      child.stdout.on('data', data => { reply += data })
+      const [code] = await once(child, 'close')
+      assert.equal(code, 0, from + ' batch mode')
+      assert(reply.includes('Fixture eight inspected.'))
+      assert.equal(brain('resume', '--json'), before, from + ' captured a noninteractive turn')
+      testedBatch.add(from)
+      console.log(`PASS ${from}  ignored batch turn`)
+    }
+    await turn(to, 'continue', confirmed)
+    assert(opened)
+    console.log(`PASS ${from} -> ${to}  ${crash ? 'recovered correction after SIGKILL' : 'opened and answered'}`)
+  } finally {
+    server.close()
+    server.closeAllConnections()
+    // A fresh Codex home can contain hundreds of MB of local runtime files.
+    rmSync(home, { recursive: true, force: true })
+  }
+}
+
+for (const [name, client] of Object.entries(clients)) {
+  const env = { HOME: root, PATH: dirname(process.execPath) + ':/usr/bin:/bin' }
+  console.log(name, execFileSync(client, ['--version'], { cwd: root, env, encoding: 'utf8' }).trim())
+}
+for (const from in clients) {
+  for (const to in clients) if (from !== to) await pair(from, to)
+}
+await pair('claude', 'codex', true)

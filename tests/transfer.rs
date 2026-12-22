@@ -1,0 +1,259 @@
+//! Six scenarios per ordered pair of clients, run against the actual executable.
+mod support;
+use serde_json::json;
+use std::fs;
+use support::{AGENTS, Lab};
+
+fn transfer(from: &str, to: &str) {
+    let t = Lab::new();
+    t.install();
+    t.start(from, "out");
+    assert!(
+        t.prompt(from, "out", "one", "Check the fallback")
+            .is_empty()
+    );
+    t.checkpoint(from, "out");
+    assert_eq!(
+        t.event(from, "out", "Stop", "one", "Ready for verification")
+            .trim(),
+        "{}"
+    );
+
+    // 1. The new process must open the actual lookup the hook provided.
+    let args = t.offer(to, "normal", &t.repo, "Continue where I left off.");
+    assert!(t.open(to, "another-session", &t.repo, &args).is_null());
+    let cp = t.open(to, "normal", &t.repo, &args);
+    assert_eq!(cp["kind"], "checkpoint", "{from} -> {to}: {cp}");
+    assert_eq!(cp["next_step"], "Proceed with rollout");
+    assert!(t.open(to, "normal", &t.repo, &args).is_null());
+
+    // 2. The receiving worktree has uncommitted differences at the same HEAD.
+    let linked = t.dir.path().join("linked");
+    t.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        linked.to_str().unwrap(),
+        "HEAD",
+    ]);
+    fs::write(linked.join("retry.txt"), "fallback=2").unwrap();
+    let drift = t.receive(to, "worktree", &linked, "Resume task retries");
+    assert_eq!(drift["reason"], "files_changed");
+    assert!(drift["next_step"].is_null());
+
+    // 3. A completely separate enrolled project with the same basename sees nothing.
+    let other = t.dir.path().join("second/prototype");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    assert!(
+        t.command()
+            .current_dir(&other)
+            .args(["install", "--here"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    t.hook(
+        to,
+        "foreign",
+        "SessionStart",
+        &other,
+        json!({"source":"startup"}),
+    );
+    assert!(
+        t.hook(
+            to,
+            "foreign",
+            "UserPromptSubmit",
+            &other,
+            json!({"prompt":"Resume task retries"})
+        )
+        .is_empty()
+    );
+
+    // 4. The previous process dies after a correction. No Stop, no transcript.
+    let correction = "Stop rollout. Reproduce the timeout first.";
+    assert!(t.prompt(from, "out", "two", correction).is_empty());
+    let review = t.receive(to, "crash", &t.repo, "continue");
+    assert_eq!(review["latest_request"], correction);
+    assert_eq!(review["reason"], "newer_unanswered_request");
+    assert!(review["next_step"].is_null());
+    assert!(!review.to_string().contains("Proceed"));
+
+    // 5. A docs detour does not displace an exact task request.
+    t.start(from, "detour");
+    t.prompt(from, "detour", "docs", "Document a new flag");
+    t.event(from, "detour", "Stop", "docs", "Updated README");
+    let exact = t.receive(to, "named", &t.repo, "Continue task retries");
+    assert_eq!(exact["task"], "retries");
+    assert_eq!(exact["latest_request"], correction);
+
+    // 6. An ambiguous continuation gets a choice, even when one task is stale.
+    let choose = t.receive(to, "ask", &t.repo, "continue");
+    assert_eq!(choose["kind"], "choose");
+    assert_eq!(choose["count"], 2);
+    assert!(!choose.to_string().contains("Proceed"));
+    assert_eq!(t.json(&["resume", "--json"]).as_array().unwrap().len(), 2);
+    assert!(!t.db.exists(), "an index was created");
+}
+
+#[test]
+fn all_six_directions() {
+    for from in AGENTS {
+        for to in AGENTS {
+            if from != to {
+                transfer(from, to);
+            }
+        }
+    }
+}
+
+#[test]
+fn help_describes_only_the_continuity_surface() {
+    let t = Lab::new();
+    let help = t.run(&["--help"]);
+    for cmd in ["resume", "checkpoint", "install", "uninstall"] {
+        assert!(help.contains(cmd));
+    }
+    for old in [
+        "_hook",
+        "watch",
+        "self-update",
+        "search",
+        "index ",
+        "service ",
+    ] {
+        assert!(!help.contains(old));
+    }
+    assert_eq!(t.run(&["help", "resume"]), t.run(&["resume", "--help"]));
+    let spec = t.run(&["--usage-spec"]).parse::<usage::Spec>().unwrap();
+    assert_eq!(spec.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(t.json(&["resume", "--json"]), json!([]));
+    assert!(!t.db.exists());
+    assert!(!t.db.with_extension("tasks").exists());
+}
+
+#[test]
+fn markdown_preserves_evidence_and_never_exports_turn_tokens() {
+    let t = Lab::new();
+    t.install();
+    t.start("pi", "writer");
+    t.prompt("pi", "writer", "u", "Inspect the retry timer");
+    t.checkpoint("pi", "writer");
+    let updated = t.json(&[
+        "checkpoint",
+        "retries",
+        "--expect",
+        "1",
+        "--progress",
+        "Test verified",
+        "--next",
+        "Confirm rollback",
+        "--evidence",
+        "One test passed",
+        "--json",
+    ]);
+    assert_eq!(updated["revision"], 2);
+    let stale = t.run(&["resume", "retries", "--markdown"]);
+    assert!(stale.contains("One test passed"));
+    assert!(
+        !stale.contains("Confirm rollback"),
+        "tokenless update with captured prompt must require review"
+    );
+    assert!(!stale.contains("Turn"));
+    assert!(
+        t.run(&["resume", "retries", "--revision", "1", "--markdown"])
+            .contains("historical")
+    );
+    for args in [
+        &["resume", "retries", "--markdown", "--json"][..],
+        &["resume", "--markdown"],
+        &["resume", "retries", "--revision", "0"],
+        &["resume", "--open", "bogus", "--current"],
+        &[
+            "checkpoint",
+            "retries",
+            "--expect",
+            "1",
+            "--progress",
+            "stale",
+            "--next",
+            "skip",
+        ],
+    ] {
+        let output = t.command().args(args).output().unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty() && !output.stderr.is_empty(),
+            "{args:?} {output:?}"
+        );
+    }
+}
+
+#[test]
+fn default_manual_workflow_without_install_and_private_disable() {
+    let t = Lab::new();
+    t.run(&[
+        "checkpoint",
+        "test",
+        "--goal",
+        "Demonstrate a save",
+        "--progress",
+        "Review ready",
+        "--next",
+        "Inspect the test",
+        "--file",
+        "retry.txt",
+    ]);
+    assert!(t.run(&[]).contains("test r1"));
+    assert_eq!(
+        t.json(&["resume", "test", "--json"])["next_step"],
+        "Inspect the test"
+    );
+    t.run(&["install", "--here"]);
+    assert_eq!(
+        t.json(&["resume", "test", "--json"])["next_step"],
+        "Inspect the test"
+    );
+    t.install();
+    t.start("codex", "source");
+    t.prompt("codex", "source", "one", "Review the new patch");
+    assert_eq!(t.json(&["resume", "--json"]).as_array().unwrap().len(), 2);
+    t.run(&["uninstall", "--here"]);
+    assert_eq!(t.json(&["resume", "--json"]).as_array().unwrap().len(), 1);
+    assert!(t.prompt("codex", "source", "two", "Other work").is_empty());
+    let kept = t.json(&["resume", "test", "--revision", "1", "--json"]);
+    assert_eq!(kept["goal"], "Demonstrate a save");
+    t.run(&["uninstall", "--claude", "--codex", "--pi"]);
+}
+
+#[test]
+fn inactive_synthetic_and_subagent_events_stay_out() {
+    let t = Lab::new();
+    t.run(&["install", "--claude", "--codex", "--pi"]);
+    t.start("claude", "human");
+    t.prompt("claude", "human", "one", "An unenrolled prompt");
+    assert!(!t.db.with_extension("tasks").exists());
+    t.run(&["install", "--here"]);
+    for details in [
+        json!({"agent_id":"child","prompt":"a subagent"}),
+        json!({"prompt":"<task-notification>background agent"}),
+        json!({"origin":"sdk","prompt":"automatic"}),
+        json!({"prompt":"generated","stop_hook_active":true}),
+    ] {
+        assert!(
+            t.hook("claude", "test", "UserPromptSubmit", &t.repo, details)
+                .is_empty()
+        );
+    }
+    assert!(
+        t.hook(
+            "codex",
+            "test",
+            "UserPromptSubmit",
+            &t.repo,
+            json!({"source":"exec","prompt":"batch"})
+        )
+        .is_empty()
+    );
+    assert_eq!(t.json(&["resume", "--json"]), json!([]));
+}

@@ -1,0 +1,75 @@
+#!/bin/sh
+# Check the protocol and require a specific counterexample per omitted guard.
+set -eu
+umask 077
+case "$#:$*" in
+    0:) traces=no ;;
+    1:--traces) traces=yes ;;
+    *) echo 'usage: scripts/formal [--traces]' >&2; exit 2 ;;
+esac
+
+src=$(CDPATH='' cd "$(dirname "$0")/../formal" && pwd)
+cache=${BRAIN_FORMAL_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/brain/formal}
+mkdir -p "$cache"
+cache=$(CDPATH='' cd "$cache" && pwd)
+run=$(mktemp -d "$cache/run.XXXXXXXX")
+trap 'rm -r "$run"' EXIT
+cd "$run"
+
+release=1.8.0
+sha=b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+jar=$cache/tla2tools-$release.jar
+if [ -f "$jar" ]; then
+    cp "$jar" tools.jar
+else
+    curl -fsSL --proto '=https' --retry 2 -o tools.jar \
+        "https://github.com/tlaplus/tlaplus/releases/download/v$release/tla2tools.jar"
+fi
+if command -v sha256sum >/dev/null; then
+    digest=$(sha256sum tools.jar)
+else
+    digest=$(shasum -a 256 tools.jar)
+fi
+if [ "${digest%% *}" != "$sha" ]; then
+    echo "Wrong SHA-256 for tla2tools $release. Check $jar." >&2
+    exit 1
+fi
+if [ ! -f "$jar" ]; then
+    cp tools.jar download
+    mv download "$jar"
+fi
+
+check_model() {
+    java -Djava.io.tmpdir="$run" -Duser.home="$run" -XX:ActiveProcessorCount=2 \
+        -XX:+UseParallelGC -Xmx512m -cp tools.jar tlc2.TLC -workers 1 \
+        -seed 1 -fp 0 -noGenerateSpecTE -difftrace Handover
+}
+
+cp "$src/Handover.tla" .
+cp "$src/Handover.cfg" baseline.cfg
+cp baseline.cfg Handover.cfg
+check_model
+# Exit 12 means an invariant violation. A parse error, timeout, or different
+# violation must fail this check even though TLC also exits nonzero.
+expect_violation() {
+    sed "s/Omit = \"none\"/Omit = \"$1\"/" baseline.cfg > Handover.cfg
+    status=0
+    check_model >trace 2>&1 || status=$?
+    if [ "$status" -ne 12 ] || ! grep -Fxq "Error: Invariant $2 is violated." trace; then
+        cat trace >&2
+        echo "Expected $2 to fail with $1 omitted" >&2
+        exit 1
+    fi
+    echo "Counterexample confirmed for $2 with $1 omitted"
+    if [ "$traces" = yes ]; then sed -n '/^State 1:/,$p' trace; fi
+}
+
+expect_violation stamp FreshOpen
+expect_violation replyStamp FreshOpen
+expect_violation consume SingleUse
+expect_violation reply ReplyCurrent
+expect_violation expect RevisionCAS
+expect_violation token TurnCurrent
+expect_violation evidence DoneWithEvidence
+expect_violation close ClosedCurrent
+expect_violation coverage ActionCovered

@@ -1,36 +1,141 @@
-// Exercise the installed extension's callbacks, stdin protocol and actual child process.
+// Exercise the actual Pi callback and subprocess boundary without a Pi account or user settings.
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-const [extension, cwd] = process.argv.slice(2);
-const { default: setup } = await import(pathToFileURL(extension));
-const handlers = {};
-setup({ on: (name, handler) => { handlers[name] = handler; } });
-const context = (mode, branch) => ({
-  mode, cwd, sessionManager: { getBranch: () => branch, getSessionId: () => "pi-new" },
-});
-const start = (reason, mode = "tui", branch = []) =>
-  handlers.session_start({ reason }, context(mode, branch));
-const submit = (prompt = "invoice webhooks", messageType = "user") =>
-  handlers.before_agent_start({ prompt, messageType }, context("tui", []));
+test("Pi records user turns and only the settled assistant text", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "brain pi "));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, "brain");
+  const extension = join(dir, "brain-brief.ts");
+  const log = join(dir, "events");
+  const source = await readFile(new URL("../integrations/pi/brain-brief.ts", import.meta.url), "utf8");
+  await writeFile(extension, source.replace('const BRAIN = "brain";',
+    () => 'const BRAIN = ' + JSON.stringify(executable) + ';'));
+  await writeFile(executable, `#!${process.execPath}
+    const fs = require("node:fs");
+    const event = JSON.parse(fs.readFileSync(0, "utf8"));
+    fs.appendFileSync(__dirname + "/events", JSON.stringify([process.argv.slice(2),event]) + "\\n");
+    if (event.prompt === "broken") console.log("{");
+    if (event.prompt === "huge") console.log("x".repeat(4097));
+    if (event.prompt === "continue") console.log(JSON.stringify({
+      hookSpecificOutput: {hookEventName: "UserPromptSubmit", additionalContext: "brain resume --open h.test --json"}
+    }));
+  `, { mode: 0o700 });
 
-for (const reason of ["resume", "reload", "fork"]) {
-  start(reason);
-  assert.equal(await submit(), undefined);
-}
-start("startup", "print");
-assert.equal(await submit(), undefined);
-start("startup", "tui", [{ type: "message" }]);
-assert.equal(await submit(), undefined);
-start("startup");
-assert.equal(await submit("continue"), undefined);
-assert.equal(await submit(), undefined);
-start("new");
-assert.equal(await submit("invoice webhooks", "custom"), undefined);
-const responses = await Promise.all([submit(), submit()]);
-const [{ message }] = responses.filter(Boolean);
-assert.equal(responses.filter(Boolean).length, 1);
-assert.equal(message.display, false);
-assert.equal(message.customType, "brain-brief");
-assert.match(message.content, /recall --open r\.\d+\.\d+\.[0-9a-f]{24} --json/);
-assert.doesNotMatch(message.content, /invoice|Private|webhooks|earlier/);
+  const callbacks = {};
+  const { default: setup } = await import(pathToFileURL(extension));
+  setup({ on: (name, callback) => { callbacks[name] = callback; } });
+  const start = (reason, mode = "tui", branch = []) => callbacks.session_start({ reason }, {
+    mode, cwd: dir, sessionManager: { getBranch: () => branch, getSessionId: () => "local" },
+  });
+  const input = (text, source = "interactive", streamingBehavior) =>
+    callbacks.input({ source, text, streamingBehavior });
+  const before = (prompt) => callbacks.before_agent_start({ prompt, messageType: "user" });
+  const message = (role, text, stopReason) => callbacks.message_end({
+    message: { role, stopReason, content: [{ type: "text", text }, { type: "thinking", thinking: "skip" }] },
+  });
+  const settle = (aborted = false) => callbacks.agent_settled({ aborted });
+  const events = async () => (await readFile(log, "utf8")).trim().split("\n").map((line) => {
+    const [args, event] = JSON.parse(line);
+    assert.deepEqual(args, ["_hook", "pi"]);
+    assert.equal(event.cwd, dir);
+    assert.equal(event.session_id, "local");
+    return event;
+  });
+
+  await start("startup", "print");
+  input("secret");
+  assert.equal(await before("secret"), undefined);
+  for (const reason of ["resume", "fork", "reload"]) await start(reason);
+  await start("startup", "tui", [{ type: "message" }]);
+  await start("new");
+  for (const source of ["extension", "rpc"]) {
+    input("secret", source);
+    assert.equal(await before("secret"), undefined);
+    await message("user", "secret");
+    await message("assistant", "unrelated");
+    await settle();
+  }
+  input("/template");
+  assert.equal(await before("expanded text"), undefined);
+  assert.equal(await before("continue"), undefined);
+  assert.deepEqual((await events()).map(e => e.source), ["resume", "resume", "resume", "resume", "startup"]);
+
+  input("continue");
+  const replies = (await Promise.all([before("continue"), before("continue")])).filter(Boolean);
+  assert.deepEqual(replies, [{ message: {
+    customType: "brain-brief", content: "brain resume --open h.test --json", display: false,
+  } }]);
+  await message("user", "continue");
+  await message("custom", "brain-brief");
+  await message("assistant", "error details", "error");
+  await message("toolResult", "secret");
+  await message("assistant", "retried");
+  await settle();
+  await settle();
+  const [submit, stop] = (await events()).slice(5);
+  assert.equal(submit.hook_event_name, "UserPromptSubmit");
+  assert.equal(submit.prompt, "continue");
+  assert.ok(submit.turn_id);
+  assert.equal(stop.hook_event_name, "Stop");
+  assert.equal(stop.last_assistant_message, "retried");
+  assert.equal(stop.turn_id, submit.turn_id);
+  assert.equal((await events()).length, 7);
+
+  input("start");
+  await before("start");
+  await message("user", "start");
+  input("new goal", "interactive", "steer");
+  await message("assistant", "old result");
+  await message("user", "new goal");
+  await message("assistant", "new result");
+  await settle();
+  const [first, next, result] = (await events()).slice(7);
+  assert.equal(first.prompt, "start");
+  assert.equal(next.prompt, "new goal");
+  assert.notEqual(first.turn_id, next.turn_id);
+  assert.equal(next.turn_id, result.turn_id);
+  assert.equal(result.last_assistant_message, "new result");
+
+  for (const prompt of ["broken", "huge"]) {
+    input(prompt);
+    assert.equal(await before(prompt), undefined);
+    await message("assistant", "private failure", prompt === "broken" ? "error" : "stop");
+    await settle(prompt === "huge");
+    const last = (await events()).at(-1);
+    assert.equal(last.hook_event_name, "Interrupt");
+    assert.equal(last.last_assistant_message, null);
+  }
+
+  input("new task");
+  await before("new task");
+  input("robot", "extension", "followUp");
+  await message("user", "robot");
+  await message("assistant", "private reply");
+  await settle();
+  assert.equal((await events()).at(-1).hook_event_name, "UserPromptSubmit");
+  input("left behind");
+  await start("reload");
+  await before("left behind");
+  assert.equal((await events()).at(-1).source, "resume");
+  const attachment = [{ type: "image", mimeType: "image/png", data: "secret" }];
+  callbacks.input({ source: "interactive", text: "continue", images: attachment });
+  assert.equal(await before("continue"), undefined);
+  assert.deepEqual((await events()).at(-1).attachments, [true]);
+  await settle();
+  assert.equal((await events()).at(-1).last_assistant_message, null);
+  const long = "continue" + " ".repeat(2039) + "🐝 keep waiting";
+  input(long);
+  await before(long);
+  const cut = (await events()).at(-1);
+  assert.equal(cut.truncated, true);
+  assert.ok(cut.prompt.isWellFormed());
+  await message("assistant", long);
+  await settle();
+  assert.equal((await events()).at(-1).truncated, true);
+  assert.doesNotMatch(await readFile(log, "utf8"), /secret|thinking|skip|old result|private|robot|left behind/);
+});
