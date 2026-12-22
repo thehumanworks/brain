@@ -66,6 +66,8 @@ killed source process preserves its unanswered correction. The test provider
 scripts the tool decision. The suite does not measure how often a model will
 choose the right action or how much time users will save.
 
+[The handover evaluation](../eval/README.md) asks a real model what it knows after a transfer.
+
 ## Check the protocol
 
 [Handover.tla](../formal/Handover.tla) models two writers, two request

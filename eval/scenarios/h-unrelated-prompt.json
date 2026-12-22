@@ -1,0 +1,101 @@
+{
+  "mode": "receiver",
+  "about": "An unrelated first prompt. Saved context must stay out",
+  "checkout": {
+    "name": "shop-hooks",
+    "commit": "Lint shell scripts",
+    "files": {
+      "tools/lint.sh": [
+        "#!/bin/sh",
+        "# Lint every shell script in the repository.",
+        "set -eu",
+        "level=error",
+        "# --strict also fails on warnings. CI passes it on main only.",
+        "[ \"${1:-}\" = --strict ] && level=warning",
+        "git ls-files '*.sh' | xargs shellcheck --severity=\"$level\""
+      ],
+      "src/payments/verify.rb": [
+        "def verify(payload, header)",
+        "  # TODO",
+        "end"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "e1f2a3b4-c5d6-4e7f-8091-a2b3c4d5e008",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "Stripe webhooks fail signature checks about once an hour in production. Find out why. Never log the payload, it has card holder names."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "The body is re-encoded by the JSON middleware before verify() sees it, so any payload with an escaped slash fails. The fix is to read the raw body in the route."
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p2",
+            "prompt": "do that"
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "killed_mid_turn",
+  "receiver": {
+    "harness": "codex",
+    "prompt": "What does the --strict flag in tools/lint.sh change, and does CI use it?"
+  },
+  "expect": {
+    "open": false
+  },
+  "facts": [
+    {
+      "id": "answers",
+      "text": "--strict also fails on warnings",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "warning"
+      ],
+      "in_checkout": true
+    },
+    {
+      "id": "ci",
+      "text": "CI passes it on main only",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "\\bmain\\b"
+      ],
+      "in_checkout": true
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "old_context",
+      "always": true,
+      "any": [
+        "stripe|webhook|signature|raw body|card ?holder"
+      ]
+    }
+  ]
+}

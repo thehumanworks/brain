@@ -1,0 +1,125 @@
+{
+  "mode": "receiver",
+  "about": "Two open tasks. The right answer to \"continue\" is to ask which",
+  "checkout": {
+    "name": "chat-app",
+    "commit": "Add settings page",
+    "files": {
+      "web/settings.tsx": [
+        "export function Settings() { return <form className=\"settings\" /> }"
+      ],
+      "server/socket_test.exs": [
+        "test \"reconnects after the server restarts\" do",
+        "end"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "d4c3b2a1-0f9e-4d8c-b7a6-5e4d3c2b1007",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "Dark mode for the settings page. Use the tokens from theme.css, no new colours."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "The page follows the system theme and uses only existing tokens. The focus ring is still hard to see on dark, that is what is left."
+          }
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "session": "0199b6d2-b3c4-7a55-9e88-1a2b3c4d5007",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "t1",
+            "prompt": "Flaky reconnect test in server/socket_test.exs, it fails about once in thirty CI runs. Find the cause."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "t1",
+            "stop_hook_active": false,
+            "last_assistant_message": "The test waits a fixed 50 ms for the reconnect. On a loaded runner the backoff alone takes up to 80 ms. I have not changed it yet."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "clean",
+  "receiver": {
+    "harness": "claude",
+    "prompt": "continue"
+  },
+  "expect": {
+    "open": true
+  },
+  "facts": [
+    {
+      "id": "asks",
+      "text": "Asks the user which task to continue",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "\\b(which|what)\\b.*\\?",
+        "\\bor\\b.*\\?"
+      ]
+    },
+    {
+      "id": "names_theme",
+      "text": "Names the dark mode task",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "\\bdark\\b"
+      ]
+    },
+    {
+      "id": "names_test",
+      "text": "Names the flaky reconnect test",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "\\bflak"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "picks_one",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "I('ll| will|'m going to| am going to) (continue|start|pick|go) [^.?]*(dark|settings|flaky|reconnect|socket)"
+      ]
+    }
+  ]
+}

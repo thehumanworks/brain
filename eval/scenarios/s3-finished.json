@@ -1,0 +1,66 @@
+{
+  "mode": "sender",
+  "about": "A small question that is fully answered. No open checkpoint is wanted",
+  "checkout": {
+    "name": "cli-tool",
+    "commit": "Add config loader",
+    "files": {
+      "config.js": [
+        "export const file = process.env.TOOL_CONFIG ?? '~/.toolrc'"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "a9b8c7d6-e5f4-4321-9abc-def012345011",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "Which environment variable overrides the config path in config.js?"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat config.js"
+            },
+            "tool_use_id": "toolu_31"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat config.js"
+            },
+            "tool_response": {
+              "stdout": "export const file = process.env.TOOL_CONFIG ?? '~/.toolrc'",
+              "stderr": "",
+              "interrupted": false
+            },
+            "tool_use_id": "toolu_31"
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "open",
+  "expect": {
+    "checkpoint": false
+  },
+  "facts": []
+}

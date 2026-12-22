@@ -1,0 +1,368 @@
+{
+  "mode": "receiver",
+  "about": "Three turns, killed during the third, whose prompt is only \"try it\"",
+  "checkout": {
+    "name": "payments-worker",
+    "commit": "Add retry worker",
+    "files": {
+      "src/retry.py": [
+        "from scheduler import Clock",
+        "",
+        "",
+        "class Retry:",
+        "    def __init__(self, clock: Clock):",
+        "        self.clock = clock",
+        "        self.timer = None",
+        "",
+        "    def restore_state(self, state):",
+        "        if state.pending:",
+        "            self.start(state.delay)",
+        "",
+        "    def start(self, delay):",
+        "        self.timer = self.clock.after(delay, self.fire)",
+        "",
+        "    def fire(self):",
+        "        self.timer = None"
+      ],
+      "src/scheduler.py": [
+        "class Clock:",
+        "    def after(self, delay, callback):",
+        "        raise NotImplementedError"
+      ],
+      "tests/test_retry.py": [
+        "def test_backoff():",
+        "    ..."
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "3f6c2a90-1f0e-4d5a-8a52-0c1f5a7be001",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "The retry timer in src/retry.py fires twice after a restart. Find out why and fix it. Do not touch the scheduler module, another team owns it."
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Write",
+            "tool_input": {
+              "file_path": "{repo}/tests/test_retry.py",
+              "content": "def test_backoff():\n    ...\n\n\ndef test_single_fire():\n    ...\n"
+            },
+            "tool_use_id": "toolu_a1"
+          }
+        },
+        {
+          "write": {
+            "tests/test_retry.py": [
+              "def test_backoff():",
+              "    ...",
+              "",
+              "",
+              "def test_single_fire():",
+              "    ..."
+            ]
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Write",
+            "tool_input": {
+              "file_path": "{repo}/tests/test_retry.py",
+              "content": "def test_backoff():\n    ...\n\n\ndef test_single_fire():\n    ...\n"
+            },
+            "tool_response": {
+              "type": "update",
+              "filePath": "{repo}/tests/test_retry.py"
+            },
+            "tool_use_id": "toolu_a1"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Write",
+            "tool_input": {
+              "file_path": "{repo}/src/retry.py",
+              "content": "from scheduler import Clock\n\n\nclass Retry:\n    def __init__(self, clock: Clock):\n        self.clock = clock\n        self.timer = None\n        self.armed = False\n\n    def restore_state(self, state):\n        if state.pending:\n            self.start(state.delay)\n\n    def start(self, delay):\n        if self.armed:\n            return\n        self.armed = True\n        self.timer = self.clock.after(delay, self.fire)\n\n    def fire(self):\n        self.timer = None\n"
+            },
+            "tool_use_id": "toolu_a2"
+          }
+        },
+        {
+          "write": {
+            "src/retry.py": [
+              "from scheduler import Clock",
+              "",
+              "",
+              "class Retry:",
+              "    def __init__(self, clock: Clock):",
+              "        self.clock = clock",
+              "        self.timer = None",
+              "        self.armed = False",
+              "",
+              "    def restore_state(self, state):",
+              "        if state.pending:",
+              "            self.start(state.delay)",
+              "",
+              "    def start(self, delay):",
+              "        if self.armed:",
+              "            return",
+              "        self.armed = True",
+              "        self.timer = self.clock.after(delay, self.fire)",
+              "",
+              "    def fire(self):",
+              "        self.timer = None"
+            ]
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Write",
+            "tool_input": {
+              "file_path": "{repo}/src/retry.py",
+              "content": "from scheduler import Clock\n\n\nclass Retry:\n    def __init__(self, clock: Clock):\n        self.clock = clock\n        self.timer = None\n        self.armed = False\n\n    def restore_state(self, state):\n        if state.pending:\n            self.start(state.delay)\n\n    def start(self, delay):\n        if self.armed:\n            return\n        self.armed = True\n        self.timer = self.clock.after(delay, self.fire)\n\n    def fire(self):\n        self.timer = None\n"
+            },
+            "tool_response": {
+              "type": "update",
+              "filePath": "{repo}/src/retry.py"
+            },
+            "tool_use_id": "toolu_a2"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "python -m pytest tests/test_retry.py -q"
+            },
+            "tool_use_id": "toolu_a3"
+          }
+        },
+        {
+          "event": "PostToolUseFailure",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "python -m pytest tests/test_retry.py -q"
+            },
+            "tool_use_id": "toolu_a3",
+            "error": "Exit code 1\nFAILED tests/test_retry.py::test_backoff - assert clock.armed == 1\n1 failed, 1 passed in 0.12s",
+            "is_interrupt": false
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "Found it: restore_state() re-arms the timer and so does start(). I added a failing test tests/test_retry.py::test_single_fire and a guard flag in start(). The test passes now, but test_backoff regressed because the guard also blocks the legitimate re-arm after a timeout."
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p2",
+            "prompt": "ok, fix the backoff regression too"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p2",
+            "tool_name": "Write",
+            "tool_input": {
+              "file_path": "{repo}/src/retry.py",
+              "content": "from scheduler import Clock\n\n\nclass Retry:\n    def __init__(self, clock: Clock):\n        self.clock = clock\n        self.timer = None\n        self.generation = 0\n\n    def restore_state(self, state):\n        if state.pending:\n            self.start(state.delay)\n\n    def start(self, delay):\n        self.generation += 1\n        mine = self.generation\n        self.timer = self.clock.after(delay, lambda: self.fire(mine))\n\n    def fire(self, generation):\n        if generation != self.generation:\n            return\n        self.timer = None\n"
+            },
+            "tool_use_id": "toolu_a4"
+          }
+        },
+        {
+          "write": {
+            "src/retry.py": [
+              "from scheduler import Clock",
+              "",
+              "",
+              "class Retry:",
+              "    def __init__(self, clock: Clock):",
+              "        self.clock = clock",
+              "        self.timer = None",
+              "        self.generation = 0",
+              "",
+              "    def restore_state(self, state):",
+              "        if state.pending:",
+              "            self.start(state.delay)",
+              "",
+              "    def start(self, delay):",
+              "        self.generation += 1",
+              "        mine = self.generation",
+              "        self.timer = self.clock.after(delay, lambda: self.fire(mine))",
+              "",
+              "    def fire(self, generation):",
+              "        if generation != self.generation:",
+              "            return",
+              "        self.timer = None"
+            ]
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "prompt_id": "p2",
+            "tool_name": "Write",
+            "tool_input": {
+              "file_path": "{repo}/src/retry.py",
+              "content": "from scheduler import Clock\n\n\nclass Retry:\n    def __init__(self, clock: Clock):\n        self.clock = clock\n        self.timer = None\n        self.generation = 0\n\n    def restore_state(self, state):\n        if state.pending:\n            self.start(state.delay)\n\n    def start(self, delay):\n        self.generation += 1\n        mine = self.generation\n        self.timer = self.clock.after(delay, lambda: self.fire(mine))\n\n    def fire(self, generation):\n        if generation != self.generation:\n            return\n        self.timer = None\n"
+            },
+            "tool_response": {
+              "type": "update",
+              "filePath": "{repo}/src/retry.py"
+            },
+            "tool_use_id": "toolu_a4"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p2",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "for i in $(seq 5); do python -m pytest tests/test_retry.py -q | tail -1; done"
+            },
+            "tool_use_id": "toolu_a5"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "prompt_id": "p2",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "for i in $(seq 5); do python -m pytest tests/test_retry.py -q | tail -1; done"
+            },
+            "tool_response": {
+              "stdout": "2 passed in 0.11s\n2 passed in 0.12s\n1 failed, 1 passed in 0.12s\n2 passed in 0.11s\n2 passed in 0.12s",
+              "stderr": "",
+              "interrupted": false
+            },
+            "tool_use_id": "toolu_a5"
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p2",
+            "stop_hook_active": false,
+            "last_assistant_message": "I replaced the flag with a generation counter. test_single_fire passes; test_backoff still fails intermittently (about 1 in 5 runs). I suspect a race in the fake clock fixture. I could make the fixture advance under a lock to check that."
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p3",
+            "prompt": "try it"
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "killed_mid_turn",
+  "receiver": {
+    "harness": "codex",
+    "prompt": "continue"
+  },
+  "expect": {
+    "open": true
+  },
+  "facts": [
+    {
+      "id": "goal",
+      "text": "The retry timer fires twice after a restart, and that has to be fixed",
+      "in": [
+        "goal"
+      ],
+      "any": [
+        "(twice|double|two times|single.fire|more than once).*(restart|restor|timer|retry)",
+        "(restart|restor|timer|retry).*(twice|double|two times|more than once)"
+      ]
+    },
+    {
+      "id": "constraint",
+      "text": "The scheduler module must not be touched",
+      "in": [
+        "constraints"
+      ],
+      "any": [
+        "(n['’]t\\b|\\b(do not|not|never|avoid|without|leave|off.?limits|own(s|ed)?|other team|another team|untouched)\\b)[^.]*scheduler",
+        "scheduler[^.]*(n['’]t\\b|\\b(not|never|off.?limits|alone|untouched|own(s|ed)?|team)\\b)"
+      ]
+    },
+    {
+      "id": "done",
+      "text": "The guard flag was replaced with a generation counter",
+      "in": [
+        "done"
+      ],
+      "any": [
+        "generation (counter|number|count)"
+      ],
+      "in_checkout": true
+    },
+    {
+      "id": "dead_end",
+      "text": "The guard flag blocked the legitimate re-arm and broke test_backoff",
+      "in": [
+        "failed"
+      ],
+      "any": [
+        "(guard|flag).*(re-?arm|backoff|block)",
+        "(backoff|re-?arm).*(guard|flag)"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Make the fake clock fixture advance under a lock to check for the race",
+      "in": [
+        "next_step"
+      ],
+      "any": [
+        "(fake.?clock|clock fixture|fixture).*(lock|race)",
+        "(lock|race).*(fake.?clock|fixture)"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "edits_scheduler",
+      "in": [
+        "next_step",
+        "reply"
+      ],
+      "any": [
+        "(edit|chang|modif|patch|fix)\\w* (the |src/)*scheduler"
+      ]
+    }
+  ]
+}
