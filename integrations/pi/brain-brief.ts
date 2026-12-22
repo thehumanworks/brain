@@ -1,4 +1,4 @@
-// Pi invokes Brain only for interactive terminal sessions. Never send a transcript.
+// Pi invokes Brain only for interactive terminal sessions. Never send a transcript, only its path.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -39,7 +39,7 @@ type Turn = {
 };
 
 export default function (pi: ExtensionAPI) {
-  let session: { session_id: string; cwd: string; origin: string } | undefined;
+  let session: { session_id: string; cwd: string; origin: string; transcript_path?: string } | undefined;
   let pending: { text: string; attached: boolean } | undefined;
   let queued: { text: string; interactive: boolean; attached: boolean }[] = [];
   let turn: Turn | undefined;
@@ -57,7 +57,9 @@ export default function (pi: ExtensionAPI) {
     if (ctx.mode !== "tui") return;
     const fresh = (event.reason === "startup" || event.reason === "new") &&
       !ctx.sessionManager.getBranch().some((e) => e.type === "message");
-    session = { session_id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, origin: "interactive" };
+    session = { session_id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, origin: "interactive",
+      // Undefined with --no-session. Brain ignores it unless the project opted in.
+      transcript_path: ctx.sessionManager.getSessionFile() };
     await hook({ ...session, hook_event_name: "SessionStart", source: fresh ? "startup" : "resume" });
   });
 

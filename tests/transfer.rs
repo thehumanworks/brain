@@ -520,3 +520,103 @@ fn a_timeline_reads_well_as_text_and_only_on_request() {
         );
     }
 }
+
+// policy: transcript.explicit-read, transcript.note, transcript.opt-in, transcript.opt-out
+// policy: lookup.history
+#[test]
+fn only_the_transcript_read_shows_a_path() {
+    let t = Lab::new();
+    t.install();
+    let refused = |args: &[&str]| {
+        let output = t.command().args(args).output().unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{args:?}"
+        );
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let allow = ["install", "--here", "--transcripts"];
+    let check = ["install", "--check", "--here"];
+    refused(&["install", "--transcripts"]);
+    assert!(t.run(&check).contains("Transcript pointers disabled"));
+    assert!(refused(&["install", "--check", "--here", "--transcripts"]).contains("off"));
+    assert!(t.run(&allow).contains("hold tool output"));
+    assert!(t.run(&check).contains("Transcript pointers enabled"));
+    t.run(&["install", "--check", "--here", "--transcripts"]);
+    t.run(&["install", "--here"]);
+
+    // One request and no reply. The tool calls are only in the client's file.
+    let file = t.dir.path().join("sessions/one.jsonl");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "{}\n").unwrap();
+    let path = file.to_str().unwrap();
+    for (event, body) in [
+        ("SessionStart", json!({"source":"startup"})),
+        (
+            "UserPromptSubmit",
+            json!({"prompt":"Find the cause","prompt_id":"one"}),
+        ),
+    ] {
+        let mut body = body;
+        body["transcript_path"] = json!(path);
+        t.hook("claude", "c", event, &t.repo, body);
+    }
+    let args = t.offer("codex", "x", &t.repo, "continue");
+    assert!(!args.join(" ").contains("one.jsonl"));
+    let seen = t.open("codex", "x", &t.repo, &args);
+    assert_eq!(seen["turns"], 1);
+    let follow = |command: &Value| -> Value {
+        let command = shell_words::split(command.as_str().unwrap()).unwrap();
+        let mut c = t.cmd_at(&t.repo, BRAIN);
+        let output = c.args(&command[1..]).output().unwrap();
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let story = follow(&seen["history"]);
+    let shown = follow(&story["transcript"]);
+    assert_eq!(shown["about"], policy::TRANSCRIPT_NOTE);
+    let [one] = &shown["transcripts"].as_array().unwrap()[..] else {
+        panic!("{shown}")
+    };
+    assert_eq!(one["path"], path);
+    assert_eq!(one["source"], "claude:c");
+    assert_eq!((&one["exists"], &one["size"]), (&json!(true), &json!(3)));
+
+    let task = seen["task"].as_str().unwrap();
+    let text = t.run(&["resume", task, "--transcript"]);
+    assert!(text.contains(path) && text.contains(policy::TRANSCRIPT_NOTE));
+    assert!(text.contains("3 bytes"));
+    let mut current = t.command();
+    current.env("CLAUDE_CODE_SESSION_ID", "c");
+    let current = current.args(["resume", "--current", "--json"]).output();
+    let mut others = vec![
+        seen.to_string(),
+        story.to_string(),
+        String::from_utf8(current.unwrap().stdout).unwrap(),
+    ];
+    for read in [
+        &["resume"][..],
+        &["resume", "--json"],
+        &["resume", task],
+        &["resume", task, "--json"],
+        &["resume", task, "--markdown"],
+        &["resume", task, "--timeline"],
+        &["resume", task, "--timeline", "--markdown"],
+    ] {
+        others.push(t.run(read));
+    }
+    for other in others {
+        assert!(!other.contains("one.jsonl"), "{other}");
+    }
+    for form in ["--markdown", "--timeline", "--current"] {
+        refused(&["resume", task, "--transcript", form]);
+    }
+    refused(&["resume", "--transcript"]);
+
+    let off = ["uninstall", "--here", "--transcripts"];
+    assert!(t.run(&off).contains("erased"));
+    t.run(&check);
+    assert!(refused(&["resume", task, "--transcript"]).contains("off"));
+    let story = t.json(&["resume", task, "--timeline", "--json"]);
+    assert!(story.get("transcript").is_none());
+    assert_eq!(story["latest_request"], "Find the cause");
+}

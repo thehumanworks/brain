@@ -3,6 +3,7 @@
 use super::{
     gate::{Excerpt, HookOutput},
     records::{self, Note, Offer, Phase, Session, Turn},
+    transcript::Pointer,
     view::{command, select, stamp},
 };
 use crate::{
@@ -153,6 +154,10 @@ fn capture(
     } else {
         None
     };
+    let transcript = store
+        .transcripts(p)
+        .then(|| Pointer::observe(source, &data["transcript_path"], now()))
+        .flatten();
     // Giving up here pauses capture, so use what is left of the time budget.
     let left = LOCK_BUDGET.saturating_sub(started.elapsed());
     db.busy_timeout(left.max(MIN_LOCK_WAIT))?;
@@ -340,6 +345,9 @@ fn capture(
         .map(HookOutput::context)
         .transpose()?
         .flatten();
+    // Ask again under the lock, after which turning it off erases every path.
+    s.transcript = transcript.filter(|_| store.transcripts(p));
+    s.point(&tx, p, time)?;
     records::cleanup(&tx, time)?;
     s.put(&tx, p, source, time)?;
     tx.commit()?;
@@ -363,6 +371,7 @@ fn submit(
             previous.log.append(&mut fresh.log);
             fresh.log = previous.log;
             fresh.dropped = previous.dropped;
+            fresh.transcripts = previous.transcripts;
             let depends_on_prior = fresh.request.as_deref().is_some_and(|r| {
                 let reply = r.trim_end_matches(['.', '!']).to_ascii_lowercase();
                 DEPENDENT_REPLIES.contains(&reply.as_str())

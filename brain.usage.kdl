@@ -16,6 +16,7 @@ cmd "resume" help="List open work or check one handover in this checkout" {
     flag "--open <reference>" help="Recheck and consume a reference offered by a hook"
     flag "--revision <number>" help="Inspect a specific historical checkpoint"
     flag "--timeline" help="Add every kept turn and checkpoint of the task, in time order"
+    flag "--transcript" help="Show where the clients keep this task's own session files, if the project allows it"
     flag "--current" help="Show this agent’s bound task and turn token"
     flag "--markdown" help="Export one handover as portable Markdown"
 }
@@ -45,9 +46,11 @@ flagset "targets" {
 cmd "install" help="Install adapters for selected or detected harnesses and optionally enable capture" {
     use "targets"
     flag "--check" help="Report setup issues without making changes"
+    flag "--transcripts" help="With --here, record where clients keep this project's session files. They hold tool output, and an agent that reads one sends it to its provider"
 }
 cmd "uninstall" help="Remove owned integrations or disable capture for this project" {
     use "targets"
+    flag "--transcripts" help="With --here, only stop recording session files and forget their paths. Capture goes on"
 }
 cmd "_hook" hide=#true help="Read an installed harness event on standard input" {
     arg "<harness>" {

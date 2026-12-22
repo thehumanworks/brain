@@ -67,9 +67,10 @@ impl Fixture {
         args[args.len() - 2].clone()
     }
     fn get(&self, id: &str) -> Value {
-        current(&self.store, &self.p, &format!("codex:{id}"))
-            .unwrap()
-            .unwrap()
+        self.get_as(&format!("codex:{id}"))
+    }
+    fn get_as(&self, source: &str) -> Value {
+        current(&self.store, &self.p, source).unwrap().unwrap()
     }
     fn note(&self, handle: &str) -> Note {
         let db = self.store.existing(false).unwrap().unwrap();
@@ -1619,5 +1620,291 @@ fn a_note_from_the_previous_release_reads_as_before() -> Result<()> {
             assert_eq!(next["turns"], 1);
         }
     }
+    Ok(())
+}
+
+impl Fixture {
+    /// Send one event that names a session file, as every client does.
+    fn event_with(&self, id: &str, name: &str, turn: u8, text: &str, path: Value) {
+        let e = json!({"hook_event_name":name,"cwd":self.p.cwd,"session_id":id,"source":"resume",
+            "turn_id":format!("t{turn}"),"prompt":text,"last_assistant_message":text,
+            "transcript_path":path});
+        hook(&self.store, "claude", e.to_string().as_bytes());
+    }
+    fn pointers(&self, task: &str) -> Vec<Value> {
+        let all = transcripts(&self.store, &self.p, task).unwrap();
+        assert_eq!(all["about"], policy::TRANSCRIPT_NOTE);
+        all["transcripts"].as_array().unwrap().clone()
+    }
+    /// Everything stored about notes and sessions.
+    fn stored(&self) -> String {
+        let db = self.store.init().unwrap();
+        let sql = "SELECT group_concat(data) FROM
+            (SELECT data FROM handoffs UNION ALL SELECT data FROM session_links)";
+        let all: Option<String> = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        all.unwrap_or_default()
+    }
+    fn only_task(&self) -> String {
+        let rows = list(&self.store, &self.p).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows[0]["task"].as_str().unwrap().into()
+    }
+}
+
+// policy: transcript.opt-in, transcript.opt-out, transcript.marker
+#[test]
+fn a_transcript_path_is_kept_only_while_the_project_allows_it() -> Result<()> {
+    let f = Fixture::new(true);
+    let path = f._dir.path().join("session.jsonl");
+    let send = |turn| {
+        f.event_with("s", "UserPromptSubmit", turn, "Fix it", json!(path));
+        f.event_with("s", "Stop", turn, "Fixed", json!(path));
+    };
+    let hidden = || {
+        assert!(!f.stored().contains("transcript"), "{}", f.stored());
+        assert!(!f.stored().contains("session.jsonl"));
+        assert!(transcripts(&f.store, &f.p, &f.only_task()).is_err());
+    };
+    send(1);
+    hidden();
+    f.store.allow_transcripts(&f.p, true)?;
+    f.store.allow_transcripts(&f.p, true)?;
+    assert!(f.pointers(&f.only_task()).is_empty());
+    send(2);
+    assert_eq!(f.pointers(&f.only_task()).len(), 1);
+    let marker = fs::read_dir(f._dir.path())?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().contains(".transcripts-"))
+        .unwrap();
+    assert_eq!(marker.metadata()?.len(), 0);
+    let linked = f._dir.path().join("linked");
+    git(
+        &f.p.top,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+    assert!(f.store.transcripts(&Project::discover(&linked)?));
+    // Enrolling again after a missed event is not a new choice.
+    f.store.mark_gap(&f.p);
+    f.store.enroll(&f.p, true)?;
+    assert!(f.store.transcripts(&f.p));
+
+    send(3);
+    f.store.allow_transcripts(&f.p, false)?;
+    hidden();
+    assert_eq!(f.get_as("claude:s")["turns"], 1, "the text stays");
+    send(4);
+    hidden();
+    f.store.allow_transcripts(&f.p, true)?;
+    assert!(f.pointers(&f.only_task()).is_empty(), "nothing comes back");
+
+    f.store.enroll(&f.p, false)?;
+    assert!(!f.store.transcripts(&f.p));
+    // 0.4.0 disables capture without knowing about the marker.
+    f.store.allow_transcripts(&f.p, true)?;
+    f.store.enroll(&f.p, true)?;
+    assert!(!f.store.transcripts(&f.p));
+    Ok(())
+}
+
+// policy: transcript.pointer-only
+#[test]
+fn a_transcript_is_never_opened() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    // A writer waits on a FIFO until somebody opens it to read, however briefly.
+    let fifo = f._dir.path().join("fifo.jsonl");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(made.success());
+    let (ready, begun) = std::sync::mpsc::channel();
+    let writer = thread::spawn({
+        let fifo = fifo.clone();
+        move || {
+            ready.send(()).unwrap();
+            fs::OpenOptions::new().write(true).open(fifo).map(drop)
+        }
+    });
+    begun.recv()?;
+    thread::sleep(std::time::Duration::from_millis(100));
+    for name in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        f.event_with("s", name, 1, "Fix it", json!(fifo));
+    }
+    let task = f.only_task();
+    let [shown] = &f.pointers(&task)[..] else {
+        panic!("one session")
+    };
+    assert_eq!(shown["exists"], true);
+    assert!(shown["size"].is_null() && shown["recorded_size"].is_null());
+    timeline(&f.store, &f.p, &task)?;
+    f.open("reader");
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!writer.is_finished(), "Brain opened the file");
+    // The same check does notice a reader.
+    fs::File::open(&fifo)?;
+    writer.join().unwrap()?;
+
+    // Only the size of a readable file is kept.
+    let file = f._dir.path().join("real.jsonl");
+    fs::write(&file, "tool output 4f1d")?;
+    f.event_with("s", "UserPromptSubmit", 2, "Go on", json!(file));
+    assert_eq!(f.pointers(&task)[0]["size"], 16);
+    let everything = format!("{} {}", f.stored(), timeline(&f.store, &f.p, &task)?);
+    assert!(!everything.contains("4f1d"));
+    Ok(())
+}
+
+// policy: transcript.recorded
+#[test]
+fn each_session_of_a_task_has_one_pointer_and_the_latest_wins() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    let file = |id: &str| f._dir.path().join(format!("{id}.jsonl"));
+    f.event_with("a", "UserPromptSubmit", 1, "Fix it", json!(file("a")));
+    let task = f.only_task();
+    let first = f.pointers(&task).remove(0);
+    assert_eq!(first["source"], "claude:a");
+    assert_eq!(first["client"], "claude");
+    assert_eq!(first["path"], json!(file("a")));
+    assert_eq!(first["exists"], false);
+    assert!(first["recorded_size"].is_null());
+    fs::write(file("a"), "12345")?;
+    f.event_with("a", "Stop", 1, "Fixed", json!(file("a")));
+    fs::write(file("a"), "1234567")?;
+    // The client may stop naming a file. What was recorded still stands.
+    f.event_with("a", "SessionStart", 0, "", Value::Null);
+    let [seen] = &f.pointers(&task)[..] else {
+        panic!("one session")
+    };
+    assert_eq!(
+        (&seen["recorded_size"], &seen["size"]),
+        (&json!(5), &json!(7))
+    );
+    assert!(seen["recorded_at"].as_i64() >= first["recorded_at"].as_i64());
+
+    // A receiver counts from the moment it opens the task, even if it is killed.
+    // Its pointer changes nothing that another reader's offer depends on.
+    let before = f.note(&task);
+    let other = f.offer("other");
+    let ask =
+        json!({"hook_event_name":"SessionStart","cwd":f.p.cwd,"session_id":"b","source":"startup"});
+    hook(&f.store, "codex", ask.to_string().as_bytes());
+    let ask = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"b",
+        "turn_id":"t","prompt":"continue","transcript_path":file("b")});
+    let hint = hook(&f.store, "codex", ask.to_string().as_bytes()).unwrap();
+    assert!(!hint.contains("jsonl"));
+    assert_eq!(f.pointers(&task).len(), 1);
+    let at = hint.find("h.").unwrap();
+    open(&f.store, &f.p, &hint[at..at + 34], Some("codex:b"))?.unwrap();
+    let sources = |all: Vec<Value>| -> Vec<_> {
+        all.iter()
+            .map(|v| v["source"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(sources(f.pointers(&task)), ["claude:a", "codex:b"]);
+    let after = f.note(&task);
+    assert_eq!(
+        (after.version, after.updated),
+        (before.version, before.updated)
+    );
+    assert!(open(&f.store, &f.p, &other, Some("codex:other"))?.is_some());
+
+    // A prompt that continues the task moves its session to the end of the list.
+    f.event_with("a", "UserPromptSubmit", 2, "Now the docs", json!(file("a")));
+    assert_eq!(sources(f.pointers(&task)), ["codex:b", "claude:a"]);
+    for i in 0..policy::MAX_TRANSCRIPTS {
+        let mut db = f.store.init()?;
+        let tx = db.transaction()?;
+        let mut s = Session::get(&tx, &f.p, "claude:a", now())?.unwrap();
+        s.transcript.as_mut().unwrap().source = format!("claude:n{i}");
+        s.point(&tx, &f.p, now())?;
+        tx.commit()?;
+    }
+    let kept = sources(f.pointers(&task));
+    assert_eq!(kept.len(), policy::MAX_TRANSCRIPTS);
+    assert!(kept.iter().all(|s| s.starts_with("claude:n")));
+    Ok(())
+}
+
+// policy: transcript.path
+#[test]
+fn a_path_that_cannot_be_shown_safely_is_ignored() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    let long = |n: usize| format!("/{}", "x".repeat(n - 1));
+    for (i, (path, kept)) in [
+        (json!(long(policy::TRANSCRIPT_PATH_LIMIT)), true),
+        (json!(long(policy::TRANSCRIPT_PATH_LIMIT + 1)), false),
+        (json!("/home/me/a b/í.jsonl"), true),
+        (json!("session.jsonl"), false),
+        (json!("~/session.jsonl"), false),
+        (json!(""), false),
+        (json!("/tmp/a\nb.jsonl"), false),
+        (json!("/tmp/a\u{1b}[2Jb.jsonl"), false),
+        (Value::Null, false),
+        (json!(["/tmp/a"]), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("s{i}");
+        f.event_with(&id, "UserPromptSubmit", 1, "Fix it", path.clone());
+        let seen = f.get_as(&format!("claude:{id}"));
+        let shown = f.pointers(seen["task"].as_str().unwrap());
+        assert_eq!(shown.len(), usize::from(kept), "{path}");
+        assert!(!f.store.gap(&f.p));
+    }
+    Ok(())
+}
+
+// policy: transcript.lifetime
+#[test]
+fn a_transcript_pointer_goes_when_its_note_does() -> Result<()> {
+    let f = Fixture::new(true);
+    f.store.allow_transcripts(&f.p, true)?;
+    let path = json!("/tmp/session.jsonl");
+    f.event_with("s", "UserPromptSubmit", 1, "Fix it", path.clone());
+    let turn = f.get_as("claude:s")["turn"].as_str().map(str::to_owned);
+    let edit = |expect: i64, status: &str| Save {
+        task: "retries".into(),
+        expect,
+        status: status.into(),
+        goal: Some("Fix retries".into()),
+        progress: "Checked".into(),
+        next_step: (status != "done").then(|| "Roll out".into()),
+        evidence: Some("passed".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit(0, "active"), turn.as_deref())?;
+    assert_eq!(f.pointers("retries").len(), 1, "naming a draft keeps it");
+    let mut db = f.store.init()?;
+    let old = now() - policy::NOTE_LIFETIME - 1;
+    let expire = |db: &Connection| -> Result<()> {
+        db.execute("UPDATE session_links SET updated=?1", [old])?;
+        db.execute(
+            "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
+            [old],
+        )?;
+        Ok(())
+    };
+    expire(&db)?;
+    assert!(f.pointers("retries").is_empty());
+    let tx = db.transaction()?;
+    records::cleanup(&tx, now())?;
+    tx.commit()?;
+    assert!(!f.stored().contains("session.jsonl"));
+    // The old session comes back without a request. Its expired task has no text
+    // to go with a pointer, and nothing would ever clean it up.
+    f.event_with("s", "SessionStart", 0, "", path.clone());
+    assert!(f.pointers("retries").is_empty());
+    assert!(f.note("retries").transcripts.is_empty());
+    let data: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    assert!(!data.contains("session.jsonl"));
+
+    f.event_with("s", "UserPromptSubmit", 2, "Try again", path);
+    assert_eq!(f.pointers("retries").len(), 1);
+    let turn = f.get_as("claude:s")["turn"].as_str().map(str::to_owned);
+    checkpoint(&f.store, &f.p, edit(1, "done"), turn.as_deref())?;
+    assert!(f.pointers("retries").is_empty());
+    let notes: i64 = db.query_row("SELECT count(*) FROM handoffs", [], |r| r.get(0))?;
+    assert_eq!(notes, 0);
     Ok(())
 }

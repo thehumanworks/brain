@@ -96,6 +96,8 @@ fn setup(args: &Args, mut store: Store) -> Result<()> {
     };
     let here = args.has("here");
     let quiet = args.has("quiet");
+    let transcripts = args.has("transcripts");
+    ensure!(here || !transcripts, "--transcripts needs --here");
     let harnesses: Vec<_> = ["claude", "codex", "pi"]
         .into_iter()
         .filter(|s| args.has(s))
@@ -111,8 +113,29 @@ fn setup(args: &Args, mut store: Store) -> Result<()> {
     if here {
         let project = Project::discover(Path::new("."))?;
         match action {
-            Action::Check => store.check(&project)?,
-            Action::Install => store.enroll(&project, true)?,
+            Action::Check => {
+                store.check(&project)?;
+                ensure!(
+                    !transcripts || store.transcripts(&project),
+                    "transcript pointers are off in this project"
+                );
+            }
+            Action::Install => {
+                store.enroll(&project, true)?;
+                if transcripts {
+                    store.allow_transcripts(&project, true)?;
+                }
+            }
+            Action::Uninstall if transcripts => {
+                store.allow_transcripts(&project, false)?;
+                if !quiet {
+                    println!(
+                        "Transcript pointers disabled and erased for {}",
+                        project.root.display()
+                    );
+                }
+                return Ok(());
+            }
             Action::Uninstall => store.enroll(&project, false)?,
         }
         if !quiet {
@@ -122,6 +145,14 @@ fn setup(args: &Args, mut store: Store) -> Result<()> {
                 "enabled"
             };
             println!("Automatic capture {label} for {}", project.root.display());
+            if action != Action::Uninstall {
+                let state = if store.transcripts(&project) {
+                    "enabled. Agents here can find past session files, which hold tool output"
+                } else {
+                    "disabled"
+                };
+                println!("Transcript pointers {state}");
+            }
         }
     }
     Ok(())
@@ -148,6 +179,11 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
         !timeline || (task.is_some() && revision.is_none()),
         "--timeline needs a task and no --revision"
     );
+    let transcript = args.has("transcript");
+    ensure!(
+        !transcript || (task.is_some() && revision.is_none() && !timeline && !md),
+        "--transcript needs a task and no --revision, --timeline or --markdown"
+    );
     if store.paused(p) {
         eprintln!(
             "Automatic capture is paused here because a hook missed an event. Check the last session, then run 'brain install --here'."
@@ -165,7 +201,9 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
         let id = source().context("cannot identify one active harness session")?;
         handoff::current(store, p, &id)?
     } else if let Some(id) = task {
-        Some(if timeline {
+        Some(if transcript {
+            handoff::transcripts(store, p, id)?
+        } else if timeline {
             handoff::timeline(store, p, id)?
         } else {
             handoff::read(store, p, id, revision)?
@@ -235,6 +273,9 @@ fn show(v: &Value, md: bool) {
         }
         return;
     }
+    if let Some(files) = v["transcripts"].as_array() {
+        return pointers(v, files);
+    }
     let title = label(v);
     let kind = v["kind"].as_str().unwrap_or("handover");
     if md {
@@ -289,7 +330,11 @@ fn show(v: &Value, md: bool) {
             println!("  {field:<19} {val}");
         }
     }
-    for (key, field) in [("history", "Full history"), ("turn", "Turn")] {
+    for (key, field) in [
+        ("history", "Full history"),
+        ("turn", "Turn"),
+        ("transcript", "Client transcripts"),
+    ] {
         if !md && let Some(text) = v[key].as_str() {
             println!("  {field:<19} {text}");
         }
@@ -302,6 +347,31 @@ fn show(v: &Value, md: bool) {
         if entries.is_empty() {
             println!("No turns or checkpoints on record.");
         }
+    }
+}
+
+/// Where the clients keep their own files, with what a stat says about each now.
+fn pointers(v: &Value, files: &[Value]) {
+    println!("{} · transcripts", label(v));
+    println!("  {}", v["about"].as_str().unwrap_or_default());
+    for f in files {
+        let size = |key: &str| match f[key].as_u64() {
+            Some(n) => format!("{n} bytes"),
+            None => "no file".into(),
+        };
+        let now = match f["exists"].as_bool() {
+            Some(true) => size("size"),
+            Some(false) => "missing".into(),
+            None => "cannot tell".into(),
+        };
+        let at = utc(f["recorded_at"].as_i64().unwrap_or(0));
+        println!("\n{}", f["source"].as_str().unwrap_or_default());
+        println!("  Path      {}", f["path"].as_str().unwrap_or_default());
+        println!("  Recorded  {} at {at}", size("recorded_size"));
+        println!("  Now       {now}");
+    }
+    if files.is_empty() {
+        println!("\nNo client named a session file for this task.");
     }
 }
 

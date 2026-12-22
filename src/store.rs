@@ -85,6 +85,25 @@ fn absolute(path: PathBuf) -> Result<PathBuf> {
         .join(path.file_name().context("missing database name")?))
 }
 
+/// The kind of marker file that records the opt-in. 0.4.0 ignores it.
+const TRANSCRIPTS: &str = "transcripts";
+
+/// An empty file beside the journal says yes by being there.
+fn mark(path: &Path) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    match options.create_new(true).write(true).mode(0o600).open(path) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn unmark(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 impl Store {
     pub fn resolve(db: Option<&str>) -> Result<Self> {
         let explicit = db
@@ -219,20 +238,47 @@ impl Store {
         Ok(db)
     }
 
+    fn marker(&self, kind: &str, project: &Project) -> PathBuf {
+        suffix(&self.path, &format!(".{kind}-{}", digest(project.key())))
+    }
     fn gap_path(&self, project: &Project) -> PathBuf {
-        suffix(&self.path, &format!(".gap-{}", digest(project.key())))
+        self.marker("gap", project)
     }
 
     /// A busy journal must not make a missed prompt look like a successful save.
     pub fn mark_gap(&self, project: &Project) {
-        let _ = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.gap_path(project));
+        let _ = mark(&self.gap_path(project));
     }
     pub fn gap(&self, project: &Project) -> bool {
         self.gap_path(project).try_exists().unwrap_or(true)
+    }
+
+    /// Whether the user let Brain note where clients keep their session files.
+    pub fn transcripts(&self, project: &Project) -> bool {
+        self.marker(TRANSCRIPTS, project)
+            .try_exists()
+            .unwrap_or(false)
+    }
+
+    /// Turning it off also erases the recorded paths. The marker goes first, so
+    /// that no hook adds one afterwards.
+    pub fn allow_transcripts(&self, project: &Project, allow: bool) -> Result<()> {
+        let marker = self.marker(TRANSCRIPTS, project);
+        if allow {
+            return Ok(mark(&marker)?);
+        }
+        unmark(&marker)?;
+        let Some(mut db) = self.existing(true)? else {
+            return Ok(());
+        };
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for sql in [
+            "UPDATE handoffs SET data=json_remove(data,'$.transcripts') WHERE project=?1",
+            "UPDATE session_links SET data=json_remove(data,'$.transcript') WHERE project=?1",
+        ] {
+            tx.execute(sql, [project.key()])?;
+        }
+        Ok(tx.commit()?)
     }
 
     /// Whether hooks capture here. An error means the journal could not say.
@@ -264,8 +310,11 @@ impl Store {
     }
 
     pub fn enroll(&self, project: &Project, enable: bool) -> Result<()> {
-        if !enable && !self.path.try_exists()? {
-            return Ok(());
+        if !enable {
+            unmark(&self.marker(TRANSCRIPTS, project))?;
+            if !self.path.try_exists()? {
+                return Ok(());
+            }
         }
         let identity = project.identity()?;
         let mut db = self.init()?;
@@ -287,6 +336,10 @@ impl Store {
                 "this path belongs to a different project in the journal, select a fresh --db"
             );
         }
+        if !enabled(&tx, project).unwrap_or(false) {
+            // A new enrollment is a new choice, even with an old marker about.
+            unmark(&self.marker(TRANSCRIPTS, project))?;
+        }
         let gap = self.gap(project);
         if !enable || gap || replaced {
             // Re-enrollment never revives an old automatic reference. The
@@ -299,10 +352,7 @@ impl Store {
                     params![key, identity, enable])?;
         tx.commit()?;
         if gap {
-            match fs::remove_file(self.gap_path(project)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => (),
-            }
+            unmark(&self.gap_path(project))?;
         }
         Ok(())
     }

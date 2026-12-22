@@ -19,12 +19,16 @@ export function stage(binary) {
   return { dir, remove: () => rmSync(dir, { recursive: true, force: true }) }
 }
 
+/// Whether this binary can note where the clients keep their session files.
+export const pointsAtTranscripts = bin =>
+  spawnSync(join(bin, 'brain'), ['install', '--help'], { encoding: 'utf8' }).stdout.includes('--transcripts')
+
 // Hook commands are quoted by the installer for a POSIX shell.
 const words = command => [...command.matchAll(/(?:'[^']*'|\\.|[^\s'\\])+/g)]
   .map(([word]) => word.replace(/'([^']*)'|\\(.)/g, (_, quoted, escaped) => quoted ?? escaped))
 
 export class Lab {
-  constructor(bin, checkout) {
+  constructor(bin, checkout, { transcripts = false } = {}) {
     this.root = realpathSync(mkdtempSync(join(tmpdir(), 'brain-eval-')))
     this.home = join(this.root, 'home')
     this.repo = join(this.root, checkout.name)
@@ -42,7 +46,7 @@ export class Lab {
     this.run('git', ['init', '-q', '-b', 'main'])
     this.run('git', ['add', '-A'])
     this.run('git', ['-c', 'user.name=Dev', '-c', 'user.email=dev@example.test', 'commit', '-qm', checkout.commit])
-    this.run(this.bin, ['install', '--claude', '--codex', '--pi', '--here'])
+    this.run(this.bin, ['install', '--claude', '--codex', '--pi', '--here', ...transcripts ? ['--transcripts'] : []])
   }
 
   write(files) {

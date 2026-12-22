@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { compare, report, summarize } from './grade.mjs'
-import { stage } from './lab.mjs'
+import { pointsAtTranscripts, stage } from './lab.mjs'
 import { receive, send } from './modes.mjs'
 import { DEFAULT_MODEL, anthropic, scripted } from './providers.mjs'
 
@@ -35,23 +35,27 @@ export function judgeWith(provider) {
   }
 }
 
-export async function evaluate({ binary, provider, scenarios, runs = 5, jobs = 1, limit = 12, control = false, keep = false, judge, progress = () => {} }) {
+export async function evaluate({ binary, provider, scenarios, runs = 5, jobs = 1, limit = 12, control = false, transcripts = false, keep = false, judge, progress = () => {} }) {
   const staged = stage(binary)
   try {
+    if (transcripts && !pointsAtTranscripts(staged.dir)) {
+      progress('This binary has no transcript pointers, running without them')
+      transcripts = false
+    }
     const results = scenarios.map(() => [])
     const queue = scenarios.flatMap((s, i) => control && s.mode === 'sender' ? [] : Array.from({ length: runs }, (_, k) => [s, i, k]))
     await Promise.all(Array.from({ length: jobs }, async () => {
       for (let item; (item = queue.shift());) {
         const [s, i, k] = item
         try {
-          results[i][k] = await (s.mode === 'sender' ? send : receive)(s, { bin: staged.dir, provider, limit, control, keep, judge })
+          results[i][k] = await (s.mode === 'sender' ? send : receive)(s, { bin: staged.dir, provider, limit, control, transcripts, keep, judge })
         } catch (error) { results[i][k] = { error: String(error.stack ?? error) } }
         progress(`${s.name} ${k + 1}/${runs}${results[i][k].error ? ' failed: ' + results[i][k].error.split('\n')[0] : ''}`)
       }
     }))
     return {
       brain: { version: execFileSync(join(staged.dir, 'brain'), ['--version'], { encoding: 'utf8' }).trim().replace('brain ', ''), sha256: hash(readFileSync(binary)) },
-      provider: provider.name, model: provider.model, effort: provider.effort, runs, limit, control,
+      provider: provider.name, model: provider.model, effort: provider.effort, runs, limit, control, transcripts,
       scenarios: scenarios.map((s, i) => ({ ...summarize(s, results[i]), digest: s.digest, results: results[i] })).filter(s => s.results.length),
     }
   } finally { staged.remove() }
@@ -69,6 +73,7 @@ const USAGE = `node eval/run.mjs [options]            BRAIN_BIN picks the binary
   --judge                         also grade with a model
   --judge-model ID                default is --model
   --control                       save nothing, to see what the checkout alone gives away
+  --transcripts                   let Brain point at the clients' session files, off as in Brain itself
   --out FILE                      default eval/results/<version>-<hash>-<model>.json
   --keep                          keep the temporary homes
   --list                          list the scenarios
@@ -78,7 +83,7 @@ async function main() {
   const { values: o, positionals } = parseArgs({ allowPositionals: true, options: {
     provider: { type: 'string', default: 'anthropic' }, model: { type: 'string' }, effort: { type: 'string' }, mode: { type: 'string' },
     scenario: { type: 'string', multiple: true }, runs: { type: 'string', default: '5' }, jobs: { type: 'string', default: '4' },
-    'max-calls': { type: 'string', default: '12' }, judge: { type: 'boolean' }, 'judge-model': { type: 'string' }, control: { type: 'boolean' },
+    'max-calls': { type: 'string', default: '12' }, judge: { type: 'boolean' }, 'judge-model': { type: 'string' }, control: { type: 'boolean' }, transcripts: { type: 'boolean' },
     out: { type: 'string' }, keep: { type: 'boolean' }, list: { type: 'boolean' }, compare: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } })
   if (o.help) return console.log(USAGE)
@@ -99,10 +104,10 @@ async function main() {
   const provider = o.provider === 'scripted' ? scripted() : anthropic({ model: o.model, effort: o.effort })
   const judge = o.judge && judgeWith(o['judge-model'] ? anthropic({ model: o['judge-model'], effort: o.effort }) : provider)
   const data = await evaluate({ binary, provider, scenarios, judge, runs: count('runs'), jobs: count('jobs'), limit: count('max-calls'),
-    control: !!o.control, keep: o.keep, progress: line => console.error(line) })
+    control: !!o.control, transcripts: !!o.transcripts, keep: o.keep, progress: line => console.error(line) })
   data.date = new Date().toISOString()
   if (judge) data.judge_model = o['judge-model'] ?? provider.model
-  const out = resolve(o.out ?? join(here, 'results', `${data.brain.version}-${data.brain.sha256.slice(0, 8)}-${data.model}${data.control ? '-control' : ''}.json`))
+  const out = resolve(o.out ?? join(here, 'results', `${data.brain.version}-${data.brain.sha256.slice(0, 8)}-${data.model}${data.control ? '-control' : ''}${data.transcripts ? '-transcripts' : ''}.json`))
   mkdirSync(dirname(out), { recursive: true })
   writeFileSync(out, JSON.stringify(data, null, 2) + '\n')
   console.log(report(data) + `\n\nWrote ${out}`)

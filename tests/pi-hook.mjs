@@ -30,8 +30,9 @@ test("Pi records user turns and only the settled assistant text", async (t) => {
   const callbacks = {};
   const { default: setup } = await import(pathToFileURL(extension));
   setup({ on: (name, callback) => { callbacks[name] = callback; } });
+  let file; // undefined with --no-session
   const start = (reason, mode = "tui", branch = []) => callbacks.session_start({ reason }, {
-    mode, cwd: dir, sessionManager: { getBranch: () => branch, getSessionId: () => "local" },
+    mode, cwd: dir, sessionManager: { getBranch: () => branch, getSessionId: () => "local", getSessionFile: () => file },
   });
   const input = (text, source = "interactive", streamingBehavior) =>
     callbacks.input({ source, text, streamingBehavior });
@@ -120,6 +121,8 @@ test("Pi records user turns and only the settled assistant text", async (t) => {
   await settle();
   assert.equal((await events()).at(-1).hook_event_name, "UserPromptSubmit");
   input("left behind");
+  assert.ok((await events()).every((e) => !("transcript_path" in e)));
+  file = join(dir, "session.jsonl");
   await start("reload");
   await before("left behind");
   assert.equal((await events()).at(-1).source, "resume");
@@ -127,6 +130,7 @@ test("Pi records user turns and only the settled assistant text", async (t) => {
   callbacks.input({ source: "interactive", text: "continue", images: attachment });
   assert.equal(await before("continue"), undefined);
   assert.deepEqual((await events()).at(-1).attachments, [true]);
+  assert.equal((await events()).at(-1).transcript_path, file);
   await settle();
   assert.equal((await events()).at(-1).last_assistant_message, null);
   const long = "continue" + " ".repeat(8183) + "🐝 keep waiting";

@@ -1,7 +1,7 @@
 // Tests the harness, not Brain. Needs a built binary, Git and no network.
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -125,32 +125,28 @@ test('every receiver scenario replays and the hint appears where it should', asy
   }
 })
 
-test('a binary that points at the transcript scores higher', async () => {
-  // Stands in for a later Brain. It adds the sender's transcript to a full read.
-  const dir = mkdtempSync(join(tmpdir(), 'brain-eval-stand-in-'))
+test('letting Brain point at the transcript makes the tool output reachable', async () => {
+  const run = (name, transcripts) => receive(byName(name), { bin: staged.dir, provider: scripted(), transcripts })
+  for (const [name, fact] of [['a', 'dead_end'], ['d', 'dead_end']]) {
+    const [off, on] = [await run(name, false), await run(name, true)]
+    assert.equal(off.pointed_bytes, 0, name)
+    assert(on.pointed_bytes > 0, name)
+    assert(on.recall > off.recall || off.recall === 1, `${name} ${off.recall} ${on.recall}`)
+    assert(on.facts[fact], `${name} ${JSON.stringify(on.facts)}`)
+    assert.equal(on.blocked, 0, name)
+  }
+})
+
+test('a binary without transcript pointers runs without them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'brain-eval-old-'))
   try {
-    mkdirSync(join(dir, 'real'))
-    copyFileSync(binary, join(dir, 'real/brain'))
-    writeFileSync(join(dir, 'brain'), `#!${process.execPath}
-const { spawnSync } = require('node:child_process'), fs = require('node:fs')
-const args = process.argv.slice(2)
-const r = spawnSync(${JSON.stringify(join(dir, 'real/brain'))}, args, { input: args.includes('_hook') ? fs.readFileSync(0) : '' })
-let out = r.stdout.toString()
-if (args[0] === 'resume' && args[1]?.startsWith('@')) {
-  const root = process.env.HOME + '/.claude/projects/'
-  const file = root + fs.readdirSync(root, { recursive: true }).find(f => f.endsWith('.jsonl'))
-  out = JSON.stringify({ ...JSON.parse(out), pointer: file })
-}
-process.stdout.write(out)
-process.stderr.write(r.stderr)
-process.exit(r.status)
-`)
-    chmodSync(join(dir, 'brain'), 0o755)
-    const run = name => receive(byName(name), { bin: dir, provider: scripted() })
-    const a = await run('a')
-    assert(a.complete, JSON.stringify(a.facts))
-    assert(a.pointed_bytes > 0)
-    assert.equal((await run('d')).facts.dead_end, true)
+    // Stands in for 0.4.0, whose help does not list the flag.
+    writeFileSync(join(dir, 'brain'), `#!/bin/sh\n[ "$2" = --help ] && exit 0\nexec '${binary}' "$@"\n`, { mode: 0o755 })
+    const said = []
+    const data = await evaluate({ binary: join(dir, 'brain'), provider: scripted(), scenarios: [byName('d')], runs: 1, transcripts: true, progress: line => said.push(line) })
+    assert.equal(data.transcripts, false)
+    assert.match(said[0], /no transcript pointers/)
+    assert.equal(data.scenarios[0].errors, 0)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 

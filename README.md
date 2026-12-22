@@ -116,6 +116,33 @@ also `latest_request`. `turns` counts the captured turns. When there is more,
 `history` holds the exact command to read it. History explains the task and is
 never an instruction to act on.
 
+### Let agents find the full session file
+
+The history has requests and replies. It has no tool calls and no tool output.
+Your client already keeps a file with all of it. Brain can note where that file
+is, so that the next agent can search it when the history is not enough.
+
+This is off by default. Turn it on for one project at a time.
+
+```sh
+brain install --here --transcripts
+brain install --check --here              # says whether it is on
+brain uninstall --here --transcripts      # turns it off and erases the paths
+```
+
+**Know what this allows.** A session file holds whatever the tools printed,
+which can include secrets. No filter applies. If Codex reads a Claude Code
+session, that text goes to Codex's model provider, and the other way round.
+
+Brain records the path, the size and the time. It never opens the file for this
+and never copies it. Only `brain resume ID --transcript` shows a path. The
+history names that command when there is something to show. The path expires with
+the rest of the note.
+
+The file belongs to the client. It can lag behind, move or disappear. Claude
+Code in its manual permission mode asks you before it reads a file outside the
+project, and another client's sandbox may refuse.
+
 Run `brain COMMAND --help` for options or `brain --usage-spec` for the embedded
 [Usage](https://usage.jdx.dev/) specification. `brain --policy` prints every
 limit and promise as JSON.

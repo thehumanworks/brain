@@ -241,7 +241,13 @@ impl Candidate {
         all.into_iter().map(|(_, entry)| entry).collect()
     }
 
-    fn automatic(&self, store: &Store, turn: &str) -> Result<Value> {
+    /// Some client's session file is on record and the project still allows it.
+    pub fn pointed(&self, store: &Store, p: &Project) -> bool {
+        let note = self.note.as_ref();
+        note.is_some_and(|n| !n.transcripts.is_empty()) && store.transcripts(p)
+    }
+
+    fn automatic(&self, store: &Store, p: &Project, turn: &str) -> Result<Value> {
         let mut out = self.detail(false)?;
         out["turn"] = json!(turn);
         // No raw file lists, opaque session IDs or historical commands are needed
@@ -261,7 +267,8 @@ impl Candidate {
         }
         let history = command(store, &["resume", &self.handle, "--timeline", "--json"]);
         let earlier = self.note.as_ref().is_some_and(|n| n.turns() > 1)
-            || self.saved.as_ref().is_some_and(|c| c.revision > 1);
+            || self.saved.as_ref().is_some_and(|c| c.revision > 1)
+            || self.pointed(store, p);
         compact(out, earlier, history)
     }
 }
@@ -313,12 +320,13 @@ pub(super) fn stamp(entries: &[Candidate]) -> Result<String> {
 
 pub(super) fn response(
     store: &Store,
+    p: &Project,
     entries: &[Candidate],
     token: &str,
     now: i64,
 ) -> Result<Value> {
     if let [one] = entries {
-        return one.automatic(store, token);
+        return one.automatic(store, p, token);
     }
     ensure!(!entries.is_empty(), "empty selection");
     let mut menu = json!({"kind":"choose","count":entries.len(),"options":[]});

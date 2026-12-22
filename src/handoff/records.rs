@@ -1,6 +1,6 @@
 //! Small, replaceable notes. SQLite indexes the lookup keys. Everything else is
 //! typed JSON so an event updates one complete snapshot, never half a turn.
-use super::gate::Excerpt;
+use super::{gate::Excerpt, transcript::Pointer};
 use crate::{
     policy::{CLEANUP_BATCH, LOG_LIMIT, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME},
     project::Project,
@@ -65,6 +65,9 @@ pub(super) struct Note {
     /// Older turns removed to stay within the limit.
     #[serde(default)]
     pub dropped: usize,
+    /// One for each session, the latest last. Empty unless the project opted in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcripts: Vec<Pointer>,
 }
 
 impl Note {
@@ -74,6 +77,11 @@ impl Note {
         self.answer = None;
         self.log.clear();
         self.dropped = 0;
+        self.transcripts.clear();
+    }
+
+    pub fn live(&self, now: i64) -> bool {
+        (0..NOTE_LIFETIME).contains(&now.saturating_sub(self.updated))
     }
 
     /// Record how a turn ended. A reply answers the last request only if the same
@@ -174,7 +182,7 @@ impl Note {
 
 fn parse(handle: &str, data: &str, now: i64) -> Result<Option<Note>> {
     let mut note: Note = serde_json::from_str(data)?;
-    if !(0..NOTE_LIFETIME).contains(&(now.saturating_sub(note.updated))) {
+    if !note.live(now) {
         if handle.starts_with('@') {
             return Ok(None);
         }
@@ -295,6 +303,9 @@ pub(super) struct Session {
     pub ambiguous: bool,
     pub native_id: Option<String>,
     pub recent: Vec<String>,
+    /// Kept here until the session has a task to put it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<Pointer>,
 }
 
 impl Session {

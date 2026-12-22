@@ -92,8 +92,8 @@ function measured(lab, shell, usage, hint) {
   }
 }
 
-export async function receive(scenario, { bin, provider, limit = 12, control = false, keep = false, judge }) {
-  const lab = new Lab(bin, scenario.checkout)
+export async function receive(scenario, { bin, provider, limit = 12, control = false, transcripts = false, keep = false, judge }) {
+  const lab = new Lab(bin, scenario.checkout, { transcripts })
   try {
     if (!control) for (const session of scenario.sender) lab.replay(session)
     const { harness, prompt } = scenario.receiver
@@ -129,8 +129,8 @@ export async function receive(scenario, { bin, provider, limit = 12, control = f
   } finally { if (!keep) lab.remove(); else console.error('Kept ' + lab.root) }
 }
 
-export async function send(scenario, { bin, provider, limit = 12, keep = false, judge }) {
-  const lab = new Lab(bin, scenario.checkout)
+export async function send(scenario, { bin, provider, limit = 12, transcripts = false, keep = false, judge }) {
+  const lab = new Lab(bin, scenario.checkout, { transcripts })
   try {
     const session = scenario.sender[0], { harness } = session
     const messages = [], usage = { input: 0, output: 0 }

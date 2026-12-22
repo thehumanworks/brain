@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { networkInterfaces } from 'node:os'
 import { dirname } from 'node:path'
@@ -52,7 +52,9 @@ async function pair(from, to, crash = false) {
   copyFileSync(binary, home + '/brain')
   run('git', 'init', '-q')
   run('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '--allow-empty', '-qm', 'start')
-  brain('install', '--claude', '--codex', '--pi', '--here')
+  // Once per source client, let Brain record where the client keeps its session.
+  const pointed = !testedBatch.has(from)
+  brain('install', '--claude', '--codex', '--pi', '--here', ...pointed ? ['--transcripts'] : [])
 
   let agent, failure, opened, command, awaitingCorrection
   const server = createServer(async (req, res) => {
@@ -191,6 +193,16 @@ trust_level = "trusted"
   }
   try {
     await turn(from, request, answer)
+    if (pointed) {
+      const [{ task }] = JSON.parse(brain('resume', '--json'))
+      const [file, ...others] = JSON.parse(brain('resume', task, '--transcript', '--json')).transcripts
+      assert.equal(others.length, 0)
+      assert.equal(file.client, from)
+      assert(file.path.startsWith(home + '/') && existsSync(file.path), file.path)
+      assert(file.exists && file.size > 0 && file.size >= file.recorded_size, JSON.stringify(file))
+      assert(readFileSync(file.path, 'utf8').includes(request), 'not the session of this request')
+      console.log(`PASS ${from}  session file is where Brain says`)
+    }
     // Run batch mode only after trusting this client's hooks interactively.
     if (!testedBatch.has(from)) {
       const before = brain('resume', '--json')

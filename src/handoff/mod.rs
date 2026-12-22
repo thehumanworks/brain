@@ -4,11 +4,12 @@
 mod events;
 mod gate;
 mod records;
+mod transcript;
 mod view;
 
 use crate::{
     journal::{self, Checkpoint, Save},
-    policy::{COMPLETED_NAMES, COMPLETED_WINDOW, OFFER_LIFETIME},
+    policy::{COMPLETED_NAMES, COMPLETED_WINDOW, OFFER_LIFETIME, TRANSCRIPT_NOTE},
     project::Project,
     store::{self, Store, digest, now},
 };
@@ -86,7 +87,34 @@ pub fn timeline(store: &Store, p: &Project, handle: &str) -> Result<Value> {
     let mut out = found.detail(store.gap(p))?;
     out["timeline"] = json!(found.timeline(&revisions));
     out["dropped"] = json!(found.note.as_ref().map_or(0, |n| n.dropped));
+    if found.pointed(store, p)
+        && let Some(command) = view::command(store, &["resume", handle, "--transcript", "--json"])
+    {
+        out["transcript"] = json!(command);
+    }
     Ok(out)
+}
+
+/// The only read that shows where the clients keep their own session files.
+pub fn transcripts(store: &Store, p: &Project, handle: &str) -> Result<Value> {
+    ensure!(
+        store.transcripts(p),
+        "transcript pointers are off in this project. They are the user's choice, see 'brain install --help'"
+    );
+    let db = store
+        .existing(false)?
+        .context("no handovers in this project")?;
+    let tx = db.unchecked_transaction()?;
+    store::check_identity(&tx, p)?;
+    let found =
+        Candidate::read(&tx, p, handle, now())?.context("no matching handover in this project")?;
+    drop(tx);
+    let note = found.note.iter();
+    let shown: Vec<_> = note
+        .flat_map(|n| &n.transcripts)
+        .map(|t| t.show())
+        .collect();
+    Ok(json!({"task":handle,"kind":"transcript","about":TRANSCRIPT_NOTE,"transcripts":shown}))
 }
 
 pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>> {
@@ -332,11 +360,15 @@ fn open_with(
         s.bind(&entry.handle, n);
         let token = store::nonce()?;
         s.turn = Some(token.clone());
+        if store.transcripts(p) {
+            // The session may be killed before its next event.
+            s.point(&tx, p, time)?;
+        }
         token
     } else {
         String::new()
     };
-    let result = view::response(store, &pending.entries, &token, time)?;
+    let result = view::response(store, p, &pending.entries, &token, time)?;
     s.put(&tx, p, &checked.source, time)?;
     tx.commit()?;
     Ok(Some(result))

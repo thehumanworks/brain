@@ -18,6 +18,8 @@ Reinstall the integrations after moving the binary.
 | Also opt this project into capture | `brain install --claude --pi --here` |
 | Enroll another project without changing adapters | `brain install --here` |
 | Inspect installation and project enrollment | `brain install --check --claude --pi --here` |
+| Also let agents find this project's [session files](../README.md#let-agents-find-the-full-session-file) | `brain install --here --transcripts` |
+| Stop that and erase the recorded paths, but keep capture | `brain uninstall --here --transcripts` |
 | Revoke capture and discard this project's automatic notes | `brain uninstall --here` |
 | Remove all three clients' managed entries | `brain uninstall --claude --codex --pi` |
 
@@ -57,7 +59,13 @@ brain resume --json
 An explicit path is pinned in newly installed adapters. Existing custom pins
 are retained when no override is supplied. Use the same base path for the
 CLI, enrollment and all participating clients. Never put credentials in file
-names. To suspend capture in a process, set `BRAIN_NO_CAPTURE=1` before
+names.
+
+Two kinds of empty file can appear beside the journal. `.tasks.gap-…` marks a
+missed event. `.tasks.transcripts-…` marks a project that may record where the
+clients keep their session files. Use the commands above to change either.
+
+To suspend capture in a process, set `BRAIN_NO_CAPTURE=1` before
 starting that client. A session outside capture cannot invalidate older notes.
 
 ## Codex access

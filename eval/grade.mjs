@@ -36,7 +36,7 @@ const table = (head, rows) => [head, head.map((_, i) => i ? '--:' : '---'), ...r
 const wants = (value, want) => pct(value) + (want === undefined ? '' : ` (want ${want ? 'yes' : 'no'})`)
 
 export function report(data) {
-  const out = [`Brain ${data.brain.version} (${data.brain.sha256.slice(0, 12)}) · ${data.provider} ${data.model} · ${data.runs} runs per scenario${data.control ? ' · control, nothing was saved' : ''}`]
+  const out = [`Brain ${data.brain.version} (${data.brain.sha256.slice(0, 12)}) · ${data.provider} ${data.model} · ${data.runs} runs per scenario${data.control ? ' · control, nothing was saved' : ''}${data.transcripts ? ' · transcript pointers on' : ''}`]
   const receivers = data.scenarios.filter(s => s.mode === 'receiver'), senders = data.scenarios.filter(s => s.mode === 'sender')
   const judged = data.scenarios.some(s => s.judge_recall != null)
   const errors = s => s.errors ? ` (${s.errors} failed)` : ''
@@ -61,6 +61,8 @@ export function report(data) {
 export function compare(a, b) {
   const out = [`A: Brain ${a.brain.version} (${a.brain.sha256.slice(0, 12)}), ${a.provider} ${a.model}, ${a.runs} runs`, `B: Brain ${b.brain.version} (${b.brain.sha256.slice(0, 12)}), ${b.provider} ${b.model}, ${b.runs} runs`]
   for (const key of ['provider', 'model', 'effort', 'limit', 'control']) if (a[key] !== b[key]) out.push(`Warning: ${key} differs (${a[key]} and ${b[key]}). The change may not come from Brain.`)
+  // Result files from before the option have no such field.
+  if (!!a.transcripts !== !!b.transcripts) out.push(`Transcript pointers are on in ${a.transcripts ? 'A' : 'B'} only.`)
   const pair = (x, y, show) => `${show(x)} → ${show(y)}` + (x == null || y == null || x === y ? '' : show === pct ? ` (${y > x ? '+' : ''}${Math.round((y - x) * 100)})` : ` (${y > x ? '+' : ''}${num(y - x)})`)
   const rows = [], facts = []
   for (const s of a.scenarios) {

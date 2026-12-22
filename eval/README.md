@@ -47,6 +47,19 @@ Brain names and repeats all it has read. Its recall says whether a fact was
 in reach. It says nothing about what a model would do. `scripts/check` runs
 the self-test, which checks the harness and works offline.
 
+### With the client's session file
+
+A project can let Brain say where the clients keep their session files. That is
+off by default, here as in Brain. Add `--transcripts` to turn it on for a run. The
+harness writes the sender's file in the client's format, without Claude Code's
+delay. A binary that lacks the feature runs without it and says so.
+
+```sh
+node eval/run.mjs --scenario d-killed-in-tool-call --out off.json
+node eval/run.mjs --scenario d-killed-in-tool-call --transcripts --out on.json
+node eval/run.mjs --compare off.json on.json
+```
+
 ### Cost
 
 A receiver run takes three to six requests. Expect very roughly 10,000 to
