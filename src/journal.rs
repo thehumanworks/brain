@@ -222,12 +222,38 @@ pub fn verify(saved: &mut Checkpoint, project: &Project) {
         (current.is_some() || saved.head.is_some()).then_some(current != saved.head);
 }
 
+/// File and commit evidence for one save.
+pub struct Observed {
+    hashes: Map<String, Value>,
+    head: Option<String>,
+}
+
+/// Hash files and ask Git before taking the write lock. Every project shares the
+/// journal, so slow reads under that lock would make other sessions' hooks fail.
+/// Inherited paths come from the immutable revision that `save` requires.
+pub fn observe(db: &Connection, project: &Project, edit: &Save) -> Result<Observed> {
+    ensure!(
+        Project::discover(&project.cwd)? == *project,
+        "project boundary changed"
+    );
+    let inherited = if edit.files.is_none() && edit.expect > 0 {
+        read(db, project, &edit.task, Some(edit.expect))?.map_or_else(Vec::new, |old| old.files)
+    } else {
+        Vec::new()
+    };
+    Ok(Observed {
+        hashes: files::capture(project, edit.files.as_deref(), inherited)?,
+        head: project.head(),
+    })
+}
+
 /// Append under the caller's BEGIN IMMEDIATE, so linked turn checks and the
 /// revision guard are committed or rolled back as a unit.
 pub fn save(
     tx: &Transaction<'_>,
     project: &Project,
     edit: &Save,
+    seen: Observed,
     now_ms: i64,
 ) -> Result<Checkpoint> {
     let Save {
@@ -276,7 +302,7 @@ pub fn save(
         "{task} is at revision {current}, expected {expect}. Read `brain resume {task}` before retrying."
     );
     let revision = current.checked_add(1).context("revision limit reached")?;
-    let (goal, inherited) = if let Some(old) = previous {
+    let goal = if let Some(old) = previous {
         ensure!(
             old.status != "done",
             "{task} is complete. Use a new task id."
@@ -285,16 +311,10 @@ pub fn save(
             goal.is_none_or(|g| g == old.goal),
             "goal changed. Use a new task id for a different goal."
         );
-        (old.goal, old.files)
+        old.goal
     } else {
-        (goal.context("create with --goal")?, Vec::new())
+        goal.context("create with --goal")?
     };
-    ensure!(
-        Project::discover(&project.cwd)? == *project,
-        "project boundary changed"
-    );
-    let hashes = files::capture(project, edit.files.as_deref(), inherited)?;
-    let head = project.head();
     let mut insert = tx.prepare(
         "INSERT INTO revisions
             (project, task, revision, status, goal, progress, next_step, evidence, source, recorded_at, head, files)
@@ -311,8 +331,8 @@ pub fn save(
         evidence,
         source,
         now_ms,
-        head,
-        serde_json::to_string(&hashes)?
+        seen.head,
+        serde_json::to_string(&seen.hashes)?
     ])?;
     record(rows.next()?.context("missing inserted checkpoint")?)
 }

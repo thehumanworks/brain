@@ -18,10 +18,13 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::LazyLock,
+    time::{Duration, Instant},
 };
 
 const EVENT_LIMIT: u64 = 1024 * 1024;
 const TEXT_LIMIT: usize = 1024;
+/// Pi stops waiting for a hook after 500 ms, the other clients after a second.
+const LOCK_BUDGET: Duration = Duration::from_millis(350);
 
 pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
     let mut buf = Vec::new();
@@ -29,10 +32,8 @@ pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
     if buf.len() > EVENT_LIMIT as usize {
         // An over-budget input cannot safely supply its own cwd. Use only the
         // actual process directory when it belongs to an enrolled project.
-        if let Ok(p) = Project::discover(Path::new("."))
-            && store.check(&p).is_ok()
-        {
-            store.mark_gap(&p);
+        if let Ok(p) = Project::discover(Path::new(".")) {
+            missed(store, &p);
         }
         return None;
     }
@@ -57,12 +58,19 @@ pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
             if matches!(
                 name,
                 "UserPromptSubmit" | "Stop" | "StopFailure" | "Interrupt"
-            ) && store.path.is_file()
-            {
-                store.mark_gap(&p);
+            ) {
+                missed(store, &p);
             }
             neutral
         }
+    }
+}
+
+/// Unenrolled projects have nothing to miss. A marker there would only
+/// discredit their manual checkpoints. If the journal cannot say, mark it.
+pub(super) fn missed(store: &Store, p: &Project) {
+    if store.enrolled(p).unwrap_or_else(|_| store.path.is_file()) {
+        store.mark_gap(p);
     }
 }
 
@@ -118,7 +126,8 @@ fn capture(
     name: &str,
     data: &Value,
 ) -> Result<Option<String>> {
-    let Some(mut db) = store.existing(true)? else {
+    let started = Instant::now();
+    let Some(mut db) = store.existing_within(true, store::HOOK_WAIT)? else {
         return Ok(None);
     };
     if !store::enabled(&db, p)? || store.gap(p) {
@@ -132,6 +141,9 @@ fn capture(
     } else {
         None
     };
+    // Giving up here pauses capture, so use what is left of the time budget.
+    let left = LOCK_BUDGET.saturating_sub(started.elapsed());
+    db.busy_timeout(left.max(Duration::from_millis(50)))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !store::enabled(&tx, p)? || store.gap(p) {
         return Ok(None);

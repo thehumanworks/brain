@@ -16,8 +16,9 @@ fn edit(task: &str) -> Save {
 }
 
 fn append(db: &mut Connection, project: &Project, edit: &Save) -> Result<Checkpoint> {
+    let seen = observe(db, project, edit)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let row = save(&tx, project, edit, 2000)?;
+    let row = save(&tx, project, edit, seen, 2000)?;
     tx.commit()?;
     Ok(row)
 }
@@ -294,8 +295,9 @@ fn exact_ids_text_bounds_and_immutable_goals() -> Result<()> {
         progress: "界".repeat(400),
         ..update
     };
+    let seen = observe(&db, &project, &max)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    assert_eq!(save(&tx, &project, &max, 2001)?.revision, 2);
+    assert_eq!(save(&tx, &project, &max, seen, 2001)?.revision, 2);
     tx.rollback()?;
     assert_eq!(read(&db, &project, &max.task, None)?.unwrap().revision, 1);
     Ok(())

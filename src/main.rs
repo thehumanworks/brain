@@ -138,6 +138,11 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
         usize::from(task.is_some()) + usize::from(open.is_some()) + usize::from(current) <= 1,
         "choose a task, --current or --open"
     );
+    if store.paused(p) {
+        eprintln!(
+            "Automatic capture is paused here because a hook missed an event. Check the last session, then run 'brain install --here'."
+        );
+    }
     let entry = if let Some(reference) = open {
         handoff::open(store, p, reference, source().as_deref())
             .map_err(|err| {
@@ -275,7 +280,9 @@ fn explain(reason: &str) -> &str {
         "unconfirmed_turn" => "The answer could not be matched to a user turn.",
         "incomplete_capture" => "Some context is missing or was deliberately omitted.",
         "concurrent_work" => "Two sessions diverged. Review both handovers.",
-        "missed_event" => "A hook failed to record work. Check the source session.",
+        "missed_event" => {
+            "A hook failed to record work. Check the source session, then run brain install --here."
+        }
         "open_full_record" => "Read the full handover by task ID.",
         _ => reason,
     }

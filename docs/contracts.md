@@ -110,9 +110,11 @@ SQLite is local plaintext. The journal is private by default on Unix.
 
 ## Failure boundaries
 
-Git and SQLite waits are bounded on the hook path. The hook returns no context on
+Files are hashed before the journal is locked, so a large checkpoint does not
+hold up other sessions. Git and SQLite waits are bounded on the hook path. The hook returns no context on
 ordinary lookup failures. A detected failed capture attempts to write a text-free
-gap marker beside the journal. Review the source and use `brain install --here`
+gap marker beside the journal. Capture then pauses in that project, and
+`brain resume` says so. Review the source and use `brain install --here`
 to discard automatic state and clear that marker. An event that never reached
 Brain, an unrecognizable payload or a completely unwritable disk may leave no
 marker. In such cases, recheck the source directly.

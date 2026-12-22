@@ -38,6 +38,10 @@ CREATE TABLE session_links (
 CREATE INDEX session_expiry ON session_links(updated);
 PRAGMA user_version=1;";
 
+/// How long a command waits for another writer. Hooks have a smaller budget.
+const COMMAND_WAIT: u64 = 2000;
+pub const HOOK_WAIT: u64 = 100;
+
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -135,10 +139,14 @@ impl Store {
 
     /// Existing sessions, read-only commands and hooks never perform migrations.
     pub fn existing(&self, writable: bool) -> Result<Option<Connection>> {
+        self.existing_within(writable, COMMAND_WAIT)
+    }
+
+    pub fn existing_within(&self, writable: bool, wait_ms: u64) -> Result<Option<Connection>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let db = self.connection(writable, 50)?;
+        let db = self.connection(writable, wait_ms)?;
         let version = schema_version(&db)?;
         if version == 0 && (writable || !has_revisions(&db)?) {
             return Ok(None);
@@ -162,7 +170,7 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => (),
             Err(e) => return Err(e.into()),
         }
-        let mut db = self.connection(true, 2000)?;
+        let mut db = self.connection(true, COMMAND_WAIT)?;
         if schema_version(&db)? == 0 {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if schema_version(&tx)? == 0 {
@@ -180,7 +188,7 @@ impl Store {
                     // A second read connection can snapshot the old file while
                     // BEGIN IMMEDIATE excludes every other writer.
                     let copy = tempfile::NamedTempFile::new_in(parent)?;
-                    self.connection(false, 2000)?.backup(
+                    self.connection(false, COMMAND_WAIT)?.backup(
                         "main",
                         copy.path(),
                         rusqlite::backup::NO_PROGRESS,
@@ -225,6 +233,19 @@ impl Store {
     }
     pub fn gap(&self, project: &Project) -> bool {
         self.gap_path(project).try_exists().unwrap_or(true)
+    }
+
+    /// Whether hooks capture here. An error means the journal could not say.
+    pub fn enrolled(&self, project: &Project) -> Result<bool> {
+        match self.existing_within(false, HOOK_WAIT)? {
+            Some(db) => enabled(&db, project),
+            None => Ok(false),
+        }
+    }
+
+    /// Capture stops after a missed event until the user enrolls again.
+    pub fn paused(&self, project: &Project) -> bool {
+        self.gap(project) && self.enrolled(project).unwrap_or(false)
     }
 
     pub fn check(&self, project: &Project) -> Result<()> {

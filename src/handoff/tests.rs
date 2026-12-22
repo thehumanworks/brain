@@ -557,3 +557,39 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        progress: "Two checks passed".into(),
+        next_step: Some("Roll out".into()),
+        ..Save::default()
+    };
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    // Files are already hashed here. The write lock must still be free.
+    let late = checkpoint_with(&f.store, &f.p, edit, turn.as_deref(), || {
+        f.submit(2, "Do not ship");
+        f.store.check(&f.p)
+    });
+    assert!(late.is_err(), "the correction must win");
+    let after = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(after["latest_request"], "Do not ship");
+    assert!(after["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn a_missed_event_pauses_only_enrolled_projects() -> Result<()> {
+    for enrolled in [true, false] {
+        let f = Fixture::new(false);
+        f.store.enroll(&f.p, enrolled)?;
+        events::missed(&f.store, &f.p);
+        assert_eq!(f.store.gap(&f.p), enrolled);
+        assert_eq!(f.store.paused(&f.p), enrolled);
+    }
+    Ok(())
+}

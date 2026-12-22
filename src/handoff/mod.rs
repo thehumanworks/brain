@@ -34,11 +34,13 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
     let db = store
         .existing(false)?
         .context("no handovers in this project")?;
+    // Even a read lock blocks commits. Release it before checking files.
     let tx = db.unchecked_transaction()?;
     store::check_identity(&tx, p)?;
     if let Some(rev) = revision {
         let mut c = journal::read(&tx, p, handle, Some(rev))?
             .context("no matching revision in this project")?;
+        drop(tx);
         journal::verify(&mut c, p);
         let mut out = serde_json::to_value(c)?;
         out["kind"] = json!("historical");
@@ -46,6 +48,7 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
     }
     let mut found =
         Candidate::read(&tx, p, handle, now())?.context("no matching handover in this project")?;
+    drop(tx);
     found.verify(p);
     found.detail(store.gap(p))
 }
@@ -71,6 +74,7 @@ pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>
     if entry.note.as_ref().map(|n| &n.version) != Some(&link.version) {
         return Ok(None);
     }
+    drop(tx);
     entry.verify(p);
     let mut out = entry.detail(false)?;
     out["turn"] = json!(turn);
@@ -82,10 +86,22 @@ pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>
 pub fn checkpoint(
     store: &Store,
     p: &Project,
-    mut edit: Save,
+    edit: Save,
     turn: Option<&str>,
 ) -> Result<Checkpoint> {
+    checkpoint_with(store, p, edit, turn, || Ok(()))
+}
+
+fn checkpoint_with(
+    store: &Store,
+    p: &Project,
+    mut edit: Save,
+    turn: Option<&str>,
+    between: impl FnOnce() -> Result<()>,
+) -> Result<Checkpoint> {
     let mut db = store.init()?;
+    let seen = journal::observe(&db, p, &edit)?;
+    between()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let time = now();
     store::remember_identity(&tx, p)?;
@@ -153,7 +169,7 @@ pub fn checkpoint(
             "a request is unresolved, review it and close with its current --turn token"
         );
     }
-    let saved = journal::save(&tx, p, &edit, time)?;
+    let saved = journal::save(&tx, p, &edit, seen, time)?;
     if saved.status == "done" {
         // Completed tasks are terminal and cannot absorb future work.
         Session::clear_task(&tx, p, &edit.task)?;
