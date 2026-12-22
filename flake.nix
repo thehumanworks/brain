@@ -72,6 +72,7 @@
             export HOME="$TMPDIR/home"
             mkdir -p "$HOME"
             brain --help
+            test "$(brain --version)" = "brain ${brain.version}"
             brain index
             brain stats
             test "$(brain list --json)" = "[]"

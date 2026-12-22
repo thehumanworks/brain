@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> None:
         prog="brain",
         description="Hand off tasks and recall local work across Claude Code, Codex and Pi.",
     )
+    parser.add_argument("--version", action="store_true", help="print the installed Brain version")
     parser.add_argument("--db", type=Path, help="index file (default: $BRAIN_DB or "
                         "~/.local/share/brain/index.db)")
     sub = parser.add_subparsers(dest="command")
@@ -35,6 +36,8 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("self-update", help="update this installation and migrate local history")
     p.add_argument("--check", action="store_true", help="report available updates without applying them")
     p.add_argument("--local", action="store_true", help="use the installed program without network access")
+    p.add_argument("--flake", type=Path, metavar="DIR",
+                   help="update Brain’s input in a local configuration’s flake.lock without switching")
     p.add_argument("--finish", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_update)
 
@@ -134,6 +137,14 @@ def main(argv: list[str] | None = None) -> None:
     p.set_defaults(func=lambda args: install.run(args, "uninstall"))
 
     args = parser.parse_args(argv)
+    if args.version:
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            print("brain", version("brain"))
+        except PackageNotFoundError:
+            print("brain (uninstalled source)")
+        return
     if args.func is cmd_tui and not (sys.stdin.isatty() and sys.stdout.isatty()):
         parser.error("interactive browsing requires a terminal; use search/list/show with --json for headless use")
     try:

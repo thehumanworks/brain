@@ -80,6 +80,8 @@ def describe(plan: Plan) -> None:
         print(f"Brain ({app.owner}) is current at {app.revision[:8]}")
     else:
         print(f"Software unchanged ({app.owner})")
+        if app.owner in ("Nix configuration", "external Nix configuration"):
+            print("For a flake input, run `brain self-update --flake .` in your configuration directory.")
     if plan.migrate:
         print(f"Index {plan.version} → {INDEX_FORMAT} · automatic backup and one scan of available transcripts")
     elif plan.version is None:
@@ -160,6 +162,11 @@ def apply(plan: Plan) -> None:
 
 
 def run(args) -> None:
+    if args.flake is not None:
+        if args.db or args.local or args.finish:
+            raise BrainError("--flake only updates a local lock file. It can be combined with --check.")
+        package.update_flake(args.flake, check=args.check)
+        return
     if args.finish:
         if not args.db or args.check or args.local:
             raise BrainError("Invalid update continuation")

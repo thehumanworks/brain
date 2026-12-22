@@ -29,7 +29,8 @@ follow its [setup guide](docs/setup.md#background-indexing-with-home-manager).
 **Already installed?** Run `brain self-update` or accept the update offered in
 the terminal browser. Use `--check` for a preview or `--local` to stay offline.
 Brain updates unpinned uv and Nix profile installs from the official main branch.
-Pinned and declarative packages keep their own update policy.
+For Home Manager, run `brain self-update --flake .` in the configuration directory,
+then activate as usual. Pinned inputs stay pinned. `brain --version` shows the active version.
 
 ## Pick up a task
 
