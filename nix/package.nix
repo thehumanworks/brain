@@ -1,7 +1,5 @@
 {
   lib,
-  git,
-  nodejs,
   python314Packages,
 }:
 let
@@ -18,24 +16,25 @@ python314Packages.buildPythonApplication {
       ../pyproject.toml
       ../README.md
       ../src
-      ../tests
     ];
   };
 
   build-system = [ python314Packages.hatchling ];
   dependencies = [ python314Packages.prompt-toolkit ];
 
-  doCheck = true;
-  nativeCheckInputs = [
-    git
-    nodejs
-    python314Packages.hypothesis
-    python314Packages.z3-solver
-  ];
-  checkPhase = ''
-    runHook preCheck
-    PYTHONPATH="src:$PYTHONPATH" python -m unittest discover -s tests -v
-    runHook postCheck
+  # Home Manager builds need a working installed CLI, without a terminal
+  # or the development tools used by the full flake check.
+  installCheckPhase = ''
+    runHook preInstallCheck
+    export HOME="$TMPDIR/home"
+    mkdir -p "$HOME"
+    brain="$out/bin/brain"
+    test "$("$brain" --version)" = "brain ${project.version}"
+    "$brain" index
+    "$brain" stats
+    test "$("$brain" list --json)" = "[]"
+    test "$("$brain" search smoke-test --json)" = "[]"
+    runHook postInstallCheck
   '';
 
   # The Pi extension as `brain install --pi` writes it, for a Home Manager `home.file` to link.

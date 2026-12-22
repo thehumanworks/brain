@@ -151,8 +151,10 @@ See [maintenance and recovery](docs/history.md#index-maintenance).
 
 ## Development
 
-Run `nix develop` for the pinned environment. Use `nix fmt` and `nix flake check`
-to verify the package, CLI and Home Manager module. Nix needs new files tracked by Git.
+Run `nix develop` for the pinned environment. Package builds verify imports and
+exercise the installed CLI against a temporary index. Run `nix flake check` for
+the full test suite, including terminal interaction, handoffs and Home Manager.
+Use `nix fmt` to format Nix files. Nix needs new files tracked by Git.
 It builds checks for the current architecture. Use a matching builder to test another.
 The flake pins nixpkgs and Home Manager. To update deliberately run
 `nix flake update nixpkgs home-manager` and repeat the checks.
