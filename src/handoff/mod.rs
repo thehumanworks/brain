@@ -30,6 +30,22 @@ pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// Tasks completed in the last week. A list leaves them out, which can look
+/// like a lost checkpoint.
+pub fn completed(store: &Store, p: &Project) -> Result<Vec<String>> {
+    let Some(db) = store.existing(false)? else {
+        return Ok(Vec::new());
+    };
+    store::check_identity(&db, p)?;
+    let since = now() - 7 * records::DAY;
+    Ok(journal::list(&db, p)?
+        .into_iter()
+        .filter(|c| c.status == "done" && c.recorded_at > since)
+        .take(3)
+        .map(|c| c.task)
+        .collect())
+}
+
 pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> Result<Value> {
     let db = store
         .existing(false)?

@@ -26,7 +26,7 @@ const TEXT_LIMIT: usize = 1024;
 /// Pi stops waiting for a hook after 500 ms, the other clients after a second.
 const LOCK_BUDGET: Duration = Duration::from_millis(350);
 /// Codex lists skills without the description that says when to use them.
-pub(super) const REMINDER: &str = "Brain saves each request and reply automatically. Before you finish with work that is incomplete, blocked or unverified, or when asked to hand off, use the brain-checkpoint skill.";
+pub(super) const REMINDER: &str = "Brain saves each request and reply. Before finishing with incomplete, blocked or unverified work, or to hand off, use the brain-checkpoint skill. Keep the task open if anything remains.";
 
 pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
     let mut buf = Vec::new();

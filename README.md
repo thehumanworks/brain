@@ -64,7 +64,7 @@ If a lookup is missed, inspect `brain resume` directly.
 | Command | Purpose |
 | --- | --- |
 | `brain` or `brain resume` | List the project's open tasks and recent recovery notes. |
-| `brain checkpoint ID` | Save a milestone, blocker or verified completion. |
+| `brain checkpoint ID` | Save a milestone, blocker or verified completion. A completed task leaves the list. |
 | `brain install` | Set up detected clients. Use `--here` for project enrollment. |
 | `brain uninstall` | Remove owned integrations. Use `--here` to disable a project's capture. |
 

@@ -50,7 +50,7 @@ fork and compaction do not trigger an implicit lookup. A later explicit
 
 The first captured prompt of a session also adds one fixed sentence asking the
 agent to use the `brain-checkpoint` skill before it leaves unfinished, blocked or
-unverified work. Codex lists skills without their descriptions, so the skill alone
+unverified work, and to keep the task open if anything remains. Codex lists skills without their descriptions, so the skill alone
 does not say when it applies. The sentence is repeated after a clear or a reported
 compaction. It shares the 512-byte limit. If a lookup leaves no room, or the prompt
 is long or has attachments, it waits for a later prompt. It is a request to the
@@ -109,7 +109,8 @@ SQLite is local plaintext. The journal is private by default on Unix.
   request. An unlinked completion cannot discard an unresolved correction.
 - An active or blocked task needs a next step or unblock condition. Completion
   needs evidence and no next step. Only an explicit save can mark work done.
-  Completion is terminal. A revision check protects a record, never the files.
+  Completion is terminal and takes the task off the list. `brain resume` names
+  tasks completed in the last week on stderr, and `brain resume ID` still reads them. A revision check protects a record, never the files.
 - A checkpoint takes up to eight checkout-local file names, each at most 4 MiB.
   Omitting `--file` on an update inherits the previous set. Supplying it replaces
   the set. Missing files are valid observations. Symlinks, nested repositories,

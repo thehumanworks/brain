@@ -77,6 +77,11 @@ fn run() -> Result<()> {
             } else {
                 println!("{} r{} · {}", saved.task, saved.revision, saved.status);
             }
+            if saved.status == "done" {
+                eprintln!(
+                    "This task is now closed and 'brain resume' will not list it. Save any remaining work under a new ID."
+                );
+            }
             Ok(())
         }
         _ => bail!("unknown command, see brain --help"),
@@ -167,6 +172,13 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
             for row in rows {
                 summary(&row);
             }
+        }
+        let done = handoff::completed(store, p)?;
+        if !done.is_empty() {
+            eprintln!(
+                "Recently completed and not listed: {}. Read one with 'brain resume ID'.",
+                done.join(", ")
+            );
         }
         return Ok(());
     };
