@@ -399,45 +399,60 @@ class CliTest(IndexFixture, unittest.TestCase):
 @unittest.skipUnless(os.name == "posix", "PTY integration requires a POSIX terminal")
 class TerminalTest(IndexFixture, unittest.TestCase):
     def test_bare_command_search_and_exit_restore_terminal(self):
+        self.search_and_quit((24, 100), "terminal needle")
+
+    def test_quit_while_a_large_frame_is_still_being_written(self):
+        # MATCH is near the top. The rest of the frame and the final redraw
+        # together exceed even a 64 KiB terminal queue.
+        self.search_and_quit((180, 210), "terminal needle\n" + ("x" * 195 + "\n") * 200)
+
+    def search_and_quit(self, size, message):
         import select
         import termios
         import time
 
-        self.session(title="PTY conversation", texts=("terminal needle",))
+        self.session(title="PTY conversation", texts=(message,))
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        termios.tcsetwinsize(slave, (24, 100))
+        termios.tcsetwinsize(slave, size)
         original = termios.tcgetattr(slave)
         process = subprocess.Popen(
             [sys.executable, "-m", "brain", "--db", str(self.path)],
             stdin=slave, stdout=slave, stderr=slave,
-            env={**os.environ, "TERM": "xterm-256color"},
+            env={**os.environ, "TERM": "xterm-256color", "BRAIN_NO_UPDATE_CHECK": "1",
+                 "PROMPT_TOOLKIT_NO_CPR": "1"},
         )
         output = bytearray()
 
-        def expect(text):
+        def read_until(text: bytes | None):
+            # The parent keeps the slave open to check its restored settings,
+            # so EOF cannot signal completion. Drain until exit AND an empty
+            # queue. Waiting for exit first can block the child's last write.
             start = len(output)
             deadline = time.monotonic() + 5
-            while text not in output[start:]:
-                self.assertLess(time.monotonic(), deadline, repr(bytes(output)))
-                ready, _, _ = select.select([master], [], [], 0.05)
+            while text is None or output.find(text, start) < 0:
+                if time.monotonic() >= deadline:
+                    self.fail(f"Timeout waiting for {text or 'exit'}: {bytes(output[-500:])!r}")
+                status = process.poll()
+                ready, _, _ = select.select([master], [], [], 0 if status is not None else 0.05)
                 if ready:
-                    chunk = os.read(master, 65536)
-                    output.extend(chunk)
-                    if b"\x1b[6n" in chunk:
-                        os.write(master, b"\x1b[1;1R")  # Terminal cursor-position response.
-                if process.poll() is not None:
-                    self.fail(f"TUI exited early: {bytes(output)!r}")
+                    output.extend(os.read(master, 65536))
+                elif status is not None:
+                    if text is not None:
+                        self.fail(f"TUI exited early ({status}): {bytes(output[-500:])!r}")
+                    return
 
         try:
-            expect(b"PTY conversation")
+            read_until(b"PTY conversation")
             os.write(master, b"needle\r")
-            expect(b"[needle]")
+            read_until(b"[needle]")
             os.write(master, b"\r")
-            expect(b"MATCH")
+            read_until(b"MATCH")
             os.write(master, b"\x11")
-            self.assertEqual(process.wait(timeout=5), 0)
+            read_until(None)
+            self.assertEqual(process.returncode, 0, bytes(output[-500:]))
+            self.assertIn(b"\x1b[?1049l", output)  # Restored the original screen.
             self.assertEqual(termios.tcgetattr(slave), original)
             self.assertNotIn(b"Traceback", output)
         finally:

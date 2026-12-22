@@ -24,6 +24,22 @@
       ++ nixpkgs.lib.platforms.darwin;
       forAllSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
+      testTools = pkgs: [
+        pkgs.git
+        pkgs.nodejs
+        (pkgs.python314.withPackages (ps: [
+          ps.prompt-toolkit
+          ps.hypothesis
+          ps.z3-solver
+        ]))
+      ];
+      testSource = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./src
+          ./tests
+        ];
+      };
     in
     {
       homeManagerModules = {
@@ -60,6 +76,13 @@
         in
         {
           package = brain;
+          suite = pkgs.runCommand "brain-tests" { nativeBuildInputs = testTools pkgs; } ''
+            export HOME="$TMPDIR/home"
+            mkdir -p "$HOME"
+            export PYTHONPATH="${testSource}/src"
+            python -m unittest discover -s ${testSource}/tests -v
+            touch "$out"
+          '';
           home-manager = import ./nix/tests/home-manager.nix {
             inherit pkgs brain home-manager;
             module = self.homeManagerModules.default;
@@ -72,11 +95,6 @@
             export HOME="$TMPDIR/home"
             mkdir -p "$HOME"
             brain --help
-            test "$(brain --version)" = "brain ${brain.version}"
-            brain index
-            brain stats
-            test "$(brain list --json)" = "[]"
-            test "$(brain search smoke-test --json)" = "[]"
 
             # The installed package carries the Pi extension, and sets the agents up with
             # its own full path.
@@ -104,12 +122,7 @@
         {
           default = pkgs.mkShell {
             inputsFrom = [ self.packages.${system}.brain ];
-            packages = [
-              (pkgs.python314.withPackages (ps: [
-                ps.prompt-toolkit
-                ps.hypothesis
-                ps.z3-solver
-              ]))
+            packages = testTools pkgs ++ [
               pkgs.uv
               pkgs.nixfmt
             ];

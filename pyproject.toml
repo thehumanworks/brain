@@ -1,6 +1,6 @@
 [project]
 name = "brain"
-version = "0.3.0"
+version = "0.3.1"
 description = "Local task handoffs and conversation search across Claude Code, Codex and Pi"
 readme = "README.md"
 requires-python = ">=3.14"
