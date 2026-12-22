@@ -3,6 +3,7 @@ bin "brain"
 about "Continue a local task across Claude Code, Codex and Pi."
 flag "--db <path>" global=#true help="Use <path>.tasks for the journal (default $BRAIN_DB or the local data directory)"
 flag "--usage-spec" help="Print the embedded Usage command specification"
+flag "--policy" help="Print every limit and promise as JSON"
 
 flagset "location" {
     flag "--path <dir>" help="Use this working directory instead of the current one"

@@ -3,6 +3,7 @@
 use super::records::{Note, Phase};
 use crate::{
     journal::{self, Checkpoint},
+    policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE},
     project::Project,
     store::digest,
 };
@@ -72,7 +73,7 @@ impl Candidate {
         let note = self.note.as_ref().expect("draft");
         let label = note.request.as_deref().unwrap_or("Unconfirmed request");
         json!({"task":self.handle, "status":note.phase, "kind":"draft",
-               "goal":label.chars().take(100).collect::<String>(), "source":note.source})
+               "goal":label.chars().take(DRAFT_LABEL).collect::<String>(), "source":note.source})
     }
 
     pub fn verify(&mut self, p: &Project) {
@@ -276,12 +277,12 @@ pub(super) fn response(entries: &[Candidate], token: &str) -> Result<Value> {
     }
     ensure!(!entries.is_empty(), "empty selection");
     let mut menu = json!({"kind":"choose","count":entries.len(),"options":[]});
-    for c in entries.iter().take(5) {
+    for c in entries.iter().take(MENU_SIZE) {
         let label = c.summary()["goal"]
             .as_str()
             .unwrap_or_default()
             .chars()
-            .take(40)
+            .take(MENU_LABEL)
             .collect::<String>();
         let item = json!({"task":c.handle,"goal":label});
         menu["options"].as_array_mut().unwrap().push(item);
@@ -294,7 +295,7 @@ pub(super) fn response(entries: &[Candidate], token: &str) -> Result<Value> {
 }
 
 fn fits(v: &Value) -> Result<bool> {
-    Ok(serde_json::to_vec(v)?.len() < 1024)
+    Ok(serde_json::to_vec(v)?.len() < LOOKUP_LIMIT)
 }
 
 fn compact(mut out: Value) -> Result<Value> {

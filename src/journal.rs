@@ -1,5 +1,11 @@
 //! Append-only named checkpoints. SQLite layout and digests are shared with Brain 0.3.1.
-use crate::project::Project;
+use crate::{
+    policy::{
+        EVIDENCE_LIMIT, GOAL_LIMIT, MAX_FILES, NEXT_LIMIT, PROGRESS_LIMIT, SOURCE_AGENT_LIMIT,
+        SOURCE_SESSION_LIMIT, TASK_ID_LIMIT,
+    },
+    project::Project,
+};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use rusqlite::{Connection, Row, Transaction, params};
@@ -112,7 +118,7 @@ impl Default for Save {
 }
 
 pub fn valid_task(id: &str) -> bool {
-    id.len() <= 64
+    id.len() <= TASK_ID_LIMIT
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id
             .bytes()
@@ -122,8 +128,8 @@ pub fn valid_task(id: &str) -> bool {
 pub fn valid_source(source: &str) -> bool {
     static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[\pL\pN_.-]+\z").unwrap());
     source.split_once(':').is_some_and(|(agent, session)| {
-        agent.chars().count() <= 32
-            && session.chars().count() <= 128
+        agent.chars().count() <= SOURCE_AGENT_LIMIT
+            && session.chars().count() <= SOURCE_SESSION_LIMIT
             && PART.is_match(agent)
             && PART.is_match(session)
     })
@@ -156,10 +162,7 @@ fn optional_field(label: &str, value: Option<&str>, limit: usize) -> Result<Opti
 
 fn record(row: &Row<'_>) -> Result<Checkpoint> {
     let hashes: Map<String, Value> = serde_json::from_str(&row.get::<_, String>("files")?)?;
-    ensure!(
-        hashes.len() <= files::MAX_FILES,
-        "too many checkpoint files"
-    );
+    ensure!(hashes.len() <= MAX_FILES, "too many checkpoint files");
     Ok(Checkpoint {
         task: row.get("task")?,
         revision: row.get("revision")?,
@@ -265,7 +268,7 @@ pub fn save(
     } = edit;
     ensure!(
         valid_task(task),
-        "use a short task id such as invoice-retry (up to 64 characters)"
+        "use a short task id such as invoice-retry (up to {TASK_ID_LIMIT} characters)"
     );
     ensure!(
         matches!(status.as_str(), "active" | "blocked" | "done") && *expect >= 0,
@@ -290,10 +293,10 @@ pub fn save(
         source.as_deref().is_none_or(valid_source),
         "source must be agent:session"
     );
-    let progress = field("progress", &edit.progress, 400)?;
-    let goal = optional_field("goal", edit.goal.as_deref(), 200)?;
-    let next_step = optional_field("next step", edit.next_step.as_deref(), 240)?;
-    let evidence = optional_field("evidence", edit.evidence.as_deref(), 300)?;
+    let progress = field("progress", &edit.progress, PROGRESS_LIMIT)?;
+    let goal = optional_field("goal", edit.goal.as_deref(), GOAL_LIMIT)?;
+    let next_step = optional_field("next step", edit.next_step.as_deref(), NEXT_LIMIT)?;
+    let evidence = optional_field("evidence", edit.evidence.as_deref(), EVIDENCE_LIMIT)?;
 
     let previous = read(tx, project, task, None)?;
     let current = previous.as_ref().map_or(0, |old| old.revision);

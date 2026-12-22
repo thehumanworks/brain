@@ -1,6 +1,7 @@
 //! Claude Code and Codex share the command-hook schema. Only edit generated
 //! commands in their known event groups. Leave wrappers and other handlers alone.
 use super::{Action, arguments};
+use crate::policy::{HOOK_TIMEOUT_SECS, hook_events};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value, json};
@@ -82,7 +83,9 @@ fn recognize(
             python_command(&args) == command && *hook == entry(command, 5)
         }
         ("_hook", name) if name == agent => {
-            !legacy_matcher && shell_words::join(&args) == command && *hook == entry(command, 1)
+            !legacy_matcher
+                && shell_words::join(&args) == command
+                && *hook == entry(command, HOOK_TIMEOUT_SECS)
         }
         _ => return None,
     };
@@ -122,16 +125,7 @@ pub(super) fn settings(
         .context("expected hooks to be an object")?;
     let mut pins = Vec::new();
     let mut positions = Vec::new();
-    for event in [
-        "SessionStart",
-        "UserPromptSubmit",
-        "Stop",
-        "Interrupt",
-        "StopFailure",
-    ] {
-        if event == "StopFailure" && agent != "claude" {
-            continue;
-        }
+    for &event in hook_events(agent) {
         let mut position = None;
         if let Some(groups) = hooks.get_mut(event) {
             let groups = groups
@@ -188,7 +182,7 @@ pub(super) fn settings(
         }
     } else {
         let command = shell_words::join(std::iter::once(bin).chain(arguments(agent, db)));
-        let group = json!({"hooks": [entry(&command, 1)]});
+        let group = json!({"hooks": [entry(&command, HOOK_TIMEOUT_SECS)]});
         for (event, position) in positions {
             let groups = hooks
                 .entry(event)

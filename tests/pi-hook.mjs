@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
+// policy: events.pi, skip.pi-batch, filter.tool-output
 test("Pi records user turns and only the settled assistant text", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "brain pi "));
   t.after(() => rm(dir, { recursive: true, force: true }));

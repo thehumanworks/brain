@@ -1,6 +1,8 @@
 //! Small, replaceable notes. SQLite indexes the lookup keys. Everything else is
 //! typed JSON so an event updates one complete snapshot, never half a turn.
+use super::gate::Excerpt;
 use crate::{
+    policy::{CLEANUP_BATCH, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME},
     project::Project,
     store::{digest, nonce, schema_version},
 };
@@ -8,9 +10,6 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-pub(super) const DAY: i64 = 86_400_000;
-pub(super) const OFFER_LIFETIME: i64 = 15 * 60_000;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -32,9 +31,9 @@ pub(super) struct Note {
     pub covered_revision: Option<i64>,
     pub source: Option<String>,
     pub phase: Phase,
-    pub request: Option<String>,
-    pub previous_request: Option<String>,
-    pub answer: Option<String>,
+    pub request: Option<Excerpt>,
+    pub previous_request: Option<Excerpt>,
+    pub answer: Option<Excerpt>,
     /// The stored request lacks context that only its own session had.
     pub limited: bool,
     /// Some stored text was shortened or omitted, in the request or the reply.
@@ -100,7 +99,7 @@ impl Note {
 
 fn parse(handle: &str, data: &str, now: i64) -> Result<Option<Note>> {
     let mut note: Note = serde_json::from_str(data)?;
-    if !(0..DAY).contains(&(now.saturating_sub(note.updated))) {
+    if !(0..NOTE_LIFETIME).contains(&(now.saturating_sub(note.updated))) {
         if handle.starts_with('@') {
             return Ok(None);
         }
@@ -112,15 +111,14 @@ fn parse(handle: &str, data: &str, now: i64) -> Result<Option<Note>> {
 /// Limit cleanup on the synchronous hook path. Expired prose on disk is never
 /// returned, even while a backlog of expired rows awaits physical cleanup.
 pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<()> {
-    let cutoff = now - DAY;
     // The request expires. A session can still resume its named task
     // weeks later. Keep only its binding so new input invalidates that
     // checkpoint instead of creating an unrelated note.
     let mut links = tx.prepare(
-        "SELECT project,source,data FROM session_links WHERE updated>0 AND updated<=?1 LIMIT 32",
+        "SELECT project,source,data FROM session_links WHERE updated>0 AND updated<=?1 LIMIT ?2",
     )?;
     let old = links
-        .query_map([cutoff], |r| {
+        .query_map([now - TURN_LIFETIME, CLEANUP_BATCH], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -144,10 +142,10 @@ pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<()> {
         }
     }
     let mut stmt = tx.prepare(
-        "SELECT project,handle,data FROM handoffs WHERE updated>0 AND updated<=?1 LIMIT 32",
+        "SELECT project,handle,data FROM handoffs WHERE updated>0 AND updated<=?1 LIMIT ?2",
     )?;
     let rows = stmt
-        .query_map([cutoff], |r| {
+        .query_map([now - NOTE_LIFETIME, CLEANUP_BATCH], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -261,7 +259,7 @@ impl Session {
             return Ok(None);
         };
         let session: Self = serde_json::from_str(&json)?;
-        if !(0..DAY).contains(&now.saturating_sub(updated)) {
+        if !(0..TURN_LIFETIME).contains(&now.saturating_sub(updated)) {
             return Ok(session.binding_only());
         }
         Ok(Some(session))
@@ -294,7 +292,7 @@ impl Session {
         Ok(db
             .query_row(
                 "SELECT source FROM session_links WHERE project=?1 AND turn=?2 AND updated>?3",
-                params![p.key(), digest(token), now - DAY],
+                params![p.key(), digest(token), now - TURN_LIFETIME],
                 |r| r.get(0),
             )
             .optional()?)

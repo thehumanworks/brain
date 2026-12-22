@@ -1,8 +1,9 @@
 //! Six scenarios per ordered pair of clients, run against the actual executable.
 mod support;
-use serde_json::json;
-use std::fs;
-use support::{AGENTS, Lab};
+use brain::policy;
+use serde_json::{Value, json};
+use std::{fs, io::Write, process::Stdio};
+use support::{AGENTS, BRAIN, Lab, var};
 
 fn transfer(from: &str, to: &str) {
     let t = Lab::new();
@@ -89,6 +90,9 @@ fn transfer(from: &str, to: &str) {
     assert!(!t.db.exists(), "an index was created");
 }
 
+// policy: project.no-merge, select.open, select.ambiguous, turn.pending, note.per-session
+// policy: lookup.null, lookup.size, hook.fixed-text, open.same-session
+// policy: verify.receiver, record.no-index
 #[test]
 fn all_six_directions() {
     for from in AGENTS {
@@ -125,6 +129,7 @@ fn help_describes_only_the_continuity_surface() {
     assert!(!t.db.with_extension("tasks").exists());
 }
 
+// policy: save.replaces, save.tokenless
 #[test]
 fn markdown_preserves_evidence_and_never_exports_turn_tokens() {
     let t = Lab::new();
@@ -181,6 +186,7 @@ fn markdown_preserves_evidence_and_never_exports_turn_tokens() {
     }
 }
 
+// policy: record.projects
 #[test]
 fn default_manual_workflow_without_install_and_private_disable() {
     let t = Lab::new();
@@ -218,6 +224,7 @@ fn default_manual_workflow_without_install_and_private_disable() {
     t.run(&["uninstall", "--claude", "--codex", "--pi"]);
 }
 
+// policy: skip.nested, skip.synthetic
 #[test]
 fn inactive_synthetic_and_subagent_events_stay_out() {
     let t = Lab::new();
@@ -250,6 +257,7 @@ fn inactive_synthetic_and_subagent_events_stay_out() {
     assert_eq!(t.json(&["resume", "--json"]), json!([]));
 }
 
+// policy: done.named
 #[test]
 fn a_completed_task_is_named_when_the_list_leaves_it_out() {
     let t = Lab::new();
@@ -286,4 +294,106 @@ fn a_completed_task_is_named_when_the_list_leaves_it_out() {
         assert!(stderr.contains("not listed: review."), "{stderr}");
     }
     assert!(run(&["resume", "review"]).0.contains("Linux is unverified"));
+}
+
+// policy: events.claude, events.codex, wait.client
+#[test]
+fn each_client_matches_a_callback_to_its_own_turn_id() {
+    let t = Lab::new();
+    t.install();
+    for agent in AGENTS {
+        let now = || -> Value {
+            let mut c = t.command();
+            c.env(var(agent), "s")
+                .args(["resume", "--current", "--json"]);
+            serde_json::from_slice(&c.output().unwrap().stdout).unwrap()
+        };
+        t.prompt(agent, "s", "one", "First request");
+        t.prompt(agent, "s", "two", "Second request");
+        t.event(agent, "s", "Stop", "one", "Old reply");
+        assert_eq!(now()["status"], "pending", "{agent}");
+        t.event(agent, "s", "Stop", "two", "");
+        assert_eq!(now()["status"], "interrupted", "{agent}");
+        t.prompt(agent, "s", "three", "Third request");
+        t.event(agent, "s", "Stop", "three", "Actual reply");
+        assert_eq!(now()["reported_reply"], "Actual reply", "{agent}");
+    }
+    for (agent, file) in [
+        ("claude", ".claude/settings.json"),
+        ("codex", ".codex/hooks.json"),
+    ] {
+        let config = fs::read(t.dir.path().join(file)).unwrap();
+        let config: Value = serde_json::from_slice(&config).unwrap();
+        for event in policy::hook_events(agent) {
+            let hook = &config["hooks"][event][0]["hooks"][0];
+            assert_eq!(
+                hook["timeout"],
+                policy::HOOK_TIMEOUT_SECS,
+                "{agent} {event}"
+            );
+        }
+    }
+}
+
+// policy: skip.sdk, skip.no-capture, gap.event-limit, gap.marker
+#[test]
+fn unattended_events_are_skipped_and_an_oversized_one_pauses_capture() {
+    let t = Lab::new();
+    t.install();
+    let send = |env: &[(&str, &str)], body: &str| {
+        let mut child = t.command();
+        let mut child = child
+            .args(["_hook", "claude"])
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(body.as_bytes()).unwrap();
+        drop(stdin);
+        assert!(child.wait().unwrap().success());
+        t.json(&["resume", "--json"]).as_array().unwrap().len()
+    };
+    let body = json!({"hook_event_name":"UserPromptSubmit","session_id":"s","cwd":t.repo,
+        "prompt":"Fix it"});
+    let body = body.to_string();
+    assert_eq!(send(&[("BRAIN_NO_CAPTURE", "1")], &body), 0);
+    assert_eq!(send(&[("CLAUDE_CODE_ENTRYPOINT", "sdk-py")], &body), 0);
+    // Whitespace after the JSON changes nothing but the size.
+    let pad = |size: usize| format!("{body}{}", " ".repeat(size - body.len()));
+    assert_eq!(send(&[], &pad(policy::EVENT_LIMIT)), 1);
+    let warned = || {
+        let output = t.command().arg("resume").output().unwrap();
+        String::from_utf8(output.stderr).unwrap().contains("paused")
+    };
+    assert!(!warned());
+    send(&[], &pad(policy::EVENT_LIMIT + 1));
+    assert!(warned());
+    let marker = fs::read_dir(t.db.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().contains(".gap-"));
+    assert_eq!(marker.unwrap().metadata().unwrap().len(), 0);
+    t.run(&["install", "--here"]);
+    assert!(!warned());
+}
+
+// policy: source.identity
+#[test]
+fn a_source_comes_from_one_native_session_or_the_flag() {
+    let t = Lab::new();
+    let save = |task: &str, env: &[(&str, &str)], extra: &[&str]| {
+        let mut c = t.cmd_at(&t.repo, BRAIN);
+        c.arg("--db").arg(&t.db).envs(env.iter().copied());
+        c.args(["checkpoint", task, "--goal", "g", "--progress", "p"]);
+        let output = c.args(["--next", "n", "--json"]).args(extra).output();
+        let saved: Value = serde_json::from_slice(&output.unwrap().stdout).unwrap();
+        saved["source"].clone()
+    };
+    let (codex, pi) = (("CODEX_THREAD_ID", "a"), ("PI_SESSION_ID", "b"));
+    assert_eq!(save("one", &[codex], &[]), "codex:a");
+    assert_eq!(save("two", &[codex, pi], &[]), Value::Null);
+    let flag = ["--source", "claude:c"];
+    assert_eq!(save("three", &[codex], &flag), "claude:c");
 }

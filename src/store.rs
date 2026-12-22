@@ -2,6 +2,7 @@
 //! archive. A read (including an unconfigured hook) must not create a database.
 use crate::{
     journal,
+    policy::{COMMAND_WAIT, HOOK_WAIT},
     project::{Project, same_identity},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -40,10 +41,6 @@ CREATE TABLE session_links (
 ) WITHOUT ROWID;
 CREATE INDEX session_expiry ON session_links(updated);
 PRAGMA user_version=1;";
-
-/// How long a command waits for another writer. Hooks have a smaller budget.
-const COMMAND_WAIT: u64 = 2000;
-pub const HOOK_WAIT: u64 = 100;
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -114,7 +111,7 @@ impl Store {
         })
     }
 
-    fn connection(&self, writable: bool, timeout_ms: u64) -> Result<Connection> {
+    fn connection(&self, writable: bool, wait: Duration) -> Result<Connection> {
         ensure!(
             self.path.symlink_metadata()?.is_file(),
             "expected a regular task journal"
@@ -135,7 +132,7 @@ impl Store {
             mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .with_context(|| format!("cannot open {}", self.path.display()))?;
-        db.busy_timeout(Duration::from_millis(timeout_ms))?;
+        db.busy_timeout(wait)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
         Ok(db)
     }
@@ -145,11 +142,11 @@ impl Store {
         self.existing_within(writable, COMMAND_WAIT)
     }
 
-    pub fn existing_within(&self, writable: bool, wait_ms: u64) -> Result<Option<Connection>> {
+    pub fn existing_within(&self, writable: bool, wait: Duration) -> Result<Option<Connection>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let db = self.connection(writable, wait_ms)?;
+        let db = self.connection(writable, wait)?;
         let version = schema_version(&db)?;
         if version == 0 && (writable || !has_revisions(&db)?) {
             return Ok(None);
@@ -395,6 +392,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, symlink};
     use tempfile::tempdir;
 
+    // policy: record.private, record.no-index
     #[test]
     fn private_and_lazy_without_an_archive() -> Result<()> {
         let t = tempdir()?;
@@ -495,6 +493,7 @@ mod tests {
         Ok(())
     }
 
+    // policy: identity.devices, identity.git-init
     #[test]
     fn device_renumbering_and_git_init_keep_the_project() -> Result<()> {
         // Remounts and reboots renumber devices on btrfs, LVM, NFS and containers.
@@ -527,5 +526,20 @@ mod tests {
         crate::project::tests::git(t.path(), &["init", "-q"]);
         assert!(store.check(&Project::discover(t.path())?).is_err());
         Ok(())
+    }
+
+    // policy: identity.moved
+    #[test]
+    fn a_moved_project_needs_new_enrollment() -> Result<()> {
+        let t = tempdir()?;
+        let store = Store::resolve(t.path().join("base").to_str())?;
+        let (old, new) = (t.path().join("old"), t.path().join("new"));
+        fs::create_dir(&old)?;
+        store.enroll(&Project::discover(&old)?, true)?;
+        fs::rename(&old, &new)?;
+        let moved = Project::discover(&new)?;
+        assert!(store.check(&moved).is_err());
+        store.enroll(&moved, true)?;
+        store.check(&moved)
     }
 }

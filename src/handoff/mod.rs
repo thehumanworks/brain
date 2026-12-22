@@ -2,16 +2,18 @@
 //! The only transition that creates a binding in a receiving session is a
 //! successful, checked open. Selecting a candidate does not claim the task.
 mod events;
+mod gate;
 mod records;
 mod view;
 
 use crate::{
     journal::{self, Checkpoint, Save},
+    policy::{COMPLETED_NAMES, COMPLETED_WINDOW, OFFER_LIFETIME},
     project::Project,
     store::{self, Store, digest, now},
 };
 use anyhow::{Context, Result, ensure};
-use records::{Note, OFFER_LIFETIME, Session};
+use records::{Note, Session};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 use view::{Candidate, select, stamp};
@@ -30,18 +32,18 @@ pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
         .collect())
 }
 
-/// Tasks completed in the last week. A list leaves them out, which can look
+/// Recently completed tasks. A list leaves them out, which can look
 /// like a lost checkpoint.
 pub fn completed(store: &Store, p: &Project) -> Result<Vec<String>> {
     let Some(db) = store.existing(false)? else {
         return Ok(Vec::new());
     };
     store::check_identity(&db, p)?;
-    let since = now() - 7 * records::DAY;
+    let since = now() - COMPLETED_WINDOW;
     Ok(journal::list(&db, p)?
         .into_iter()
         .filter(|c| c.status == "done" && c.recorded_at > since)
-        .take(3)
+        .take(COMPLETED_NAMES)
         .map(|c| c.task)
         .collect())
 }

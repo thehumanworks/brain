@@ -18,6 +18,9 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../README.md
       ../brain.usage.kdl
+      # The policy test compares the first and scans the second.
+      ../docs/contracts.md
+      ../formal
       ../src
       ../integrations/pi
       ../skills

@@ -64,6 +64,7 @@ fn argv(hook: &Value) -> Vec<String> {
     shell_words::split(hook["command"].as_str().unwrap()).unwrap()
 }
 
+// policy: events.claude, events.codex
 #[test]
 fn install_check_repeat_and_remove_all() {
     let home = Home::new();

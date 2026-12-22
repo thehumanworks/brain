@@ -34,7 +34,8 @@ In the [store](../src/store.rs), the current prompt and result belong to
 successful save appends to `revisions`. The model also records the inputs
 to each save and the state at each successful open for checking. Use the
 following interleavings as regression cases against the real journal and
-hook entry points.
+hook entry points. Comments in the model name the [clauses](../docs/contracts.md)
+each invariant covers.
 
 | Invariant | Interleaving and required observation |
 | --- | --- |

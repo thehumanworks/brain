@@ -1,10 +1,14 @@
 //! Rust-side interleavings corresponding to formal/Handover.tla. The store and
 //! hook parser are real. open_with supplies a deterministic scheduling point.
 use super::*;
-use crate::project::tests::git;
+use crate::{policy, project::tests::git};
 use proptest::prelude::*;
-use std::{fs, sync::Barrier, thread};
+use std::{fs, io::Read, sync::Barrier, thread};
 use tempfile::TempDir;
+
+fn hook(store: &Store, harness: &str, input: impl Read) -> Option<String> {
+    super::hook(store, harness, input).map(|out| out.to_string())
+}
 
 struct Fixture {
     _dir: TempDir,
@@ -88,6 +92,7 @@ impl Fixture {
     }
 }
 
+// policy: open.rechecks
 #[test]
 fn checked_opens_compare_versions_again_after_verification() -> Result<()> {
     for event in ["Stop", "Interrupt", "UserPromptSubmit", "Checkpoint"] {
@@ -112,6 +117,7 @@ fn checked_opens_compare_versions_again_after_verification() -> Result<()> {
     Ok(())
 }
 
+// policy: lookup.single-use, open.same-session
 #[test]
 fn exactly_one_reader_can_consume_an_offer() {
     let f = Fixture::new(true);
@@ -140,6 +146,7 @@ fn exactly_one_reader_can_consume_an_offer() {
     assert_eq!(f.get("receiver")["task"], "retries");
 }
 
+// policy: save.turn, save.tokenless, save.replaces, done.explicit
 #[test]
 fn a_correction_invalidates_turn_tokens_and_unlinked_next_steps() -> Result<()> {
     let f = Fixture::new(true);
@@ -209,6 +216,7 @@ fn concurrent_sources_diverge_without_losing_their_requests() -> Result<()> {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(40))]
+    // policy: turn.latest, turn.retry, note.per-session
     #[test]
     fn only_the_latest_turn_can_finish(steps in prop::collection::vec((0u8..5, 1u8..9),1..22)) {
         let f=Fixture::new(false);
@@ -268,6 +276,7 @@ fn continue_after_an_interruption_does_not_lose_the_next_response() -> Result<()
     Ok(())
 }
 
+// policy: offer.lifetime, lookup.null
 #[test]
 fn an_offer_expires_and_a_new_receiver_prompt_cancels_it() -> Result<()> {
     let f = Fixture::new(true);
@@ -286,6 +295,7 @@ fn an_offer_expires_and_a_new_receiver_prompt_cancels_it() -> Result<()> {
     Ok(())
 }
 
+// policy: note.lifetime, note.tombstone, record.handoffs
 #[test]
 fn expiry_deletes_drafts_without_resurrecting_old_instructions() -> Result<()> {
     let f = Fixture::new(true);
@@ -294,7 +304,7 @@ fn expiry_deletes_drafts_without_resurrecting_old_instructions() -> Result<()> {
     f.event("other", "UserPromptSubmit", 1, "Private topic");
     let mut db = f.store.init()?;
     let tx = db.transaction()?;
-    let future = now() + records::DAY + 1;
+    let future = now() + policy::NOTE_LIFETIME + 1;
     assert_eq!(Candidate::list(&tx, &f.p, future)?.len(), 1);
     records::cleanup(&tx, future)?;
     let notes = Note::all(&tx, &f.p, future)?;
@@ -309,6 +319,7 @@ fn expiry_deletes_drafts_without_resurrecting_old_instructions() -> Result<()> {
     Ok(())
 }
 
+// policy: wait.bounded, hook.silent, gap.marker, gap.clear
 #[test]
 fn refusal_on_busy_write_masks_old_actions_until_reenrollment() -> Result<()> {
     let f = Fixture::new(true);
@@ -330,6 +341,7 @@ fn refusal_on_busy_write_masks_old_actions_until_reenrollment() -> Result<()> {
     Ok(())
 }
 
+// policy: lookup.truncated, lookup.size, note.text-limit
 #[test]
 fn budgets_do_not_truncate_an_instruction_into_a_new_action() -> Result<()> {
     let f = Fixture::new(false);
@@ -352,6 +364,7 @@ fn budgets_do_not_truncate_an_instruction_into_a_new_action() -> Result<()> {
     Ok(())
 }
 
+// policy: open.rechecks
 #[test]
 fn a_new_candidate_invalidates_a_generic_offer_but_preserves_exact_selection() -> Result<()> {
     let f = Fixture::new(true);
@@ -373,6 +386,7 @@ fn a_new_candidate_invalidates_a_generic_offer_but_preserves_exact_selection() -
     Ok(())
 }
 
+// policy: lookup.not-native, lookup.armed-once
 #[test]
 fn no_automatic_context_after_native_resume_clear_or_compaction() {
     let f = Fixture::new(true);
@@ -396,6 +410,7 @@ fn no_automatic_context_after_native_resume_clear_or_compaction() {
     );
 }
 
+// policy: save.tokenless-done, open.binds
 #[test]
 fn same_session_repeat_and_manual_start_keep_corrections_attached() -> Result<()> {
     for first in ["continue", "resume task unknown", "please continue"] {
@@ -447,6 +462,7 @@ fn an_acknowledgement_after_an_interrupt_never_reactivates_a_checkpoint() -> Res
     Ok(())
 }
 
+// policy: turn.retry, note.previous
 #[test]
 fn inconsistent_retry_and_ambiguous_approval_require_review() -> Result<()> {
     let f = Fixture::new(true);
@@ -465,6 +481,7 @@ fn inconsistent_retry_and_ambiguous_approval_require_review() -> Result<()> {
     Ok(())
 }
 
+// policy: identity.changed, open.rechecks
 #[test]
 fn replacement_at_the_same_path_cannot_inherit_a_trusted_project() -> Result<()> {
     let f = Fixture::new(true);
@@ -483,6 +500,7 @@ fn replacement_at_the_same_path_cannot_inherit_a_trusted_project() -> Result<()>
     Ok(())
 }
 
+// policy: done.terminal, select.open
 #[test]
 fn a_completed_task_cannot_receive_a_delayed_response() -> Result<()> {
     let f = Fixture::new(true);
@@ -508,6 +526,7 @@ fn a_completed_task_cannot_receive_a_delayed_response() -> Result<()> {
     Ok(())
 }
 
+// policy: record.session-links, note.lifetime
 #[test]
 fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
     for collected in [false, true] {
@@ -518,7 +537,7 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
         let old_ref = f.offer("late");
         let mut db = f.store.init()?;
         let tx = db.transaction()?;
-        let yesterday = now() - records::DAY - 100;
+        let yesterday = now() - policy::NOTE_LIFETIME - 100;
         tx.execute("UPDATE session_links SET updated=?1", [yesterday])?;
         tx.execute(
             "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
@@ -563,6 +582,7 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
     Ok(())
 }
 
+// policy: note.short-reply, note.short-request
 #[test]
 fn a_long_reply_keeps_the_checkpoint_its_author_covered() -> Result<()> {
     let f = Fixture::new(true);
@@ -597,6 +617,7 @@ fn a_long_reply_keeps_the_checkpoint_its_author_covered() -> Result<()> {
     Ok(())
 }
 
+// policy: note.promote
 #[test]
 fn naming_a_shared_draft_keeps_the_other_sessions_corrections_attached() -> Result<()> {
     let f = Fixture::new(true);
@@ -642,6 +663,7 @@ fn a_reply_continued_by_another_stop_hook_replaces_the_early_one() -> Result<()>
     Ok(())
 }
 
+// policy: lookup.explicit, continue.unknown, select.no-fallback
 #[test]
 fn a_session_can_return_to_its_own_task_or_mistype_one_without_losing_corrections() -> Result<()> {
     let f = Fixture::new(true);
@@ -670,6 +692,7 @@ fn a_session_can_return_to_its_own_task_or_mistype_one_without_losing_correction
     Ok(())
 }
 
+// policy: filter.credentials
 #[test]
 fn common_credential_shapes_are_omitted() {
     for secret in [
@@ -689,7 +712,7 @@ fn common_credential_shapes_are_omitted() {
         "-----BEGIN OPENSSH PRIVATE KEY-----",
     ] {
         assert_eq!(
-            events::excerpt(secret).0,
+            gate::excerpt(secret).0,
             "[sensitive text omitted]",
             "{secret}"
         );
@@ -701,10 +724,11 @@ fn common_credential_shapes_are_omitted() {
         "The password reset page fails",
         "Read npm_lifecycle_event and hf_transformers_cache",
     ] {
-        assert_eq!(events::excerpt(plain), (plain.into(), false));
+        assert_eq!(gate::excerpt(plain), (plain.into(), false));
     }
 }
 
+// policy: wait.hash-first
 #[test]
 fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Result<()> {
     let f = Fixture::new(true);
@@ -729,6 +753,7 @@ fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Resu
     Ok(())
 }
 
+// policy: gap.marker
 #[test]
 fn a_missed_event_pauses_only_enrolled_projects() -> Result<()> {
     for enrolled in [true, false] {
@@ -741,6 +766,7 @@ fn a_missed_event_pauses_only_enrolled_projects() -> Result<()> {
     Ok(())
 }
 
+// policy: project.cd
 #[test]
 fn changing_directory_keeps_a_session_in_the_project_it_started_in() -> Result<()> {
     let f = Fixture::new(true);
@@ -765,6 +791,7 @@ fn changing_directory_keeps_a_session_in_the_project_it_started_in() -> Result<(
     Ok(())
 }
 
+// policy: reminder.once, reminder.repeat, reminder.waits
 #[test]
 fn each_session_is_reminded_once_to_checkpoint_unfinished_work() -> Result<()> {
     let context = |output: Option<String>| {
@@ -786,7 +813,7 @@ fn each_session_is_reminded_once_to_checkpoint_unfinished_work() -> Result<()> {
         let e = json!({"hook_event_name":"SessionStart","cwd":f.p.cwd,"session_id":"s","source":source});
         assert!(hook(&f.store, "codex", e.to_string().as_bytes()).is_none());
     };
-    let reminder = Some(events::REMINDER.to_string());
+    let reminder = Some(policy::REMINDER.to_string());
     // Pi discards what the hook prints for these prompts.
     assert_eq!(submit(1, json!({"truncated":true})), None);
     assert_eq!(submit(2, json!({"attachments":[true]})), None);
@@ -812,6 +839,7 @@ fn each_session_is_reminded_once_to_checkpoint_unfinished_work() -> Result<()> {
     Ok(())
 }
 
+// policy: reminder.waits, hook.output-limit
 #[test]
 fn a_lookup_takes_precedence_over_the_reminder() -> Result<()> {
     // The lookup repeats a database path given to `brain install --db`.
@@ -824,9 +852,216 @@ fn a_lookup_takes_precedence_over_the_reminder() -> Result<()> {
             .output("reader", "UserPromptSubmit", 1, "continue")
             .unwrap();
         assert!(offer.contains(" --open ") && offer.len() < 512);
-        assert_eq!(offer.contains(events::REMINDER), both);
+        assert_eq!(offer.contains(policy::REMINDER), both);
         let next = f.output("reader", "UserPromptSubmit", 2, "Now fix it");
         assert_eq!(next.is_some(), !both);
     }
+    Ok(())
+}
+
+// policy: continue.phrases, continue.exact, continue.case, continue.ordinary
+// policy: open.binds, select.own-work, offer.lifetime, hook.fixed-text
+#[test]
+fn every_continue_phrase_offers_a_lookup_that_binds_only_when_opened() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let ask = |id: &str, text: &str| {
+        f.event(id, "SessionStart", 0, "");
+        f.event(id, "UserPromptSubmit", 1, text).is_some()
+    };
+    for (i, phrase) in policy::CONTINUE_PHRASES.iter().enumerate() {
+        assert!(ask(&format!("a{i}"), phrase), "{phrase}");
+        let polite = format!("Please {}!", phrase.to_uppercase());
+        assert!(ask(&format!("b{i}"), &polite), "{polite}");
+    }
+    for (i, [verb, noun]) in policy::TASK_PHRASES.iter().enumerate() {
+        assert!(ask(&format!("c{i}"), &format!("{verb} {noun} retries")));
+        assert!(!ask(&format!("d{i}"), &format!("{verb} {noun} Retries")));
+    }
+    assert!(!ask("extra", "Continue but skip the slow test"));
+    f.event("again", "SessionStart", 0, "");
+    let hint = f.event("again", "UserPromptSubmit", 1, "continue").unwrap();
+    assert!(hint.contains(policy::HINT));
+    // An offer alone leaves the receiver's next request in a note of its own.
+    assert!(ask("reader", "continue task retries"));
+    assert!(current(&f.store, &f.p, "codex:reader")?.is_none());
+    let before = list(&f.store, &f.p)?.len();
+    f.event("reader", "UserPromptSubmit", 2, "Write the docs");
+    assert_eq!(list(&f.store, &f.p)?.len(), before + 1);
+    // A session's own work is not news to it, and its reply cancels an offer.
+    let g = Fixture::new(true);
+    g.event("sender", "SessionStart", 0, "");
+    g.save(0, None)?;
+    assert!(
+        g.event("sender", "UserPromptSubmit", 1, "continue")
+            .is_none()
+    );
+    let r = g.offer("done");
+    g.event("done", "Stop", 1, "Nothing to do");
+    assert!(open(&g.store, &g.p, &r, Some("codex:done"))?.is_none());
+    Ok(())
+}
+
+// policy: note.previous
+#[test]
+fn a_short_answer_keeps_the_question_it_depends_on() {
+    for reply in policy::DEPENDENT_REPLIES {
+        let f = Fixture::new(false);
+        f.submit(1, "Delete the old index?");
+        f.event("sender", "Stop", 1, "Shall I?");
+        f.submit(2, reply);
+        f.event("sender", "Stop", 2, "Finished");
+        let seen = f.get("sender");
+        assert_eq!(seen["previous_request"], "Delete the old index?", "{reply}");
+        assert_eq!(seen["kind"], "review");
+        f.submit(3, "Now write the docs");
+        assert!(f.get("sender").get("previous_request").is_none());
+    }
+}
+
+// policy: select.menu
+#[test]
+fn a_menu_is_short_even_when_the_list_is_long() -> Result<()> {
+    let f = Fixture::new(false);
+    for i in 0..policy::MENU_SIZE + 2 {
+        let text = format!("{i} {}", "word ".repeat(60));
+        f.event(&format!("s{i}"), "UserPromptSubmit", 1, &text);
+    }
+    let r = f.offer("reader");
+    let menu = open(&f.store, &f.p, &r, Some("codex:reader"))?.unwrap();
+    assert_eq!(menu["count"], policy::MENU_SIZE + 2);
+    let options = menu["options"].as_array().unwrap();
+    assert_eq!(options.len(), policy::MENU_SIZE);
+    let length = |v: &Value| v["goal"].as_str().unwrap().chars().count();
+    assert!(options.iter().all(|o| length(o) == policy::MENU_LABEL));
+    let rows = list(&f.store, &f.p)?;
+    assert!(rows.iter().all(|r| length(r) == policy::DRAFT_LABEL));
+    Ok(())
+}
+
+// policy: turn.retry, note.cleanup
+#[test]
+fn session_history_and_cleanup_are_bounded() -> Result<()> {
+    let f = Fixture::new(false);
+    for i in 0..policy::RECENT_PROMPTS + 3 {
+        let e = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"long",
+            "turn_id":format!("turn {i}"),"prompt":"Next"});
+        hook(&f.store, "codex", e.to_string().as_bytes());
+    }
+    let mut db = f.store.init()?;
+    let get = |db: &Connection| Session::get(db, &f.p, "codex:long", now()).map(Option::unwrap);
+    let s = get(&db)?;
+    assert_eq!(s.recent.len(), policy::RECENT_PROMPTS);
+    assert!(s.native_id.is_some());
+    let e = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"long",
+        "turn_id":"x".repeat(policy::TURN_ID_LIMIT + 1),"prompt":"Next"});
+    hook(&f.store, "codex", e.to_string().as_bytes());
+    assert!(get(&db)?.native_id.is_none());
+
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM handoffs", [])?;
+    tx.execute("DELETE FROM session_links", [])?;
+    for i in 0..policy::CLEANUP_BATCH + 3 {
+        Note::default().save(&tx, &f.p, &format!("@{i}"), 1)?;
+        Session::default().put(&tx, &f.p, &format!("codex:{i}"), 1)?;
+    }
+    records::cleanup(&tx, now())?;
+    for table in ["handoffs", "session_links"] {
+        let sql = format!("SELECT count(*) FROM {table}");
+        assert_eq!(tx.query_row(&sql, [], |r| r.get::<_, i64>(0))?, 3);
+    }
+    Ok(())
+}
+
+// policy: skip.synthetic, filter.tool-output
+#[test]
+fn synthetic_prompts_and_tool_output_are_not_stored() -> Result<()> {
+    let f = Fixture::new(false);
+    for prefix in policy::SYNTHETIC_PREFIXES {
+        f.event("s", "UserPromptSubmit", 1, &format!("\n{prefix} text"));
+    }
+    assert!(list(&f.store, &f.p)?.is_empty());
+    let e = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"s","turn_id":"t",
+        "prompt":"Look","tool_response":"private","attachments":[{"data":"private"}]});
+    hook(&f.store, "codex", e.to_string().as_bytes());
+    let db = f.store.init()?;
+    let data: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    assert!(data.contains("Look") && !data.contains("private"));
+    Ok(())
+}
+
+// policy: skip.codex-header
+#[test]
+fn only_the_first_line_of_a_codex_session_identifies_a_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir(root.join("sessions"))?;
+    let file = root.join("sessions/one.jsonl");
+    let header = r#"{"type":"session_meta","payload":{"id":"a","source":"exec"}}"#;
+    let batch = |file: &std::path::Path, id: &str, text: String| {
+        fs::write(file, text).unwrap();
+        events::batch_header(file, &root, &json!(id)).unwrap_or(false)
+    };
+    assert!(batch(&file, "a", format!("{header}\n")));
+    assert!(!batch(&file, "b", format!("{header}\n")));
+    assert!(!batch(&file, "a", format!("{{}}\n{header}\n")));
+    assert!(!batch(&root.join("one.jsonl"), "a", format!("{header}\n")));
+    // Padding inside the object, so only the size differs.
+    let padded = |n: usize| header.replacen('{', &format!("{{{}", " ".repeat(n)), 1);
+    let room = policy::CODEX_HEADER_LIMIT as usize - header.len();
+    assert!(batch(&file, "a", padded(room)));
+    assert!(!batch(&file, "a", padded(room + 1)));
+    Ok(())
+}
+
+// policy: done.named
+#[test]
+fn recent_completions_are_limited_in_number_and_age() -> Result<()> {
+    let f = Fixture::new(false);
+    for i in 0..policy::COMPLETED_NAMES + 1 {
+        let edit = Save {
+            task: format!("t{i}"),
+            goal: Some("Check".into()),
+            progress: "Checked".into(),
+            evidence: Some("passed".into()),
+            status: "done".into(),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, edit, None)?;
+    }
+    assert_eq!(completed(&f.store, &f.p)?.len(), policy::COMPLETED_NAMES);
+    let age = |ms: i64| {
+        f.store
+            .init()?
+            .execute("UPDATE revisions SET recorded_at=?1", [now() - ms])?;
+        completed(&f.store, &f.p)
+    };
+    assert!(!age(policy::COMPLETED_WINDOW - 60_000)?.is_empty());
+    assert!(age(policy::COMPLETED_WINDOW)?.is_empty());
+    Ok(())
+}
+
+// policy: verify.manual
+#[test]
+fn an_unverified_plan_is_only_shown_to_a_manual_reader() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    let edit = Save {
+        task: "retries".into(),
+        goal: Some("Fix retries".into()),
+        progress: "Started".into(),
+        next_step: Some("Roll out".into()),
+        source: Some("codex:sender".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, None)?;
+    let seen = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(seen["reason"], "no_files_tracked");
+    assert_eq!(seen["unverified_next"], "Roll out");
+    assert!(seen["next_step"].is_null());
+    let r = f.offer("reader");
+    let offered = open(&f.store, &f.p, &r, Some("codex:reader"))?.unwrap();
+    assert_eq!(offered["reason"], "no_files_tracked");
+    assert!(!offered.to_string().contains("Roll out"));
     Ok(())
 }

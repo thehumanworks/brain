@@ -1,4 +1,5 @@
 //! Parse with the embedded Usage specification. No runtime file or subprocess lookup.
+use crate::policy;
 use anyhow::{Result, anyhow, bail, ensure};
 use std::path::PathBuf;
 use usage::{
@@ -64,6 +65,10 @@ impl Args {
         if args.has("usage-spec") {
             println!("version \"{}\"", env!("CARGO_PKG_VERSION"));
             print!("{SPEC}");
+            return Ok(None);
+        }
+        if args.has("policy") {
+            println!("{}", serde_json::to_string_pretty(&policy::json())?);
             return Ok(None);
         }
         Ok(Some(args))

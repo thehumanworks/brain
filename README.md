@@ -108,7 +108,8 @@ that exact request. Use `--expect` for updates. A new goal gets a new ID.
 | `null` | The lookup no longer applies. Never substitute the newest task. |
 
 Run `brain COMMAND --help` for options or `brain --usage-spec` for the embedded
-[Usage](https://usage.jdx.dev/) specification.
+[Usage](https://usage.jdx.dev/) specification. `brain --policy` prints every
+limit and promise as JSON.
 
 ## Limits and verification
 

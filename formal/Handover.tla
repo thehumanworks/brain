@@ -105,18 +105,26 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+\* policy: turn.latest
 ReplyCurrent == result = Pending \/ result.turn = Gen
+\* policy: save.expect
 RevisionCAS == \A i \in DOMAIN saves : plans[saves[i].by].expect = i
+\* policy: save.turn
 TurnCurrent == \A i \in DOMAIN saves :
     plans[saves[i].by].token \in {0, saves[i].atGen}
+\* policy: save.next, done.terminal
 DoneWithEvidence == \A i \in DOMAIN saves :
     saves[i].done => (saves[i].proof /\ ~saves[i].next /\ i = Len(saves))
+\* policy: save.tokenless-done
 ClosedCurrent == \A i \in DOMAIN saves :
     saves[i].done =>
         \/ plans[saves[i].by].token = saves[i].atGen
         \/ i > 1 /\ plans[saves[i-1].by].token = saves[i].atGen
+\* policy: open.rechecks
 FreshOpen == \A i \in DOMAIN opened : opened[i].snapshot = offer.snapshot
+\* policy: lookup.single-use
 SingleUse == Len(opened) <= 1
+\* policy: save.tokenless
 ActionCovered == \A i \in DOMAIN opened :
     LET o == opened[i] IN
         o.reader.action => o.reader.verified /\ o.covered = o.snapshot.gen
