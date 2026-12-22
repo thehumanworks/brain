@@ -11,4 +11,6 @@ case "${CARGO_TARGET_DIR:-target}" in
     /*) ;;
     *) export CARGO_TARGET_DIR="$PWD/${CARGO_TARGET_DIR:-target}" ;;
 esac
+# Keep builds from temporarily checked-out files out of the normal target tree.
+export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/brain-staged"
 "$staged/scripts/check" --pre-commit

@@ -57,7 +57,7 @@ takes precedence. A report that a check passed is a claim to verify.
 | `revisions` | Durable | Immutable named checkpoints shared with the Python 0.3 journal |
 | `projects` | Until reconfigured | Opt-in state and local filesystem identity |
 | `handoffs` | 24 hours for automatic prose | One current note and enough metadata to keep an obsolete step suppressed |
-| `session_links` | 24 hours of inactivity | Session binding, turn token, recent event IDs and pending reference |
+| `session_links` | 24 hours of inactivity for turn data | A text-free link to an open named task survives until closure or revocation, so a later correction still invalidates it. |
 
 Automatic notes store at most 1 KiB each of request and reply. When a short
 answer depends on an earlier request, Brain may keep one extra bounded request

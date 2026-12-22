@@ -502,3 +502,58 @@ fn a_completed_task_cannot_receive_a_delayed_response() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
+    for collected in [false, true] {
+        let f = Fixture::new(true);
+        f.first();
+        f.event("sender", "Stop", 1, "Ready");
+        let old = f.get("sender");
+        let old_ref = f.offer("late");
+        let mut db = f.store.init()?;
+        let tx = db.transaction()?;
+        let yesterday = now() - records::DAY - 100;
+        tx.execute("UPDATE session_links SET updated=?1", [yesterday])?;
+        tx.execute(
+            "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
+            [yesterday],
+        )?;
+        if collected {
+            records::cleanup(&tx, now())?;
+        }
+        tx.commit()?;
+        assert!(f.save(1, old["turn"].as_str()).is_err());
+        assert!(current(&f.store, &f.p, "codex:sender")?.is_none());
+        assert!(open(&f.store, &f.p, &old_ref, Some("codex:late"))?.is_none());
+        let before = read(&f.store, &f.p, "retries", None)?;
+        assert!(before.get("latest_request").is_none() && before.get("reported_reply").is_none());
+        let start = json!({"hook_event_name":"SessionStart","source":"resume","session_id":"sender","cwd":f.p.cwd});
+        assert!(hook(&f.store, "codex", start.to_string().as_bytes()).is_none());
+        f.event("sender", "Stop", 1, "Late reply");
+        f.submit(2, "Stop rollout. Reproduce first.");
+        let r = f.offer("new");
+        let shown = open(&f.store, &f.p, &r, Some("codex:new"))?.unwrap();
+        assert_eq!(shown["latest_request"], "Stop rollout. Reproduce first.");
+        assert_eq!(shown["task"], "retries");
+        assert_eq!(shown["kind"], "review");
+        assert!(shown["next_step"].is_null() && shown["reported_reply"].is_null());
+        assert_eq!(list(&f.store, &f.p)?.len(), 1);
+        let save = Save {
+            task: "retries".into(),
+            expect: 1,
+            status: "done".into(),
+            progress: "Reproduced".into(),
+            evidence: Some("test failed as expected".into()),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, save, shown["turn"].as_str())?;
+        let links: i64 = db.query_row(
+            "SELECT count(*) FROM session_links WHERE json_extract(data,'$.link.handle')='retries'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(links, 0);
+    }
+    Ok(())
+}

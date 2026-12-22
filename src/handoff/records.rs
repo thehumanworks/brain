@@ -106,11 +106,36 @@ fn parse(handle: &str, data: &str, now: i64) -> Result<Option<Note>> {
 /// returned, even while a backlog of expired rows awaits physical cleanup.
 pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<()> {
     let cutoff = now - DAY;
-    tx.execute(
-        "DELETE FROM session_links WHERE (project,source) IN
-        (SELECT project,source FROM session_links WHERE updated<=?1 LIMIT 32)",
-        [cutoff],
+    // The request expires. A session can still resume its named task
+    // weeks later. Keep only its binding so new input invalidates that
+    // checkpoint instead of creating an unrelated note.
+    let mut links = tx.prepare(
+        "SELECT project,source,data FROM session_links WHERE updated>0 AND updated<=?1 LIMIT 32",
     )?;
+    let old = links
+        .query_map([cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (project, source, json) in old {
+        let saved: Session = serde_json::from_str(&json)?;
+        if let Some(kept) = saved.binding_only() {
+            tx.execute(
+                "UPDATE session_links SET updated=0, offer=NULL, turn=NULL, data=?3
+                WHERE project=?1 AND source=?2",
+                params![project, source, serde_json::to_string(&kept)?],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM session_links WHERE project=?1 AND source=?2",
+                params![project, source],
+            )?;
+        }
+    }
     let mut stmt = tx.prepare(
         "SELECT project,handle,data FROM handoffs WHERE updated>0 AND updated<=?1 LIMIT 32",
     )?;
@@ -195,15 +220,38 @@ impl Session {
         Ok(())
     }
 
+    fn binding_only(self) -> Option<Self> {
+        let link = self.link.filter(|l| !l.handle.starts_with('@'))?;
+        Some(Self {
+            link: Some(link),
+            ..Self::default()
+        })
+    }
+
     pub fn get(db: &Connection, p: &Project, source: &str, now: i64) -> Result<Option<Self>> {
-        let row: Option<String> = db
+        let row: Option<(i64, String)> = db
             .query_row(
-                "SELECT data FROM session_links WHERE project=?1 AND source=?2 AND updated>?3",
-                params![p.key(), source, now - DAY],
-                |r| r.get(0),
+                "SELECT updated,data FROM session_links WHERE project=?1 AND source=?2",
+                params![p.key(), source],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(row.map(|s| serde_json::from_str(&s)).transpose()?)
+        let Some((updated, json)) = row else {
+            return Ok(None);
+        };
+        let session: Self = serde_json::from_str(&json)?;
+        if !(0..DAY).contains(&now.saturating_sub(updated)) {
+            return Ok(session.binding_only());
+        }
+        Ok(Some(session))
+    }
+
+    pub fn clear_task(tx: &Transaction, p: &Project, handle: &str) -> Result<()> {
+        tx.execute(
+            "DELETE FROM session_links WHERE project=?1 AND json_extract(data,'$.link.handle')=?2",
+            params![p.key(), handle],
+        )?;
+        Ok(())
     }
 
     pub fn by_offer(

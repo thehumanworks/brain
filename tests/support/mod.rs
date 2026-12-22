@@ -22,7 +22,11 @@ impl Lab {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("checkout/prototype");
         fs::create_dir_all(&repo).unwrap();
-        let db = dir.path().join("private state/data");
+        let db = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("private state/data");
         let lab = Self { dir, repo, db };
         lab.git(&["init", "-q"]);
         fs::write(lab.repo.join("retry.txt"), "fallback=1").unwrap();

@@ -247,7 +247,9 @@ pub(super) fn stamp(entries: &[Candidate]) -> Result<String> {
         .map(|c| {
             (
                 &c.handle,
-                c.note.as_ref().map(|n| &n.version),
+                c.note
+                    .as_ref()
+                    .map(|n| (&n.version, n.request.is_some(), n.answer.is_some())),
                 c.saved.as_ref().map(|s| s.revision),
             )
         })

@@ -156,6 +156,7 @@ pub fn checkpoint(
     let saved = journal::save(&tx, p, &edit, time)?;
     if saved.status == "done" {
         // Completed tasks are terminal and cannot absorb future work.
+        Session::clear_task(&tx, p, &edit.task)?;
         tx.execute(
             "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
             [p.key(), &edit.task],

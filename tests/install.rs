@@ -79,8 +79,7 @@ fn install_check_repeat_and_remove_all() {
     for root in skills {
         for name in ["brain-resume", "brain-checkpoint"] {
             let path = format!("{root}/{name}/SKILL.md");
-            let source =
-                Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("skills/{name}/SKILL.md"));
+            let source = Path::new("skills").join(name).join("SKILL.md");
             let installed = home.read(&path);
             assert!(installed.starts_with(&format!("---\nname: {name}\ndescription: ")));
             assert_eq!(installed, fs::read_to_string(source).unwrap());
@@ -148,7 +147,7 @@ fn explicit_overrides_and_shell_metacharacters() {
         &["--db", db, "install", "--claude", "--pi", "--codex"],
         true,
     );
-    let absolute = home.file(db);
+    let absolute = home.0.path().canonicalize().unwrap().join(db);
     let absolute = absolute.to_str().unwrap();
     for (file, agent) in [("cc/settings.json", "claude"), ("cx/hooks.json", "codex")] {
         let words = argv(&home.json(file)["hooks"]["Stop"][0]["hooks"][0]);
