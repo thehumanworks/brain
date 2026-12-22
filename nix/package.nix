@@ -57,6 +57,6 @@ python314Packages.buildPythonApplication {
     inherit (project) description;
     homepage = "https://github.com/thehumanworks/brain";
     mainProgram = "brain";
-    platforms = lib.platforms.linux;
+    platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }

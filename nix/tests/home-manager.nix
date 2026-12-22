@@ -6,6 +6,16 @@
 }:
 let
   inherit (pkgs) lib;
+  inherit (pkgs.stdenv.hostPlatform) isDarwin;
+  hasWatcher = config: config.systemd.user.services ? brain || config.launchd.agents ? brain;
+  environment =
+    config:
+    if isDarwin then
+      config.launchd.agents.brain.config.EnvironmentVariables
+    else
+      config.systemd.user.services.brain.Service.Environment;
+  codexPath = value: if isDarwin then { CODEX_HOME = value; } else [ ''"CODEX_HOME=${value}"'' ];
+
   configuration =
     extra:
     home-manager.lib.homeManagerConfiguration {
@@ -121,7 +131,7 @@ let
       pollInterval = 30;
       environment.CODEX_HOME = "/home/brain-test/a b/100%/$literal/\"quoted\"";
     };
-    systemd.user.startServices = false;
+    systemd.user.startServices = lib.mkIf (!isDarwin) false;
   };
   invalidEnvironment = evaluate {
     programs.brain = {
@@ -140,14 +150,10 @@ let
       }).programs.brain.pollInterval
     ).success;
 
-  tests = lib.runTests {
-    testDisabled = {
-      expr = disabled.systemd.user.services ? brain || builtins.elem brain disabled.home.packages;
+  systemdTests = {
+    testNoLaunchAgent = {
+      expr = enabled.launchd.agents ? brain;
       expected = false;
-    };
-    testDefaultPackage = {
-      expr = builtins.elem brain enabled.home.packages;
-      expected = true;
     };
     testDefaultCommand = {
       expr = enabled.systemd.user.services.brain.Service.ExecStart;
@@ -177,6 +183,75 @@ let
       expr = customized.systemd.user.services.brain.Service.Environment;
       expected = [ ''"CODEX_HOME=/home/brain-test/a b/100%%/$literal/\"quoted\""'' ];
     };
+    testOldNameStillWorks = {
+      expr = renamed.systemd.user.services.brain.Service.ExecStart;
+      expected = [ "${exe} watch --interval 30" ];
+    };
+  };
+  launchdTests = {
+    testLaunchAgent = {
+      expr = {
+        enabled = enabled.launchd.agents.brain.enable;
+        systemd = enabled.systemd.user.services ? brain;
+        inherit (enabled.launchd.agents.brain.config)
+          Label
+          ProgramArguments
+          RunAtLoad
+          KeepAlive
+          ThrottleInterval
+          ;
+      };
+      expected = {
+        enabled = true;
+        systemd = false;
+        Label = "local.brain";
+        ProgramArguments = [
+          exe
+          "watch"
+          "--interval"
+          "5"
+        ];
+        RunAtLoad = true;
+        KeepAlive = true;
+        ThrottleInterval = 30;
+      };
+    };
+    testOverrides = {
+      expr = {
+        installed = builtins.elem replacement customized.home.packages;
+        command = customized.launchd.agents.brain.config.ProgramArguments;
+        env = environment customized;
+      };
+      expected = {
+        installed = true;
+        command = [
+          (lib.getExe replacement)
+          "watch"
+          "--interval"
+          "30"
+        ];
+        env = codexPath "/home/brain-test/a b/100%/$literal/\"quoted\"";
+      };
+    };
+    testOldNameStillWorks = {
+      expr = renamed.launchd.agents.brain.config.ProgramArguments;
+      expected = [
+        exe
+        "watch"
+        "--interval"
+        "30"
+      ];
+    };
+  };
+  commonTests = {
+    testDisabled = {
+      expr = hasWatcher disabled || builtins.elem brain disabled.home.packages;
+      expected = false;
+    };
+    testDefaultPackage = {
+      expr = builtins.elem brain enabled.home.packages;
+      expected = true;
+    };
     testValidAssertions = {
       expr = lib.all (a: a.assertion) enabled.assertions;
       expected = true;
@@ -184,10 +259,6 @@ let
     testInvalidEnvironment = {
       expr = (builtins.tryEval invalidEnvironment.programs.brain.enable).success;
       expected = false;
-    };
-    testOldNameStillWorks = {
-      expr = renamed.systemd.user.services.brain.Service.ExecStart;
-      expected = [ "${exe} watch --interval 30" ];
     };
     testAgentsSettingsAreLeftAlone = {
       expr = {
@@ -200,13 +271,13 @@ let
           ]
           || lib.hasSuffix "brain-brief.ts" target
         ) (targets agents);
-        activation = lib.filter (lib.hasPrefix "brain") (lib.attrNames agents.home.activation);
+        activation = agents.home.activation ? brainHooks;
         claude = agents.programs.claude-code.settings;
         codex = agents.programs.codex.hooks;
       };
       expected = {
         files = [ ];
-        activation = [ ];
+        activation = false;
         claude = { };
         codex = { };
       };
@@ -256,26 +327,26 @@ let
       expr =
         map
           (
-            environment:
-            (evaluate {
+            overrides:
+            environment (evaluate {
               programs.brain = {
                 enable = true;
                 enableCodexIntegration = true;
-                inherit environment;
+                environment = overrides;
               };
               home.sessionVariables = {
                 CODEX_HOME = "/home/brain-test/default";
                 OTHER = "unrelated";
               };
-            }).systemd.user.services.brain.Service.Environment
+            })
           )
           [
             { }
             { CODEX_HOME = "/home/brain-test/explicit"; }
           ];
       expected = [
-        [ ''"CODEX_HOME=/home/brain-test/default"'' ]
-        [ ''"CODEX_HOME=/home/brain-test/explicit"'' ]
+        (codexPath "/home/brain-test/default")
+        (codexPath "/home/brain-test/explicit")
       ];
     };
     testInstallHooksRunsAfterHomeManagersOwnWrites = {
@@ -350,22 +421,51 @@ let
       ];
     };
   };
+  tests = lib.runTests (commonTests // (if isDarwin then launchdTests else systemdTests));
 in
 assert lib.assertMsg (tests == [ ]) "Home Manager module tests failed: ${builtins.toJSON tests}";
 pkgs.runCommand "brain-home-manager-check" { } ''
-  # Build the actual unit files generated by Home Manager, not just option values.
   mkdir -p "$out"
-  cp ${enabled.xdg.configFile."systemd/user/brain.service".source} "$out/default.service"
-  cp ${customized.xdg.configFile."systemd/user/brain.service".source} "$out/custom.service"
-  grep -Fx ${lib.escapeShellArg "ExecStart=${lib.getExe brain} watch --interval 5"} "$out/default.service"
-  grep -Fx ${lib.escapeShellArg "ExecStart=${lib.getExe replacement} watch --interval 30"} "$out/custom.service"
-  grep -Fx 'WantedBy=default.target' "$out/default.service"
+  ${
+    if isDarwin then
+      ''
+        cp ${enabled.home.activationPackage}/LaunchAgents/local.brain.plist "$out/default.plist"
+        cp ${customized.home.activationPackage}/LaunchAgents/local.brain.plist "$out/custom.plist"
+        ${pkgs.python314}/bin/python - "$out" <<'PYTEST'
+        import pathlib, plistlib, sys
+        root = pathlib.Path(sys.argv[1])
+        cases = [
+            ("default", "${exe} watch --interval 5", {}),
+            ("custom", "${lib.getExe replacement} watch --interval 30",
+             {"CODEX_HOME": '/home/brain-test/a b/100%/$literal/"quoted"'}),
+        ]
+        for name, command, env in cases:
+            plist = plistlib.loads((root / f"{name}.plist").read_bytes())
+            assert plist["Label"] == "local.brain"
+            assert command in " ".join(plist["ProgramArguments"])
+            assert plist.get("EnvironmentVariables", {}) == env
+            assert plist["StandardOutPath"] == plist["StandardErrorPath"] == "/home/brain-test/Library/Logs/brain.log"
+            assert plist["ProcessType"] == "Background" and plist["LowPriorityIO"] and plist["Nice"] == 10
+        PYTEST
+      ''
+    else
+      ''
+        cp ${enabled.xdg.configFile."systemd/user/brain.service".source} "$out/default.service"
+        cp ${customized.xdg.configFile."systemd/user/brain.service".source} "$out/custom.service"
+        grep -Fx ${lib.escapeShellArg "ExecStart=${lib.getExe brain} watch --interval 5"} "$out/default.service"
+        grep -Fx ${lib.escapeShellArg "ExecStart=${lib.getExe replacement} watch --interval 30"} "$out/custom.service"
+        grep -Fx 'WantedBy=default.target' "$out/default.service"
+      ''
+  }
 
   # brain's step comes after Home Manager's merges into the agents' settings, in the real
   # activation script, and one without those steps still builds.
   activate=${hooksWithAgents.activationPackage}/activate
   test -e ${hooksAlone.activationPackage}/activate
   line() { grep -nF -m1 "$1" "$activate" | cut -d: -f1; }
+  ${lib.optionalString isDarwin ''
+    test "$(line '"brainLogs"')" -lt "$(line '"setupLaunchAgents"')"
+  ''}
   test "$(line '"claudeCodeSettings"')" -lt "$(line 'brainHooks=()')"
   test "$(line '"codexMutableSettings"')" -lt "$(line 'brainHooks=()')"
 

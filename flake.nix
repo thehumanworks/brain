@@ -20,7 +20,8 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-      ];
+      ]
+      ++ nixpkgs.lib.platforms.darwin;
       forAllSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
     in

@@ -114,8 +114,11 @@ into `~/.pi/agent/extensions/`.
 
 ## Nix
 
-The flake supports `x86_64-linux` and `aarch64-linux`. Enable `nix-command` and
-`flakes`. On NixOS use `nix.settings.experimental-features = [ "nix-command" "flakes" ];`.
+The flake ships packages for Apple Silicon (`aarch64-darwin`) and Linux
+(`x86_64-linux` and `aarch64-linux`). On Intel Macs the Home Manager module
+uses the host’s nixpkgs if it still supports `x86_64-darwin` and Python 3.14
+(evaluated with 26.05). Enable `nix-command` and `flakes`.
+On NixOS use `nix.settings.experimental-features = [ "nix-command" "flakes" ];`.
 
 ### Run or install
 
@@ -134,7 +137,7 @@ The default package and app each have a `brain` alias. `nix shell .` puts the
 packaged command on PATH temporarily. `nix profile add .` installs a local checkout.
 The package supplies its own Python and dependencies.
 
-### Home Manager or NixOS
+### Home Manager, nix-darwin or NixOS
 
 Add this input to your configuration’s `flake.nix`.
 
@@ -143,8 +146,8 @@ inputs.brain.url = "github:thehumanworks/brain";
 ```
 
 Pass `inputs` via `extraSpecialArgs = { inherit inputs; };` in standalone Home Manager,
-`specialArgs = { inherit inputs; };` in NixOS or `home-manager.extraSpecialArgs` in
-Home Manager inside NixOS. For a package-only installation use this Home Manager module.
+`specialArgs = { inherit inputs; };` in NixOS or nix-darwin, or `home-manager.extraSpecialArgs`
+in Home Manager inside either. For a package-only installation on a flake target use this Home Manager module.
 
 ```nix
 { inputs, pkgs, ... }:
@@ -162,7 +165,7 @@ For a system-wide NixOS installation use this module.
 }
 ```
 
-The package uses the repository’s pinned nixpkgs. To share your own compatible
+Flake packages use the repository’s pinned nixpkgs. To share your own compatible
 revision set `inputs.brain.inputs.nixpkgs.follows = "nixpkgs";`. It must supply
 `python314Packages` and the APIs used by the flake.
 
@@ -192,7 +195,7 @@ Home Manager user configuration. Replace any hand-written watcher. If you used
 
 | Option | Default | Purpose |
 |---|---|---|
-| `programs.brain.enable` | `false` | Install the CLI and enable the systemd user watcher. |
+| `programs.brain.enable` | `false` | Install the CLI and enable the launchd or systemd watcher. |
 | `programs.brain.pollInterval` | `5` | Positive integer seconds between scans and incremental index updates. |
 | `programs.brain.package` | This flake's package | Override the package installed and run by the service. |
 | `programs.brain.environment` | `{}` | Environment variables for custom transcript paths or `BRAIN_DB`. |
@@ -202,14 +205,18 @@ Existing per-agent options keep their selections. An explicit `installHooks = fa
 disables the activation step. Former `services.brain.*` names still work with a warning.
 Use literal, absolute paths in `environment` and keep secrets out of the Nix store.
 
-The user service starts at login, scans immediately and polls without overlapping
-scans. It runs at low CPU and I/O priority and restarts after 30 seconds on exit.
-WSL needs a systemd user manager. Configure lingering separately for logged-out use.
-The module defaults `systemd.user.startServices` to `"sd-switch"` to apply package
-and interval changes. Explicit `false` and `"suggest"` settings are respected.
+The watcher starts at login, scans immediately and polls without overlapping scans.
+It runs at low CPU and I/O priority. Check it with `brain service status`.
 
-Inspect with `systemctl --user status brain` or `journalctl --user -u brain`.
-Home Manager owns this service file. Name the harnesses explicitly when running
+| Host | Watcher | Logs |
+|---|---|---|
+| macOS | launchd agent `local.brain` | `~/Library/Logs/brain.log` |
+| Linux or WSL | systemd user service `brain.service` | `journalctl --user -u brain` |
+
+On Linux the module defaults `systemd.user.startServices` to `"sd-switch"` to apply
+package and interval changes. Explicit `false` and `"suggest"` settings are respected.
+WSL needs a systemd user manager. Configure lingering separately for logged-out use.
+Home Manager owns the watcher. Name the harnesses explicitly when running
 `brain install` to avoid writing a second service definition.
 
 ### Agent hooks with Home Manager

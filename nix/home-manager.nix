@@ -7,6 +7,14 @@
 }:
 let
   cfg = config.programs.brain;
+  inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+  command = [
+    (lib.getExe cfg.package)
+    "watch"
+    "--interval"
+    (toString cfg.pollInterval)
+  ];
+  log = "${home}/Library/Logs/brain.log";
   # Environment= uses systemd quoting, not shell quoting. Escape specifiers,
   # but leave $ literal (unlike ExecStart=, Environment= does not expand it).
   quoteEnvironment = value: builtins.toJSON (lib.replaceStrings [ "%" ] [ "%%" ] value);
@@ -122,8 +130,10 @@ in
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = brainPackages.${pkgs.stdenv.hostPlatform.system}.default;
-      defaultText = lib.literalExpression "inputs.brain.packages.${pkgs.stdenv.hostPlatform.system}.default";
+      # Intel Macs need a nixpkgs that still supports the host, such as 26.05.
+      default =
+        brainPackages.${pkgs.stdenv.hostPlatform.system}.default or (pkgs.callPackage ./package.nix { });
+      defaultText = "Brain’s flake package, built with the host’s nixpkgs if the flake lacks this platform";
       description = "The brain package to install and run.";
     };
 
@@ -176,8 +186,8 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = pkgs.stdenv.hostPlatform.isLinux;
-        message = "programs.brain requires Linux with a systemd user manager.";
+        assertion = isLinux || isDarwin;
+        message = "programs.brain requires Linux or macOS.";
       }
       {
         assertion = lib.all (name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null) (
@@ -203,12 +213,11 @@ in
       ] installHooks
     );
 
-    # Respect an explicit user preference not to start services at activation.
-    systemd.user.startServices = lib.mkDefault "sd-switch";
-    systemd.user.services.brain = {
+    systemd.user.startServices = lib.mkIf isLinux (lib.mkDefault "sd-switch");
+    systemd.user.services.brain = lib.mkIf isLinux {
       Unit.Description = "Index Claude Code, Codex and Pi conversation history";
       Service = {
-        ExecStart = "${lib.getExe cfg.package} watch --interval ${toString cfg.pollInterval}";
+        ExecStart = lib.concatStringsSep " " command;
         Environment = lib.mapAttrsToList (name: value: quoteEnvironment "${name}=${value}") paths;
         Restart = "always";
         RestartSec = 30;
@@ -216,6 +225,30 @@ in
         IOSchedulingClass = "idle";
       };
       Install.WantedBy = [ "default.target" ];
+    };
+
+    # launchd opens the log before starting the watcher, even on first login.
+    home.activation.brainLogs = lib.mkIf isDarwin (
+      lib.hm.dag.entryBetween [ "setupLaunchAgents" ] [ "writeBoundary" ] ''
+        run mkdir -p ${lib.escapeShellArg (builtins.dirOf log)}
+      ''
+    );
+    launchd.agents.brain = lib.mkIf isDarwin {
+      enable = true;
+      config = {
+        # Match the CLI so `brain service status` sees the managed job.
+        Label = "local.brain";
+        ProgramArguments = command;
+        EnvironmentVariables = lib.mkIf (paths != { }) paths;
+        RunAtLoad = true;
+        KeepAlive = true;
+        ThrottleInterval = 30;
+        ProcessType = "Background";
+        Nice = 10;
+        LowPriorityIO = true;
+        StandardOutPath = log;
+        StandardErrorPath = log;
+      };
     };
   };
 }
