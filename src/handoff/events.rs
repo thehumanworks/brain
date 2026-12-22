@@ -425,11 +425,23 @@ fn hint(store: &Store, reference: &str) -> Result<Option<String>> {
     Ok((output.len() < 512).then_some(output))
 }
 
-fn excerpt(input: &str) -> (String, bool) {
+pub(super) fn excerpt(input: &str) -> (String, bool) {
+    // Match the end of a name. DB_PASSWORD and "clientSecret" are credentials,
+    // tokenizer and max_tokens are not.
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)(?:\b(?:password|passwd|token|api[_ -]?key|secret|authorization|cookie)\b\s*[:=]|\bbearer\s+\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[a-z0-9_-]{12}|-----BEGIN [\w ]*PRIVATE KEY-----)"
-    ).unwrap()
+        Regex::new(concat!(
+            r"(?i)(?:password|passwd|passphrase|token|secret|credentials?|authorization|cookie",
+            r"|(?:api|access|secret|private|signing|encryption)[_ -]?key(?:_base)?)",
+            r#"\b["'`]?\s*[:=]"#,
+            r"|--[a-z-]*(?:password|token|secret|api-key)\s+\S",
+            r"|\bbearer\s+\S",
+            r"|\b(?:sk-|[rs]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-",
+            r"|A[KS]IA|whsec_)[a-z0-9_-]{12}|\b(?:AIza|npm_|hf_)[a-z0-9_-]{30}",
+            r"|\beyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8}",
+            r"|\b[a-z][a-z0-9+.-]*://[^\s/:@]*:[^\s/@]+@",
+            r"|-----BEGIN [\w ]*PRIVATE KEY-----",
+        ))
+        .unwrap()
     });
     if SENSITIVE.is_match(input) {
         return ("[sensitive text omitted]".into(), true);

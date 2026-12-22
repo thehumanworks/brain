@@ -666,6 +666,41 @@ fn a_session_can_return_to_its_own_task_or_mistype_one_without_losing_correction
 }
 
 #[test]
+fn common_credential_shapes_are_omitted() {
+    for secret in [
+        "password: hunter2",
+        "DB_PASSWORD=hunter2",
+        "AWS_SECRET_ACCESS_KEY=abcd",
+        r#"{"clientSecret": "abcd"}"#,
+        "'api_key' => 'abcd'",
+        "run it with --token abcd",
+        "postgres://admin:hunter2@db.internal/app",
+        "Authorization: Basic abcd",
+        "bearer abcdefgh",
+        "sk_live_abcdefghijklmnop",
+        "glpat-abcdefghijklmnop",
+        "AIzaSyabcdefghijklmnopqrstuvwxyz0123456",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+    ] {
+        assert_eq!(
+            events::excerpt(secret).0,
+            "[sensitive text omitted]",
+            "{secret}"
+        );
+    }
+    for plain in [
+        "Raise max_tokens: 4096 and count tokens = 12",
+        "Fix the tokenizer: it drops spaces",
+        "See https://example.org:8080/docs and mail a@example.org",
+        "The password reset page fails",
+        "Read npm_lifecycle_event and hf_transformers_cache",
+    ] {
+        assert_eq!(events::excerpt(plain), (plain.into(), false));
+    }
+}
+
+#[test]
 fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Result<()> {
     let f = Fixture::new(true);
     f.first();

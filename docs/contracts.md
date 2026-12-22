@@ -78,8 +78,9 @@ is considered. The header format can change. No conversation index is built.
 A missing or unfamiliar header may prevent detection. Use
 `BRAIN_NO_CAPTURE=1` for unattended jobs and private sessions.
 
-Automatic excerpts omit some common credential patterns. The filter is
-imperfect. Avoid sensitive prompts in enrolled projects. Tool output and
+Automatic excerpts omit text with common credential shapes, such as
+`DB_PASSWORD=`, `"apiKey":`, `--token VALUE`, provider key prefixes and URLs
+with a password. The filter is imperfect. Avoid sensitive prompts in enrolled projects. Tool output and
 attachments are excluded, but an assistant may repeat them in its reply.
 Checkpoints, exported Markdown and text passed as command arguments are your
 responsibility. Review the destination before opening context in another model.
