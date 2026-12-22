@@ -62,7 +62,9 @@ takes precedence. A report that a check passed is a claim to verify.
 
 Automatic notes store at most 1 KiB each of request and reply. When a short
 answer depends on an earlier request, Brain may keep one extra bounded request
-and require review. The 24-hour lifetime is measured from the last update.
+and require review. A shortened reply sets `excerpts_only` and does not withdraw
+the next step of a checkpoint saved for that turn. A shortened request does,
+unless the session that received it made the save. The 24-hour lifetime is measured from the last update.
 Reads omit expired prose. A bounded cleanup runs on writes, so old bytes can
 remain on disk until the next activity. A metadata-only record preserves any
 invalidation of a durable checkpoint. Offers expire after 15 minutes or on a

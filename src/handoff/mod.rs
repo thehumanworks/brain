@@ -187,6 +187,9 @@ fn checkpoint_with(
         }
         if turn.is_some() {
             note.conflict = false;
+            if note.requested_by.is_some() && note.requested_by == edit.source {
+                note.limited = false;
+            }
         }
         if note.generation.is_none() {
             note.source = edit.source.clone();

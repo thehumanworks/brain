@@ -227,6 +227,7 @@ fn show(v: &Value, md: bool) {
         ("goal", "Goal"),
         ("progress", "Saved progress"),
         ("reported_reply", "Reported reply"),
+        ("excerpts_only", "Shortened text"),
         ("evidence", "Reported evidence"),
         ("next_step", "Next check"),
         ("unverified_next", "Unverified plan"),

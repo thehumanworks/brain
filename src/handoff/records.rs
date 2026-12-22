@@ -35,7 +35,14 @@ pub(super) struct Note {
     pub request: Option<String>,
     pub previous_request: Option<String>,
     pub answer: Option<String>,
+    /// The stored request lacks context that only its own session had.
     pub limited: bool,
+    /// Some stored text was shortened or omitted, in the request or the reply.
+    #[serde(default)]
+    pub partial: bool,
+    /// The session that received the request. A reader only sees the excerpt.
+    #[serde(default)]
+    pub requested_by: Option<String>,
     pub conflict: bool,
     pub head: Option<String>,
     pub updated: i64,

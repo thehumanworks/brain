@@ -559,6 +559,40 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
 }
 
 #[test]
+fn a_long_reply_keeps_the_checkpoint_its_author_covered() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, &"Investigate this log line. ".repeat(80));
+    f.save(0, f.get("sender")["turn"].as_str())?;
+    f.event("sender", "Stop", 1, &"Verified another case. ".repeat(80));
+    let saved = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(saved["kind"], "checkpoint", "{saved}");
+    assert_eq!(saved["next_step"], "Roll out");
+    assert_eq!(saved["excerpts_only"], true);
+
+    f.submit(2, &"Do not ship. ".repeat(200));
+    let review = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(review["reason"], "incomplete_capture");
+    assert!(review["next_step"].is_null());
+
+    // A reader has only the excerpt, so its save cannot vouch for the rest.
+    let r = f.offer("reader");
+    let seen = open(&f.store, &f.p, &r, Some("codex:reader"))?.unwrap();
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        progress: "Read the excerpt".into(),
+        next_step: Some("Roll out".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, seen["turn"].as_str())?;
+    let still = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(still["reason"], "incomplete_capture");
+    assert!(still["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
 fn naming_a_shared_draft_keeps_the_other_sessions_corrections_attached() -> Result<()> {
     let f = Fixture::new(true);
     f.event("sender", "SessionStart", 0, "");

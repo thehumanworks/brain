@@ -258,6 +258,7 @@ fn capture(
                     let (text, limited) = excerpt(prompt);
                     let note = Note {
                         source: Some(source.into()),
+                        requested_by: Some(source.into()),
                         phase: Phase::Pending,
                         request: Some(text),
                         limited: limited || attach || prompt.is_empty(),
@@ -303,7 +304,7 @@ fn capture(
                     let (text, limited) = excerpt(answer);
                     n.phase = Phase::Answered;
                     n.answer = Some(text);
-                    n.limited |= limited || data["truncated"] == true;
+                    n.partial |= limited || data["truncated"] == true;
                     n.head = head;
                 }
                 if n.phase != Phase::Answered {
@@ -361,6 +362,7 @@ fn submit(
             fresh.conflict = true;
         }
     }
+    fresh.partial = fresh.limited;
     fresh.save(tx, p, &handle, time)?;
     s.bind(&handle, &fresh);
     s.turn = Some(nonce()?);

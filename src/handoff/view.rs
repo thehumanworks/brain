@@ -85,6 +85,12 @@ impl Candidate {
         }
     }
 
+    /// The saved revision was written with knowledge of the latest request.
+    fn covered(&self) -> bool {
+        let covered = self.note.as_ref().and_then(|n| n.covered_revision);
+        covered.is_some() && covered == self.saved.as_ref().map(|c| c.revision)
+    }
+
     fn reason(&self, gap: bool) -> Option<&'static str> {
         if gap {
             return Some("missed_event");
@@ -93,7 +99,8 @@ impl Candidate {
             if note.conflict {
                 return Some("concurrent_work");
             }
-            if note.limited {
+            // A shortened reply takes nothing away from an explicit save.
+            if note.limited || (note.partial && !self.covered()) {
                 return Some("incomplete_capture");
             }
             if matches!(note.phase, Phase::Uncertain) {
@@ -104,7 +111,7 @@ impl Candidate {
             if c.status == "done" {
                 return Some("completed");
             }
-            if self.note.as_ref().and_then(|n| n.covered_revision) != Some(c.revision) {
+            if !self.covered() {
                 return Some(match self.note.as_ref().map(|n| n.phase) {
                     Some(Phase::Pending | Phase::Interrupted) => "newer_unanswered_request",
                     Some(Phase::Answered) => "newer_request",
@@ -166,6 +173,9 @@ impl Candidate {
             }
             if n.source.is_some() {
                 out["latest_source"] = json!(n.source);
+            }
+            if n.limited || n.partial {
+                out["excerpts_only"] = json!(true);
             }
         }
         if let Some(reason) = reason {
