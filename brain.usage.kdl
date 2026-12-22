@@ -1,0 +1,54 @@
+name "brain"
+bin "brain"
+about "Continue a local task across Claude Code, Codex and Pi."
+flag "--db <path>" global=#true help="Use <path>.tasks for the journal (default $BRAIN_DB or the local data directory)"
+flag "--usage-spec" help="Print the embedded Usage command specification"
+
+flagset "location" {
+    flag "--path <dir>" help="Use this working directory instead of the current one"
+    flag "--json" help="Emit JSON for an agent or script"
+}
+
+cmd "resume" help="List open work or check one handover in this checkout" {
+    use "location"
+    arg "[task]" help="Exact task ID or automatic note ID"
+    flag "--open <reference>" help="Recheck and consume a reference offered by a hook"
+    flag "--revision <number>" help="Inspect a specific historical checkpoint"
+    flag "--current" help="Show this agent’s bound task and turn token"
+    flag "--markdown" help="Export one handover as portable Markdown"
+}
+cmd "checkpoint" help="Save progress with an expected revision and optional file checks" {
+    use "location"
+    arg "<task>" help="Stable project-local identifier such as retry-timeout"
+    flag "--goal <text>" help="Goal for a new task, fixed after creation"
+    flag "--progress <text>" required=#true help="Current state, replacing the prior summary"
+    flag "--next <text>" help="Next check or unblock condition, required unless done"
+    flag "--expect <revision>" help="Current revision when updating (default 0 for creation)"
+    flag "--status <state>" help="active (default), blocked or done" {
+        choices "active" "blocked" "done"
+    }
+    flag "--evidence <text>" help="Reported check and result, required for done"
+    flag "--file <path>" var=#true help="Track a checkout file for drift, repeat up to eight times"
+    flag "--source <agent:session>" help="Identify the originating session"
+    flag "--turn <token>" help="Bind this save to a turn from resume --current or --open"
+}
+
+flagset "targets" {
+    flag "--here" help="Manage capture for this project (alone affects only this project)"
+    flag "--claude" help="Manage Claude Code hooks and skills"
+    flag "--codex" help="Manage Codex hooks and skills"
+    flag "--pi" help="Manage the Pi extension and skills"
+    flag "--quiet" help="Suppress unchanged setup details"
+}
+cmd "install" help="Install adapters for selected or detected harnesses and optionally enable capture" {
+    use "targets"
+    flag "--check" help="Report setup issues without making changes"
+}
+cmd "uninstall" help="Remove owned integrations or disable capture for this project" {
+    use "targets"
+}
+cmd "_hook" hide=#true help="Read an installed harness event on standard input" {
+    arg "<harness>" {
+        choices "claude" "codex" "pi"
+    }
+}

@@ -1,0 +1,290 @@
+use anyhow::{Context, Result, bail, ensure};
+use brain::{
+    args::Args,
+    handoff,
+    install::{self, Action},
+    journal::{self, Save},
+    project::Project,
+    store::Store,
+};
+use serde_json::Value;
+use std::{env, io, path::Path, process::ExitCode};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("brain: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn source() -> Option<String> {
+    let mut ids = [
+        ("claude", "CLAUDE_CODE_SESSION_ID"),
+        ("codex", "CODEX_THREAD_ID"),
+        ("pi", "PI_SESSION_ID"),
+    ]
+    .into_iter()
+    .filter_map(|(h, k)| env::var(k).ok().map(|id| format!("{h}:{id}")))
+    .filter(|s| journal::valid_source(s));
+    let only = ids.next()?;
+    ids.next().is_none().then_some(only)
+}
+
+fn run() -> Result<()> {
+    let argv = env::args_os()
+        .map(|s| {
+            s.into_string()
+                .map_err(|_| anyhow::anyhow!("arguments must be UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let Some(args) = Args::parse(&argv)? else {
+        return Ok(());
+    };
+    let db = args.text("db");
+    if args.command() == "_hook" {
+        if let Ok(store) = Store::resolve(db)
+            && let Some(line) = handoff::hook(&store, args.required("harness")?, io::stdin().lock())
+        {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    let store = Store::resolve(db)?;
+    if matches!(args.command(), "install" | "uninstall") {
+        return setup(&args, store);
+    }
+    let p = Project::discover(Path::new(args.text("path").unwrap_or(".")))?;
+    match args.command() {
+        "brain" | "resume" => resume(&args, &store, &p),
+        "checkpoint" => {
+            let edit = Save {
+                task: args.required("task")?.into(),
+                progress: args.required("progress")?.into(),
+                goal: args.text("goal").map(String::from),
+                expect: args.integer("expect")?.unwrap_or(0),
+                next_step: args.text("next").map(String::from),
+                evidence: args.text("evidence").map(String::from),
+                status: args.text("status").unwrap_or("active").into(),
+                source: args.text("source").map(String::from).or_else(source),
+                files: args.files(),
+            };
+            let saved = handoff::checkpoint(&store, &p, edit, args.text("turn"))?;
+            if args.has("json") {
+                println!("{}", serde_json::to_string(&saved)?);
+            } else {
+                println!("{} r{} · {}", saved.task, saved.revision, saved.status);
+            }
+            Ok(())
+        }
+        _ => bail!("unknown command, see brain --help"),
+    }
+}
+
+fn setup(args: &Args, mut store: Store) -> Result<()> {
+    let action = match (args.command(), args.has("check")) {
+        ("uninstall", _) => Action::Uninstall,
+        (_, true) => Action::Check,
+        _ => Action::Install,
+    };
+    let here = args.has("here");
+    let quiet = args.has("quiet");
+    let harnesses: Vec<_> = ["claude", "codex", "pi"]
+        .into_iter()
+        .filter(|s| args.has(s))
+        .collect();
+    if !here || !harnesses.is_empty() {
+        let base = install::run(action, &harnesses, store.explicit.as_deref(), quiet, here)?;
+        if let Some(db) = base
+            && store.explicit.as_ref() != Some(&db)
+        {
+            store = Store::resolve(Some(db.to_str().context("invalid database path")?))?;
+        }
+    }
+    if here {
+        let project = Project::discover(Path::new("."))?;
+        match action {
+            Action::Check => store.check(&project)?,
+            Action::Install => store.enroll(&project, true)?,
+            Action::Uninstall => store.enroll(&project, false)?,
+        }
+        if !quiet {
+            let label = if action == Action::Uninstall {
+                "disabled"
+            } else {
+                "enabled"
+            };
+            println!("Automatic capture {label} for {}", project.root.display());
+        }
+    }
+    Ok(())
+}
+
+fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
+    let task = args.text("task");
+    let open = args.text("open");
+    let revision = args.integer("revision")?;
+    let current = args.has("current");
+    let md = args.has("markdown");
+    let json = args.has("json");
+    ensure!(!md || !json, "choose either --json or --markdown");
+    ensure!(
+        revision.is_none() || task.is_some(),
+        "--revision needs a task"
+    );
+    ensure!(
+        usize::from(task.is_some()) + usize::from(open.is_some()) + usize::from(current) <= 1,
+        "choose a task, --current or --open"
+    );
+    if store.paused(p) {
+        eprintln!(
+            "Automatic capture is paused here because a hook missed an event. Check the last session, then run 'brain install --here'."
+        );
+    }
+    let entry = if let Some(reference) = open {
+        handoff::open(store, p, reference, source().as_deref())
+            .map_err(|err| {
+                if matches!(err.downcast_ref::<rusqlite::Error>().and_then(|e|e.sqlite_error_code()),
+                        Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::CannotOpen)) {
+                    err.context("consuming a one-use reference needs write access to the journal. Ask for one-time approval of this exact lookup or inspect with 'brain resume'")
+                } else {err}
+            })?
+    } else if current {
+        let id = source().context("cannot identify one active harness session")?;
+        handoff::current(store, p, &id)?
+    } else if let Some(id) = task {
+        Some(handoff::read(store, p, id, revision)?)
+    } else {
+        ensure!(!md, "choose a task to export");
+        let rows = handoff::list(store, p)?;
+        if json {
+            println!("{}", serde_json::to_string(&rows)?);
+        } else if rows.is_empty() {
+            println!("No open handovers in this project.");
+        } else {
+            for row in rows {
+                summary(&row);
+            }
+        }
+        return Ok(());
+    };
+    if json {
+        println!("{}", serde_json::to_string(&entry)?);
+    } else if let Some(value) = entry {
+        show(&value, md);
+    } else {
+        println!("No current handover. Run brain resume to inspect open tasks.");
+    }
+    Ok(())
+}
+
+fn label(v: &Value) -> String {
+    let id = v["task"].as_str().unwrap_or("handover");
+    let rev = v["revision"]
+        .as_i64()
+        .map(|n| format!(" r{n}"))
+        .unwrap_or_default();
+    format!("{id}{rev}")
+}
+
+fn summary(v: &Value) {
+    let status = v["status"]
+        .as_str()
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default();
+    println!(
+        "{}{status} · {}",
+        label(v),
+        v["goal"].as_str().unwrap_or_default()
+    );
+}
+
+// Indented Markdown blocks keep prior agent text literal, including code fences.
+fn show(v: &Value, md: bool) {
+    if let Some(choices) = v["options"].as_array() {
+        println!("Choose a task with brain resume <task>.");
+        for c in choices {
+            summary(c);
+        }
+        return;
+    }
+    let title = label(v);
+    let kind = v["kind"].as_str().unwrap_or("handover");
+    if md {
+        println!(
+            "# Handover · {title}\n\n{kind} · Verify the current request and checkout before acting.\n"
+        );
+    } else {
+        println!("{title} · {kind}");
+    }
+    for (key, field) in [
+        ("reason", "Review"),
+        ("latest_request", "Latest request"),
+        ("previous_request", "Previous request"),
+        ("status", "Status"),
+        ("goal", "Goal"),
+        ("progress", "Saved progress"),
+        ("reported_reply", "Reported reply"),
+        ("excerpts_only", "Shortened text"),
+        ("evidence", "Reported evidence"),
+        ("next_step", "Next check"),
+        ("unverified_next", "Unverified plan"),
+        ("unblock_condition", "Unblock when"),
+        ("source", "Source"),
+        ("latest_source", "Last session"),
+        ("head", "Recorded HEAD"),
+        ("files", "Tracked files"),
+        ("changed_files", "Changed files"),
+        ("head_changed", "HEAD changed"),
+    ] {
+        let val = match &v[key] {
+            Value::String(s) => s.clone(),
+            Value::Array(a) if !a.is_empty() => a
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
+            Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        let val = if key == "reason" {
+            explain(&val).to_owned()
+        } else {
+            val.replace(char::is_control, " ")
+        };
+        if md {
+            println!("## {field}\n\n    {val}\n");
+        } else {
+            println!("  {field:<19} {val}");
+        }
+    }
+    if !md && let Some(token) = v["turn"].as_str() {
+        println!("  {:<19} {token}", "Turn");
+    }
+}
+
+fn explain(reason: &str) -> &str {
+    match reason {
+        "blocked" => "The task is blocked.",
+        "completed" => "This task is already complete.",
+        "files_changed" => "Named files changed or are unreadable. Inspect the diff.",
+        "head_changed" => "The recorded Git commit differs from this checkout.",
+        "head_unknown" => "Git HEAD could not be verified.",
+        "no_files_tracked" => "The writer did not name files to check.",
+        "unverified_checkpoint" => "This revision has no current turn information.",
+        "newer_request" => "A later request supersedes the recorded next step.",
+        "newer_unanswered_request" => "The newer request has no confirmed answer.",
+        "interrupted" => "The previous agent was interrupted.",
+        "unanswered_request" => "The latest request has no confirmed answer.",
+        "unconfirmed_turn" => "The answer could not be matched to a user turn.",
+        "incomplete_capture" => "Some context is missing or was deliberately omitted.",
+        "concurrent_work" => "Two sessions diverged. Review both handovers.",
+        "missed_event" => {
+            "A hook failed to record work. Check the source session, then run brain install --here."
+        }
+        "open_full_record" => "Read the full handover by task ID.",
+        _ => reason,
+    }
+}

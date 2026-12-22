@@ -8,19 +8,6 @@
 let
   cfg = config.programs.brain;
   inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
-  command = [
-    (lib.getExe cfg.package)
-    "watch"
-    "--interval"
-    (toString cfg.pollInterval)
-  ];
-  log = "${home}/Library/Logs/brain.log";
-  # Environment= uses systemd quoting, not shell quoting. Escape specifiers,
-  # but leave $ literal (unlike ExecStart=, Environment= does not expand it).
-  quoteEnvironment = value: builtins.toJSON (lib.replaceStrings [ "%" ] [ "%%" ] value);
-
-  # The agents `installHooks` sets up: those Home Manager configures, and those whose directory
-  # exists at the switch, as bare `brain install` would choose them.
   home = config.home.homeDirectory;
   # Keep previous selections without taking ownership of any agent settings.
   legacyOption = lib.mkOption {
@@ -63,8 +50,7 @@ let
       variable = "PI_CODING_AGENT_DIR";
       module = "pi-coding-agent";
       dir = paths.PI_CODING_AGENT_DIR or "${home}/.pi/agent";
-      # `brain install` replaces a link to the extension with a file, so one that Home Manager
-      # links (the `home.file` example in docs/setup.md) stays under Home Manager control.
+      # A declarative Pi link stays under Home Manager control.
       unless = "[[ $(realpath -m ${lib.escapeShellArg "${dir}/extensions/brain-brief.ts"}) == ${builtins.storeDir}/* ]]";
     }
   ];
@@ -79,20 +65,19 @@ let
       unless = lib.optionalString (agent ? unless) " && ! ${agent.unless}";
     in
     "if ${used}${unless}; then brainHooks+=(${agent.flag}); fi";
-  # The hooks name the profile's `brain`, which updates leave in place, rather than the store
-  # path: Codex would ask to trust the hook again after every update.
+  # Keep the command stable across upgrades so Codex can retain hook trust.
   profileBin = lib.escapeShellArg "${config.home.profileDirectory}/bin";
   environment = lib.escapeShellArgs (lib.mapAttrsToList (name: value: "${name}=${value}") paths);
-  index = lib.optionalString (
+  database = lib.optionalString (
     cfg.environment ? BRAIN_DB
   ) "--db ${lib.escapeShellArg cfg.environment.BRAIN_DB}";
   installHooks = ''
     brainHooks=()
     ${lib.concatMapStringsSep "\n" chooseAgent (if selected == [ ] then agents else selected)}
     if (( ''${#brainHooks[@]} )); then
-      run env PATH=${profileBin}:"$PATH" ${environment} ${lib.getExe cfg.package} ${index} \
+      run env PATH=${profileBin}:"$PATH" ${environment} ${lib.getExe cfg.package} ${database} \
         install --quiet "''${brainHooks[@]}" \
-        || warnEcho "brain: a hook is not set up, as said above; \`brain install --check\` shows them all"
+        || warnEcho "Brain could not install every adapter. Run \`brain install --check\` for details."
     fi
     unset brainHooks
   '';
@@ -126,7 +111,7 @@ in
     enableCodexIntegration = legacyOption;
     enablePiIntegration = legacyOption;
 
-    enable = lib.mkEnableOption "brain, with continuous indexing of local agent conversation history";
+    enable = lib.mkEnableOption "Brain local task handovers";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -137,16 +122,12 @@ in
       description = "The brain package to install and run.";
     };
 
+    # Accept old configurations during migration without starting a service.
     pollInterval = lib.mkOption {
-      type = lib.types.ints.positive;
-      default = 5;
-      example = 30;
-      description = ''
-        Seconds between transcript scans and incremental index updates.
-        A scan runs immediately on startup. Scans never overlap; if a scan
-        takes longer than this interval, the next starts when it finishes.
-        This does not delete or rebuild the index from scratch.
-      '';
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      visible = false;
+      description = "Deprecated. Brain no longer polls transcripts.";
     };
 
     environment = lib.mkOption {
@@ -157,10 +138,9 @@ in
         BRAIN_DB = "/home/alice/.local/share/brain/index.db";
       };
       description = ''
-        Environment variables for the watcher, such as CLAUDE_CONFIG_DIR,
-        CODEX_HOME, PI_CODING_AGENT_DIR, or BRAIN_DB. Use absolute paths;
-        shell variables and tilde are not expanded. Values are stored in the
-        Nix store and must not contain secrets. `installHooks` uses them too.
+        Variables passed to the adapter installer, such as CLAUDE_CONFIG_DIR,
+        CODEX_HOME, PI_CODING_AGENT_DIR, or BRAIN_DB. Use absolute paths.
+        These values enter the Nix store. Keep secrets out of them.
       '';
     };
 
@@ -176,9 +156,10 @@ in
         The installer merges hooks into writable settings and uses the stable profile
         path. An explicit `false` skips installation in either case.
 
-        A settings file Home Manager links from the store cannot be changed: the switch carries
-        on with a warning. Declare the hook in Nix (see Brain's docs/setup.md). Turning
-        this off leaves the hooks in place; `brain uninstall --claude --codex --pi` removes them.
+        No project is enrolled. Run `brain install --here` in each project to opt in.
+        Linked settings stay untouched and the switch continues with a warning.
+        Disabling this leaves adapters in place. To remove them, run
+        `brain uninstall --claude --codex --pi`.
       '';
     };
   };
@@ -199,10 +180,8 @@ in
 
     home.packages = [ cfg.package ];
 
-    # After Home Manager has linked its files, put `brain` in the profile and merged its own
-    # declarations into the agents' mutable settings, which would otherwise replace the
-    # lists that hold brain's hooks. Entries named here that are not there are left
-    # out of the order.
+    # Wait for the profile link and Home Manager's mutable settings merges.
+    # An earlier merge could be overwritten by the agent modules.
     home.activation.brainHooks = lib.mkIf cfg.installHooks (
       lib.hm.dag.entryAfter [
         "writeBoundary"
@@ -213,42 +192,8 @@ in
       ] installHooks
     );
 
-    systemd.user.startServices = lib.mkIf isLinux (lib.mkDefault "sd-switch");
-    systemd.user.services.brain = lib.mkIf isLinux {
-      Unit.Description = "Index Claude Code, Codex and Pi conversation history";
-      Service = {
-        ExecStart = lib.concatStringsSep " " command;
-        Environment = lib.mapAttrsToList (name: value: quoteEnvironment "${name}=${value}") paths;
-        Restart = "always";
-        RestartSec = 30;
-        Nice = 10;
-        IOSchedulingClass = "idle";
-      };
-      Install.WantedBy = [ "default.target" ];
-    };
-
-    # launchd opens the log before starting the watcher, even on first login.
-    home.activation.brainLogs = lib.mkIf isDarwin (
-      lib.hm.dag.entryBetween [ "setupLaunchAgents" ] [ "writeBoundary" ] ''
-        run mkdir -p ${lib.escapeShellArg (builtins.dirOf log)}
-      ''
-    );
-    launchd.agents.brain = lib.mkIf isDarwin {
-      enable = true;
-      config = {
-        # Match the CLI so `brain service status` sees the managed job.
-        Label = "local.brain";
-        ProgramArguments = command;
-        EnvironmentVariables = lib.mkIf (paths != { }) paths;
-        RunAtLoad = true;
-        KeepAlive = true;
-        ThrottleInterval = 30;
-        ProcessType = "Background";
-        Nice = 10;
-        LowPriorityIO = true;
-        StandardOutPath = log;
-        StandardErrorPath = log;
-      };
-    };
+    warnings = lib.optional (
+      cfg.pollInterval != null
+    ) "Remove programs.brain.pollInterval. Brain no longer runs a background watcher.";
   };
 }

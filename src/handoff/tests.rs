@@ -1,0 +1,761 @@
+//! Rust-side interleavings corresponding to formal/Handover.tla. The store and
+//! hook parser are real. open_with supplies a deterministic scheduling point.
+use super::*;
+use crate::project::tests::git;
+use proptest::prelude::*;
+use std::{fs, sync::Barrier, thread};
+use tempfile::TempDir;
+
+struct Fixture {
+    _dir: TempDir,
+    store: Store,
+    p: Project,
+}
+
+impl Fixture {
+    fn new(git_repo: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        fs::create_dir(&root).unwrap();
+        if git_repo {
+            git(&root, &["init", "-q"]);
+            fs::write(root.join("input"), "1").unwrap();
+            git(&root, &["add", "input"]);
+            git(&root, &["commit", "-qm", "init"]);
+        }
+        let p = Project::discover(&root).unwrap();
+        let store = Store::resolve(dir.path().join("db").to_str()).unwrap();
+        store.enroll(&p, true).unwrap();
+        Self {
+            _dir: dir,
+            store,
+            p,
+        }
+    }
+
+    fn event(&self, id: &str, name: &str, turn: u8, text: &str) -> Option<String> {
+        let e = json!({"hook_event_name":name,"cwd":self.p.cwd,"session_id":id,"source":"startup",
+            "turn_id":format!("t{turn}"),"prompt":text,"last_assistant_message":text});
+        hook(&self.store, "codex", e.to_string().as_bytes())
+    }
+    fn submit(&self, turn: u8, text: &str) {
+        assert!(
+            self.event("sender", "UserPromptSubmit", turn, text)
+                .is_none()
+        );
+    }
+    fn offer(&self, id: &str) -> String {
+        assert!(self.event(id, "SessionStart", 0, "").is_none());
+        let pointer = self.event(id, "UserPromptSubmit", 1, "continue").unwrap();
+        let v: Value = serde_json::from_str(&pointer).unwrap();
+        let line = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap();
+        let args = shell_words::split(line).unwrap();
+        args[args.len() - 2].clone()
+    }
+    fn get(&self, id: &str) -> Value {
+        current(&self.store, &self.p, &format!("codex:{id}"))
+            .unwrap()
+            .unwrap()
+    }
+    fn save(&self, expect: i64, turn: Option<&str>) -> Result<Checkpoint> {
+        let update = Save {
+            task: "retries".into(),
+            expect,
+            source: Some("codex:sender".into()),
+            goal: Some("Fix retries".into()),
+            progress: "One check passed".into(),
+            next_step: Some("Roll out".into()),
+            files: Some(vec!["input".into()]),
+            ..Save::default()
+        };
+        checkpoint(&self.store, &self.p, update, turn)
+    }
+    fn first(&self) {
+        self.event("sender", "SessionStart", 0, "");
+        self.submit(1, "Run the retry test");
+        let status = self.get("sender");
+        self.save(0, status["turn"].as_str()).unwrap();
+    }
+}
+
+#[test]
+fn checked_opens_compare_versions_again_after_verification() -> Result<()> {
+    for event in ["Stop", "Interrupt", "UserPromptSubmit", "Checkpoint"] {
+        let f = Fixture::new(true);
+        f.first();
+        let reference = f.offer("observer");
+        let open = open_with(&f.store, &f.p, &reference, Some("codex:observer"), || {
+            match event {
+                "Checkpoint" => {
+                    f.save(1, f.get("sender")["turn"].as_str())?;
+                }
+                "UserPromptSubmit" => f.submit(2, "Do not ship"),
+                other => {
+                    f.event("sender", other, 1, "Status changed");
+                }
+            }
+            Ok(())
+        })?;
+        assert!(open.is_none(), "{event} must invalidate an offer");
+        assert!(current(&f.store, &f.p, "codex:observer")?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn exactly_one_reader_can_consume_an_offer() {
+    let f = Fixture::new(true);
+    f.first();
+    let reference = f.offer("receiver");
+    assert!(open(&f.store, &f.p, &reference, None).unwrap().is_none());
+    assert!(
+        open(&f.store, &f.p, &reference, Some("pi:receiver"))
+            .unwrap()
+            .is_none()
+    );
+    let ready = Barrier::new(2);
+    let race = || {
+        open_with(&f.store, &f.p, &reference, Some("codex:receiver"), || {
+            ready.wait();
+            Ok(())
+        })
+        .unwrap()
+    };
+    let outcomes = thread::scope(|s| {
+        let a = s.spawn(race);
+        let b = s.spawn(race);
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(outcomes.iter().flatten().count(), 1);
+    assert_eq!(f.get("receiver")["task"], "retries");
+}
+
+#[test]
+fn a_correction_invalidates_turn_tokens_and_unlinked_next_steps() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    let old = f.get("sender");
+    assert_eq!(old["kind"], "checkpoint");
+    f.submit(2, "Do not ship");
+    assert!(f.save(1, old["turn"].as_str()).is_err());
+    f.save(1, None)?;
+    f.event("sender", "Stop", 2, "Acknowledged");
+    let live = f.get("sender");
+    assert_eq!(live["revision"], 2);
+    assert_eq!(live["reason"], "newer_request");
+    assert!(live["next_step"].is_null());
+    let historical = read(&f.store, &f.p, "retries", Some(1))?;
+    assert_eq!(historical["kind"], "historical");
+    assert_eq!(historical["next_step"], "Roll out");
+    let mut update = f.save(2, live["turn"].as_str())?;
+    assert_eq!(update.revision, 3);
+    assert_eq!(f.get("sender")["kind"], "checkpoint");
+    update.status = "done".into();
+    let edit = Save {
+        task: update.task,
+        status: update.status,
+        expect: 3,
+        progress: "Checked".into(),
+        ..Save::default()
+    };
+    assert!(checkpoint(&f.store, &f.p, edit.clone(), None).is_err());
+    checkpoint(
+        &f.store,
+        &f.p,
+        Save {
+            evidence: Some("test passed".into()),
+            ..edit
+        },
+        None,
+    )?;
+    assert!(f.save(4, None).is_err());
+    assert!(list(&f.store, &f.p)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn concurrent_sources_diverge_without_losing_their_requests() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    let reference = f.offer("other");
+    let received = open(&f.store, &f.p, &reference, Some("codex:other"))?.unwrap();
+    f.submit(2, "Do not restart");
+    f.event("other", "UserPromptSubmit", 2, "Inspect logs first");
+    assert!(f.save(1, received["turn"].as_str()).is_err());
+    let entries = list(&f.store, &f.p)?;
+    assert_eq!(entries.len(), 2);
+    let mut requests = Vec::new();
+    for entry in entries {
+        let rec = read(&f.store, &f.p, entry["task"].as_str().unwrap(), None)?;
+        assert_eq!(rec["reason"], "concurrent_work");
+        requests.push(rec["latest_request"].as_str().unwrap().to_owned());
+    }
+    requests.sort();
+    assert_eq!(requests, ["Do not restart", "Inspect logs first"]);
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(40))]
+    #[test]
+    fn only_the_latest_turn_can_finish(steps in prop::collection::vec((0u8..5, 1u8..9),1..22)) {
+        let f=Fixture::new(false);
+        f.event("sender","SessionStart",0,"");
+        let mut turn=1;
+        let mut final_state="pending";
+        let mut answer=Value::Null;
+        f.submit(turn,"request 1");
+        for (op,callback) in steps {
+            if op==0 {
+                turn+=1;
+                final_state="pending";
+                answer=Value::Null;
+                f.submit(turn,&format!("request {turn}"));
+            } else {
+                let name=match op {1=>"Stop",2=>"StopFailure",3=>"Interrupt",_=>"UserPromptSubmit"};
+                if op==4 && callback>turn {continue;}
+                let text=if op==4 {format!("request {callback}")} else {format!("result {callback}")};
+                f.event("sender",name,callback,&text);
+                if callback==turn && final_state=="pending" && op!=4 {
+                    final_state=if op==1 {"answered"} else {"interrupted"};
+                    if op==1 {answer=json!(text);}
+                }
+            }
+            let rec=f.get("sender");
+            prop_assert_eq!(rec["latest_request"].as_str().unwrap(),format!("request {turn}"));
+            prop_assert_eq!(&rec["reported_reply"],&answer);
+            prop_assert_eq!(rec["status"].as_str().unwrap(),final_state);
+        }
+    }
+}
+
+#[test]
+fn continue_after_an_interruption_does_not_lose_the_next_response() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, "Find the failing case");
+    f.event("sender", "Stop", 1, "Only verified the happy path");
+    let r = f.offer("receiver");
+    let receipt = open(&f.store, &f.p, &r, Some("codex:receiver"))?.unwrap();
+    assert_eq!(receipt["reported_reply"], "Only verified the happy path");
+    f.event("receiver", "Interrupt", 1, "");
+    let prior = f.get("receiver");
+    assert!(
+        prior.get("reported_reply").is_none(),
+        "stale reply attributed to receiver"
+    );
+    assert_eq!(prior["status"], "interrupted");
+    assert!(
+        f.event("receiver", "UserPromptSubmit", 2, "Continue")
+            .is_none()
+    );
+    f.event("receiver", "Stop", 2, "Verified the failure");
+    let end = f.get("receiver");
+    assert_eq!(end["reported_reply"], "Verified the failure");
+    assert_eq!(end["latest_request"], "Find the failing case");
+    Ok(())
+}
+
+#[test]
+fn an_offer_expires_and_a_new_receiver_prompt_cancels_it() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let r = f.offer("reader");
+    f.event("reader", "UserPromptSubmit", 2, "Start a new task");
+    assert!(open(&f.store, &f.p, &r, Some("codex:reader"))?.is_none());
+    let r = f.offer("slow");
+    let mut db = f.store.init()?;
+    let tx = db.transaction()?;
+    let mut s = Session::get(&tx, &f.p, "codex:slow", now())?.unwrap();
+    s.offer.as_mut().unwrap().created -= OFFER_LIFETIME + 100;
+    s.put(&tx, &f.p, "codex:slow", now())?;
+    tx.commit()?;
+    assert!(open(&f.store, &f.p, &r, Some("codex:slow"))?.is_none());
+    Ok(())
+}
+
+#[test]
+fn expiry_deletes_drafts_without_resurrecting_old_instructions() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.submit(2, "Private changed request");
+    f.event("other", "UserPromptSubmit", 1, "Private topic");
+    let mut db = f.store.init()?;
+    let tx = db.transaction()?;
+    let future = now() + records::DAY + 1;
+    assert_eq!(Candidate::list(&tx, &f.p, future)?.len(), 1);
+    records::cleanup(&tx, future)?;
+    let notes = Note::all(&tx, &f.p, future)?;
+    assert_eq!(notes.len(), 1);
+    assert!(notes["retries"].request.is_none());
+    let payload: String = tx.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    assert!(!payload.contains("Private"));
+    tx.commit()?;
+    let v = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(v["kind"], "review");
+    assert!(v["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn refusal_on_busy_write_masks_old_actions_until_reenrollment() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let r = f.offer("observer");
+    let mut db = f.store.init()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    f.submit(2, "Stop before continuing");
+    tx.rollback()?;
+    assert!(f.store.check(&f.p).is_err());
+    assert!(open(&f.store, &f.p, &r, Some("codex:observer"))?.is_none());
+    let review = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(review["reason"], "missed_event");
+    assert!(review["next_step"].is_null());
+    f.store.enroll(&f.p, true)?;
+    f.store.check(&f.p)?;
+    assert!(open(&f.store, &f.p, &r, Some("codex:observer"))?.is_none());
+    assert!(read(&f.store, &f.p, "retries", None)?["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn budgets_do_not_truncate_an_instruction_into_a_new_action() -> Result<()> {
+    let f = Fixture::new(false);
+    let long = "🍏".repeat(600);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, &long);
+    f.event("sender", "Stop", 1, "API_KEY=sample_do_not_store");
+    let v = f.get("sender");
+    assert_eq!(v["kind"], "review");
+    assert_eq!(v["latest_request"].as_str().unwrap().len(), 1024);
+    assert_eq!(v["reported_reply"], "[sensitive text omitted]");
+    let pointer = f.offer("observer");
+    let lookup = open(&f.store, &f.p, &pointer, Some("codex:observer"))?.unwrap();
+    assert_eq!(lookup["truncated"], true);
+    assert!(lookup["next_step"].is_null());
+    assert!(lookup.to_string().len() < 1024);
+    let db = f.store.init()?;
+    let data: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    assert!(!data.contains("sample_do_not_store"));
+    Ok(())
+}
+
+#[test]
+fn a_new_candidate_invalidates_a_generic_offer_but_preserves_exact_selection() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let generic = f.offer("generic");
+    f.event("exact", "SessionStart", 0, "");
+    let text = f
+        .event("exact", "UserPromptSubmit", 1, "Resume task retries")
+        .unwrap();
+    let exact: Value = serde_json::from_str(&text)?;
+    let ref_text = exact["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let args = shell_words::split(ref_text.lines().last().unwrap()).unwrap();
+    f.event("new", "UserPromptSubmit", 1, "New unrelated task");
+    assert!(open(&f.store, &f.p, &generic, Some("codex:generic"))?.is_none());
+    let receipt = open(&f.store, &f.p, &args[args.len() - 2], Some("codex:exact"))?.unwrap();
+    assert_eq!(receipt["task"], "retries");
+    Ok(())
+}
+
+#[test]
+fn no_automatic_context_after_native_resume_clear_or_compaction() {
+    let f = Fixture::new(true);
+    f.first();
+    for origin in ["resume", "compact", "clear", "fork"] {
+        let id = format!("reader-{origin}");
+        let ev =
+            json!({"hook_event_name":"SessionStart","source":origin,"session_id":id,"cwd":f.p.cwd});
+        assert!(hook(&f.store, "codex", ev.to_string().as_bytes()).is_none());
+        assert!(f.event(&id, "UserPromptSubmit", 1, "continue").is_none());
+    }
+    f.event("reader", "SessionStart", 0, "");
+    assert!(
+        f.event("reader", "UserPromptSubmit", 1, "Something unrelated")
+            .is_none()
+    );
+    f.event("reader", "SessionStart", 0, "");
+    assert!(
+        f.event("reader", "UserPromptSubmit", 2, "continue")
+            .is_none()
+    );
+}
+
+#[test]
+fn same_session_repeat_and_manual_start_keep_corrections_attached() -> Result<()> {
+    for first in ["continue", "resume task unknown", "please continue"] {
+        let f = Fixture::new(true);
+        f.event("sender", "SessionStart", 0, "");
+        f.submit(1, first);
+        f.save(0, None)?;
+        f.event("sender", "Stop", 1, "Ready");
+        f.submit(2, "Resume task retries");
+        f.event("sender", "Stop", 2, "Reviewed");
+        f.submit(3, "Stop rollout immediately");
+        let result = read(&f.store, &f.p, "retries", None)?;
+        assert_eq!(result["latest_request"], "Stop rollout immediately");
+        assert!(result["next_step"].is_null());
+        let edit = Save {
+            task: "retries".into(),
+            expect: 1,
+            progress: "An old reply claims success".into(),
+            status: "done".into(),
+            evidence: Some("stale observation".into()),
+            ..Save::default()
+        };
+        assert!(checkpoint(&f.store, &f.p, edit, None).is_err());
+        let get = f.offer("receiver");
+        let seen = open(&f.store, &f.p, &get, Some("codex:receiver"))?.unwrap();
+        assert_eq!(seen["kind"], "review");
+        assert_eq!(seen["latest_request"], "Stop rollout immediately");
+        assert!(seen["next_step"].is_null());
+    }
+    Ok(())
+}
+
+#[test]
+fn an_acknowledgement_after_an_interrupt_never_reactivates_a_checkpoint() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    let r = f.offer("one");
+    open(&f.store, &f.p, &r, Some("codex:one"))?.unwrap();
+    f.event("one", "Interrupt", 1, "");
+    let r = f.offer("two");
+    let view = open(&f.store, &f.p, &r, Some("codex:two"))?.unwrap();
+    assert!(view["next_step"].is_null());
+    f.event("two", "Stop", 1, "OK");
+    let r = f.offer("three");
+    let after = open(&f.store, &f.p, &r, Some("codex:three"))?.unwrap();
+    assert_eq!(after["kind"], "review");
+    assert!(after["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn inconsistent_retry_and_ambiguous_approval_require_review() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    f.submit(1, "Never roll out");
+    let incorrect_id = f.get("sender");
+    assert_eq!(incorrect_id["latest_request"], "Never roll out");
+    assert_eq!(incorrect_id["kind"], "review");
+    f.submit(2, "Stop deployment");
+    f.submit(3, "Yes.");
+    let result = f.get("sender");
+    assert_eq!(result["previous_request"], "Stop deployment");
+    assert_eq!(result["kind"], "review");
+    assert!(result["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn replacement_at_the_same_path_cannot_inherit_a_trusted_project() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let offer = f.offer("reader");
+    fs::rename(&f.p.top, f._dir.path().join("old"))?;
+    fs::create_dir(&f.p.top)?;
+    git(&f.p.top, &["init", "-q"]);
+    let other = Project::discover(&f.p.top)?;
+    assert!(list(&f.store, &other).is_err());
+    assert!(read(&f.store, &other, "retries", None).is_err());
+    assert!(f.save(1, None).is_err());
+    assert!(f.store.check(&other).is_err());
+    assert!(open(&f.store, &other, &offer, Some("codex:reader"))?.is_none());
+    assert!(f.store.enroll(&other, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_completed_task_cannot_receive_a_delayed_response() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let r = f.offer("observer");
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        status: "done".into(),
+        progress: "Fixed".into(),
+        evidence: Some("test passed".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, None)?;
+    f.event("sender", "Stop", 1, "Old answer");
+    assert!(open(&f.store, &f.p, &r, Some("codex:observer"))?.is_none());
+    assert!(list(&f.store, &f.p)?.is_empty());
+    assert!(
+        read(&f.store, &f.p, "retries", None)?
+            .get("reported_reply")
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
+    for collected in [false, true] {
+        let f = Fixture::new(true);
+        f.first();
+        f.event("sender", "Stop", 1, "Ready");
+        let old = f.get("sender");
+        let old_ref = f.offer("late");
+        let mut db = f.store.init()?;
+        let tx = db.transaction()?;
+        let yesterday = now() - records::DAY - 100;
+        tx.execute("UPDATE session_links SET updated=?1", [yesterday])?;
+        tx.execute(
+            "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
+            [yesterday],
+        )?;
+        if collected {
+            records::cleanup(&tx, now())?;
+        }
+        tx.commit()?;
+        assert!(f.save(1, old["turn"].as_str()).is_err());
+        assert!(current(&f.store, &f.p, "codex:sender")?.is_none());
+        assert!(open(&f.store, &f.p, &old_ref, Some("codex:late"))?.is_none());
+        let before = read(&f.store, &f.p, "retries", None)?;
+        assert!(before.get("latest_request").is_none() && before.get("reported_reply").is_none());
+        let start = json!({"hook_event_name":"SessionStart","source":"resume","session_id":"sender","cwd":f.p.cwd});
+        assert!(hook(&f.store, "codex", start.to_string().as_bytes()).is_none());
+        f.event("sender", "Stop", 1, "Late reply");
+        f.submit(2, "Stop rollout. Reproduce first.");
+        let r = f.offer("new");
+        let shown = open(&f.store, &f.p, &r, Some("codex:new"))?.unwrap();
+        assert_eq!(shown["latest_request"], "Stop rollout. Reproduce first.");
+        assert_eq!(shown["task"], "retries");
+        assert_eq!(shown["kind"], "review");
+        assert!(shown["next_step"].is_null() && shown["reported_reply"].is_null());
+        assert_eq!(list(&f.store, &f.p)?.len(), 1);
+        let save = Save {
+            task: "retries".into(),
+            expect: 1,
+            status: "done".into(),
+            progress: "Reproduced".into(),
+            evidence: Some("test failed as expected".into()),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, save, shown["turn"].as_str())?;
+        let links: i64 = db.query_row(
+            "SELECT count(*) FROM session_links WHERE json_extract(data,'$.link.handle')='retries'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(links, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_reply_keeps_the_checkpoint_its_author_covered() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, &"Investigate this log line. ".repeat(80));
+    f.save(0, f.get("sender")["turn"].as_str())?;
+    f.event("sender", "Stop", 1, &"Verified another case. ".repeat(80));
+    let saved = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(saved["kind"], "checkpoint", "{saved}");
+    assert_eq!(saved["next_step"], "Roll out");
+    assert_eq!(saved["excerpts_only"], true);
+
+    f.submit(2, &"Do not ship. ".repeat(200));
+    let review = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(review["reason"], "incomplete_capture");
+    assert!(review["next_step"].is_null());
+
+    // A reader has only the excerpt, so its save cannot vouch for the rest.
+    let r = f.offer("reader");
+    let seen = open(&f.store, &f.p, &r, Some("codex:reader"))?.unwrap();
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        progress: "Read the excerpt".into(),
+        next_step: Some("Roll out".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, seen["turn"].as_str())?;
+    let still = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(still["reason"], "incomplete_capture");
+    assert!(still["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn naming_a_shared_draft_keeps_the_other_sessions_corrections_attached() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, "Run the retry test");
+    f.event("sender", "Stop", 1, "Ready");
+    let r = f.offer("other");
+    let seen = open(&f.store, &f.p, &r, Some("codex:other"))?.unwrap();
+    let edit = Save {
+        task: "retries".into(),
+        goal: Some("Fix retries".into()),
+        progress: "One check passed".into(),
+        next_step: Some("Roll out".into()),
+        files: Some(vec!["input".into()]),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, seen["turn"].as_str())?;
+    assert_eq!(read(&f.store, &f.p, "retries", None)?["kind"], "checkpoint");
+    f.submit(2, "Do not roll out");
+    let after = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(after["reason"], "concurrent_work", "{after}");
+    assert!(after["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn a_reply_continued_by_another_stop_hook_replaces_the_early_one() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, "Run the retry test");
+    f.event("sender", "Stop", 1, "Finished");
+    let mut e = json!({"hook_event_name":"Stop","cwd":f.p.cwd,"session_id":"sender",
+        "turn_id":"t1","stop_hook_active":true,"last_assistant_message":"Lint found a failure"});
+    assert_eq!(
+        hook(&f.store, "codex", e.to_string().as_bytes()).as_deref(),
+        Some("{}")
+    );
+    assert_eq!(f.get("sender")["reported_reply"], "Lint found a failure");
+    e["turn_id"] = json!("t0");
+    e["last_assistant_message"] = json!("An older turn");
+    hook(&f.store, "codex", e.to_string().as_bytes());
+    assert_eq!(f.get("sender")["reported_reply"], "Lint found a failure");
+    Ok(())
+}
+
+#[test]
+fn a_session_can_return_to_its_own_task_or_mistype_one_without_losing_corrections() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    f.submit(2, "Resume task typo");
+    f.event("sender", "Stop", 2, "No such task");
+    f.submit(3, "Stop rollout");
+    let review = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(review["latest_request"], "Stop rollout", "{review}");
+
+    let edit = Save {
+        task: "docs".into(),
+        source: Some("codex:sender".into()),
+        goal: Some("Write docs".into()),
+        progress: "Started".into(),
+        next_step: Some("Review".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, None)?;
+    assert!(
+        f.event("sender", "UserPromptSubmit", 4, "Resume task retries")
+            .is_some(),
+        "an exact request must offer the session's earlier task"
+    );
+    Ok(())
+}
+
+#[test]
+fn common_credential_shapes_are_omitted() {
+    for secret in [
+        "password: hunter2",
+        "DB_PASSWORD=hunter2",
+        "AWS_SECRET_ACCESS_KEY=abcd",
+        r#"{"clientSecret": "abcd"}"#,
+        "'api_key' => 'abcd'",
+        "run it with --token abcd",
+        "postgres://admin:hunter2@db.internal/app",
+        "Authorization: Basic abcd",
+        "bearer abcdefgh",
+        "sk_live_abcdefghijklmnop",
+        "glpat-abcdefghijklmnop",
+        "AIzaSyabcdefghijklmnopqrstuvwxyz0123456",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+    ] {
+        assert_eq!(
+            events::excerpt(secret).0,
+            "[sensitive text omitted]",
+            "{secret}"
+        );
+    }
+    for plain in [
+        "Raise max_tokens: 4096 and count tokens = 12",
+        "Fix the tokenizer: it drops spaces",
+        "See https://example.org:8080/docs and mail a@example.org",
+        "The password reset page fails",
+        "Read npm_lifecycle_event and hf_transformers_cache",
+    ] {
+        assert_eq!(events::excerpt(plain), (plain.into(), false));
+    }
+}
+
+#[test]
+fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        progress: "Two checks passed".into(),
+        next_step: Some("Roll out".into()),
+        ..Save::default()
+    };
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    // Files are already hashed here. The write lock must still be free.
+    let late = checkpoint_with(&f.store, &f.p, edit, turn.as_deref(), || {
+        f.submit(2, "Do not ship");
+        f.store.check(&f.p)
+    });
+    assert!(late.is_err(), "the correction must win");
+    let after = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(after["latest_request"], "Do not ship");
+    assert!(after["next_step"].is_null());
+    Ok(())
+}
+
+#[test]
+fn a_missed_event_pauses_only_enrolled_projects() -> Result<()> {
+    for enrolled in [true, false] {
+        let f = Fixture::new(false);
+        f.store.enroll(&f.p, enrolled)?;
+        events::missed(&f.store, &f.p);
+        assert_eq!(f.store.gap(&f.p), enrolled);
+        assert_eq!(f.store.paused(&f.p), enrolled);
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_directory_keeps_a_session_in_the_project_it_started_in() -> Result<()> {
+    let f = Fixture::new(true);
+    let project = |cwd: &std::path::Path| {
+        let p = events::session_project(&f.store, cwd, Some(&f.p.top)).unwrap();
+        (p.root, p.top)
+    };
+    let submodule = f.p.top.join("vendor");
+    fs::create_dir_all(submodule.join(".git"))?;
+    let linked = f._dir.path().canonicalize()?.join("linked");
+    git(
+        &f.p.top,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+    let started = (f.p.root.clone(), f.p.top.clone());
+    assert_eq!(project(&submodule), started);
+    assert_eq!(project(&f.p.top.join("deleted")), started);
+    assert_eq!(project(&linked), (f.p.root.clone(), linked));
+    // Without enrollment there is nothing to protect. Use the current directory.
+    f.store.enroll(&f.p, false)?;
+    assert_eq!(project(&submodule), (submodule.clone(), submodule.clone()));
+    Ok(())
+}

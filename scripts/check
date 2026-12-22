@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+
+case "$#:$*" in
+    0:) formal=yes ;;
+    1:--pre-commit) formal=no ;;
+    *) echo 'usage: scripts/check [--pre-commit]' >&2; exit 2 ;;
+esac
+
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+node --test tests/pi-hook.mjs
+if [ "$formal" = yes ]; then
+    scripts/formal
+fi

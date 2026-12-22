@@ -1,0 +1,32 @@
+[package]
+name = "brain"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Local task handovers between Claude Code, Codex and Pi"
+repository = "https://github.com/thehumanworks/brain"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+blake2 = "0.10"
+getrandom = "0.4"
+regex = "1"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+shell-words = "1"
+tempfile = "3"
+toml_edit = "0.25"
+usage = { package = "usage-lib", version = "7.7", default-features = false }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

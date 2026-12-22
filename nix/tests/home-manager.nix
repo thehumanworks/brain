@@ -6,16 +6,11 @@
 }:
 let
   inherit (pkgs) lib;
-  inherit (pkgs.stdenv.hostPlatform) isDarwin;
-  hasWatcher = config: config.systemd.user.services ? brain || config.launchd.agents ? brain;
-  environment =
+  hasWatcher =
     config:
-    if isDarwin then
-      config.launchd.agents.brain.config.EnvironmentVariables
-    else
-      config.systemd.user.services.brain.Service.Environment;
-  codexPath = value: if isDarwin then { CODEX_HOME = value; } else [ ''"CODEX_HOME=${value}"'' ];
-
+    config.systemd.user.services ? brain
+    || config.launchd.agents ? brain
+    || config.home.activation ? brainLogs;
   configuration =
     extra:
     home-manager.lib.homeManagerConfiguration {
@@ -129,9 +124,7 @@ let
       enable = true;
       package = replacement;
       pollInterval = 30;
-      environment.CODEX_HOME = "/home/brain-test/a b/100%/$literal/\"quoted\"";
     };
-    systemd.user.startServices = lib.mkIf (!isDarwin) false;
   };
   invalidEnvironment = evaluate {
     programs.brain = {
@@ -139,118 +132,32 @@ let
       environment."INVALID=NAME" = "value";
     };
   };
-  acceptsInterval =
-    interval:
-    (builtins.tryEval
-      (evaluate {
-        programs.brain = {
-          enable = true;
-          pollInterval = interval;
-        };
-      }).programs.brain.pollInterval
-    ).success;
-
-  systemdTests = {
-    testNoLaunchAgent = {
-      expr = enabled.launchd.agents ? brain;
-      expected = false;
-    };
-    testDefaultCommand = {
-      expr = enabled.systemd.user.services.brain.Service.ExecStart;
-      expected = [ "${lib.getExe brain} watch --interval 5" ];
-    };
-    testStartup = {
-      expr = enabled.systemd.user.services.brain.Install.WantedBy;
-      expected = [ "default.target" ];
-    };
-    testDefaultActivation = {
-      expr = enabled.systemd.user.startServices;
-      expected = true;
-    };
-    testOverrides = {
+  tests = lib.runTests {
+    testPackageOnly = {
       expr = {
-        installed = builtins.elem replacement customized.home.packages;
-        command = customized.systemd.user.services.brain.Service.ExecStart;
-        autoStart = customized.systemd.user.startServices;
+        disabled = builtins.elem brain disabled.home.packages;
+        enabled = builtins.elem brain enabled.home.packages;
+        customized = builtins.elem replacement customized.home.packages;
+        renamed = builtins.elem brain renamed.home.packages;
+        hooks = enabled.home.activation ? brainHooks;
+        watcher = lib.any hasWatcher [
+          disabled
+          enabled
+          renamed
+          customized
+          hooksWithAgents.config
+        ];
+        deprecated = lib.any (lib.hasInfix "pollInterval") customized.warnings;
       };
       expected = {
-        installed = true;
-        command = [ "${lib.getExe replacement} watch --interval 30" ];
-        autoStart = false;
-      };
-    };
-    testEnvironmentQuoting = {
-      expr = customized.systemd.user.services.brain.Service.Environment;
-      expected = [ ''"CODEX_HOME=/home/brain-test/a b/100%%/$literal/\"quoted\""'' ];
-    };
-    testOldNameStillWorks = {
-      expr = renamed.systemd.user.services.brain.Service.ExecStart;
-      expected = [ "${exe} watch --interval 30" ];
-    };
-  };
-  launchdTests = {
-    testLaunchAgent = {
-      expr = {
-        enabled = enabled.launchd.agents.brain.enable;
-        systemd = enabled.systemd.user.services ? brain;
-        inherit (enabled.launchd.agents.brain.config)
-          Label
-          ProgramArguments
-          RunAtLoad
-          KeepAlive
-          ThrottleInterval
-          ;
-      };
-      expected = {
+        disabled = false;
         enabled = true;
-        systemd = false;
-        Label = "local.brain";
-        ProgramArguments = [
-          exe
-          "watch"
-          "--interval"
-          "5"
-        ];
-        RunAtLoad = true;
-        KeepAlive = true;
-        ThrottleInterval = 30;
+        customized = true;
+        renamed = true;
+        hooks = false;
+        watcher = false;
+        deprecated = true;
       };
-    };
-    testOverrides = {
-      expr = {
-        installed = builtins.elem replacement customized.home.packages;
-        command = customized.launchd.agents.brain.config.ProgramArguments;
-        env = environment customized;
-      };
-      expected = {
-        installed = true;
-        command = [
-          (lib.getExe replacement)
-          "watch"
-          "--interval"
-          "30"
-        ];
-        env = codexPath "/home/brain-test/a b/100%/$literal/\"quoted\"";
-      };
-    };
-    testOldNameStillWorks = {
-      expr = renamed.launchd.agents.brain.config.ProgramArguments;
-      expected = [
-        exe
-        "watch"
-        "--interval"
-        "30"
-      ];
-    };
-  };
-  commonTests = {
-    testDisabled = {
-      expr = hasWatcher disabled || builtins.elem brain disabled.home.packages;
-      expected = false;
-    };
-    testDefaultPackage = {
-      expr = builtins.elem brain enabled.home.packages;
-      expected = true;
     };
     testValidAssertions = {
       expr = lib.all (a: a.assertion) enabled.assertions;
@@ -328,25 +235,30 @@ let
         map
           (
             overrides:
-            environment (evaluate {
-              programs.brain = {
-                enable = true;
-                enableCodexIntegration = true;
-                environment = overrides;
+            let
+              legacy = configuration {
+                programs.brain = {
+                  enable = true;
+                  enableCodexIntegration = true;
+                  environment = overrides;
+                };
+                home.sessionVariables = {
+                  CODEX_HOME = "/home/brain-test/default";
+                  OTHER = "unrelated";
+                };
               };
-              home.sessionVariables = {
-                CODEX_HOME = "/home/brain-test/default";
-                OTHER = "unrelated";
-              };
-            })
+            in
+            (lib.hasInfix "CODEX_HOME=" (hookText legacy))
+            && lib.hasInfix (overrides.CODEX_HOME or "/home/brain-test/default") (hookText legacy)
+            && !(lib.hasInfix "OTHER=" (hookText legacy))
           )
           [
             { }
             { CODEX_HOME = "/home/brain-test/explicit"; }
           ];
       expected = [
-        (codexPath "/home/brain-test/default")
-        (codexPath "/home/brain-test/explicit")
+        true
+        true
       ];
     };
     testInstallHooksRunsAfterHomeManagersOwnWrites = {
@@ -381,7 +293,7 @@ let
         true
       ];
     };
-    testInstallHooksUsesTheIndex = {
+    testInstallHooksPinsTheDatabase = {
       expr = lib.hasInfix (lib.concatStringsSep " " [
         (lib.escapeShellArg "BRAIN_DB=/home/brain-test/b.db")
         (builtins.unsafeDiscardStringContext exe)
@@ -402,70 +314,15 @@ let
       ) (targets hooksWithAgents.config);
       expected = [ ];
     };
-    testIntervalValidation = {
-      expr = map acceptsInterval [
-        0
-        (-1)
-        "5"
-        1.5
-        1
-        30
-      ];
-      expected = [
-        false
-        false
-        false
-        false
-        true
-        true
-      ];
-    };
   };
-  tests = lib.runTests (commonTests // (if isDarwin then launchdTests else systemdTests));
 in
 assert lib.assertMsg (tests == [ ]) "Home Manager module tests failed: ${builtins.toJSON tests}";
 pkgs.runCommand "brain-home-manager-check" { } ''
-  mkdir -p "$out"
-  ${
-    if isDarwin then
-      ''
-        cp ${enabled.home.activationPackage}/LaunchAgents/local.brain.plist "$out/default.plist"
-        cp ${customized.home.activationPackage}/LaunchAgents/local.brain.plist "$out/custom.plist"
-        ${pkgs.python314}/bin/python - "$out" <<'PYTEST'
-        import pathlib, plistlib, sys
-        root = pathlib.Path(sys.argv[1])
-        cases = [
-            ("default", "${exe} watch --interval 5", {}),
-            ("custom", "${lib.getExe replacement} watch --interval 30",
-             {"CODEX_HOME": '/home/brain-test/a b/100%/$literal/"quoted"'}),
-        ]
-        for name, command, env in cases:
-            plist = plistlib.loads((root / f"{name}.plist").read_bytes())
-            assert plist["Label"] == "local.brain"
-            assert command in " ".join(plist["ProgramArguments"])
-            assert plist.get("EnvironmentVariables", {}) == env
-            assert plist["StandardOutPath"] == plist["StandardErrorPath"] == "/home/brain-test/Library/Logs/brain.log"
-            assert plist["ProcessType"] == "Background" and plist["LowPriorityIO"] and plist["Nice"] == 10
-        PYTEST
-      ''
-    else
-      ''
-        cp ${enabled.xdg.configFile."systemd/user/brain.service".source} "$out/default.service"
-        cp ${customized.xdg.configFile."systemd/user/brain.service".source} "$out/custom.service"
-        grep -Fx ${lib.escapeShellArg "ExecStart=${lib.getExe brain} watch --interval 5"} "$out/default.service"
-        grep -Fx ${lib.escapeShellArg "ExecStart=${lib.getExe replacement} watch --interval 30"} "$out/custom.service"
-        grep -Fx 'WantedBy=default.target' "$out/default.service"
-      ''
-  }
-
   # brain's step comes after Home Manager's merges into the agents' settings, in the real
   # activation script, and one without those steps still builds.
   activate=${hooksWithAgents.activationPackage}/activate
   test -e ${hooksAlone.activationPackage}/activate
   line() { grep -nF -m1 "$1" "$activate" | cut -d: -f1; }
-  ${lib.optionalString isDarwin ''
-    test "$(line '"brainLogs"')" -lt "$(line '"setupLaunchAgents"')"
-  ''}
   test "$(line '"claudeCodeSettings"')" -lt "$(line 'brainHooks=()')"
   test "$(line '"codexMutableSettings"')" -lt "$(line 'brainHooks=()')"
 
@@ -475,7 +332,7 @@ pkgs.runCommand "brain-home-manager-check" { } ''
   profile=$(sed "s|^/home/brain-test|$HOME|" <<< ${lib.escapeShellArg profileBin})
   mkdir -p "$profile" "$HOME/.claude" "$HOME/.codex" "$HOME/.pi/agent/extensions"
   ln -s ${exe} "$profile/brain"
-  # Pi's extension as the `home.file` example in docs/setup.md links it.
+  # A declarative home.file link must survive switch and remain unchanged.
   ln -s ${brain}/share/brain/pi/brain-brief.ts "$HOME/.pi/agent/extensions/brain-brief.ts"
   sed "s|/home/brain-test|$HOME|g" ${pkgs.writeText "brain-hooks" (hookStep hooksAlone).data} > hooks.sh
   run() { "$@"; }
@@ -486,7 +343,7 @@ pkgs.runCommand "brain-home-manager-check" { } ''
   # resolve its old custom directory and leave everything else untouched.
   sed "s|/home/brain-test|$HOME|g" ${pkgs.writeText "legacy-pi" (hookStep legacyPi).data} > legacy.sh
   source ./legacy.sh
-  grep -F "|| \"$profile/brain\";" "$HOME/pi dir/extensions/brain-brief.ts"
+  grep -F "const BRAIN = \"$profile/brain\";" "$HOME/pi dir/extensions/brain-brief.ts"
   test ! -e "$HOME/.claude/settings.json"
   test ! -e "$HOME/.codex/hooks.json"
   test ! -e "$HOME/.codex/config.toml"
@@ -495,24 +352,22 @@ pkgs.runCommand "brain-home-manager-check" { } ''
 
   source ./hooks.sh > first.txt 2>&1
   cat first.txt
-  grep -Fx 'claude   added the first-prompt hooks in ~/.claude/settings.json' first.txt
-  grep -Fx 'codex    added the first-prompt hooks in ~/.codex/hooks.json' first.txt
-  if grep '^pi ' first.txt; then exit 1; fi
   test -L "$HOME/.pi/agent/extensions/brain-brief.ts"
-  grep -F "\"$profile/brain brief --hook\"" "$HOME/.claude/settings.json"
-  grep -F "\"$profile/brain brief --hook\"" "$HOME/.codex/hooks.json"
+  grep -F "$profile/brain _hook claude" "$HOME/.claude/settings.json"
+  grep -F "$profile/brain _hook codex" "$HOME/.codex/hooks.json"
+  test -e "$HOME/.claude/skills/brain-resume/SKILL.md"
+  test ! -e "$HOME/.codex/config.toml"
+  if "$profile/brain" install --check --here; then exit 1; fi
 
   source ./hooks.sh > second.txt 2>&1
   test ! -s second.txt
 
-  # A settings file another tool keeps read-only: a warning, and the switch carries on.
-  mkdir kept
-  echo '{}' > kept/settings.json
-  chmod a-w kept kept/settings.json
-  ln -sf "$PWD/kept/settings.json" "$HOME/.claude/settings.json"
+  # A linked settings file stays untouched and the switch carries on.
+  echo '{}' > kept.json
+  ln -sf "$PWD/kept.json" "$HOME/.claude/settings.json"
   source ./hooks.sh > third.txt 2>&1
-  cat third.txt
-  grep -F 'claude   failed: cannot write ~/.claude/settings.json' third.txt
-  grep -F 'warning: brain: a hook is not set up' third.txt
-  chmod u+w kept
+  test -L "$HOME/.claude/settings.json"
+  grep -Fx '{}' kept.json
+  grep -F 'warning: Brain could not install every adapter.' third.txt
+  touch "$out"
 ''

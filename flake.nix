@@ -1,5 +1,5 @@
 {
-  description = "Local task handoffs and conversation search across Claude Code, Codex and Pi";
+  description = "Local task handovers between Claude Code, Codex and Pi";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -24,20 +24,11 @@
       ++ nixpkgs.lib.platforms.darwin;
       forAllSystems = nixpkgs.lib.genAttrs systems;
       pkgsFor = system: nixpkgs.legacyPackages.${system};
-      testTools = pkgs: [
-        pkgs.git
-        pkgs.nodejs
-        (pkgs.python314.withPackages (ps: [
-          ps.prompt-toolkit
-          ps.hypothesis
-          ps.z3-solver
-        ]))
-      ];
-      testSource = nixpkgs.lib.fileset.toSource {
+      piSource = nixpkgs.lib.fileset.toSource {
         root = ./.;
         fileset = nixpkgs.lib.fileset.unions [
-          ./src
-          ./tests
+          ./integrations/pi
+          ./tests/pi-hook.mjs
         ];
       };
     in
@@ -76,39 +67,38 @@
         in
         {
           package = brain;
-          suite = pkgs.runCommand "brain-tests" { nativeBuildInputs = testTools pkgs; } ''
-            export HOME="$TMPDIR/home"
-            mkdir -p "$HOME"
-            export PYTHONPATH="${testSource}/src"
-            python -m unittest discover -s ${testSource}/tests -v
+          pi = pkgs.runCommand "brain-pi" { } ''
+            ${pkgs.nodejs-slim_24}/bin/node --test ${piSource}/tests/pi-hook.mjs
             touch "$out"
           '';
           home-manager = import ./nix/tests/home-manager.nix {
             inherit pkgs brain home-manager;
             module = self.homeManagerModules.default;
           };
-          handoff = pkgs.runCommand "brain-handoff" { nativeBuildInputs = [ pkgs.git ]; } ''
-            ${pkgs.python314}/bin/python ${./tests/test_handoff.py} ${brain}/bin/brain
-            touch "$out"
-          '';
           cli = pkgs.runCommand "brain-cli-check" { nativeBuildInputs = [ brain ]; } ''
             export HOME="$TMPDIR/home"
-            mkdir -p "$HOME"
+            mkdir -p "$HOME" project
+            cd project
             brain --help
-
-            # The installed package carries the Pi extension, and sets the agents up with
-            # its own full path.
             brain install --claude --codex --pi
             brain install --check --claude --codex --pi
-            grep -F '"command": "${brain}/bin/brain brief --hook"' "$HOME/.claude/settings.json"
-            grep -F '"command": "${brain}/bin/brain brief --hook"' "$HOME/.codex/hooks.json"
-            grep -F '"UserPromptSubmit":' "$HOME/.claude/settings.json"
-            grep -F '"UserPromptSubmit":' "$HOME/.codex/hooks.json"
-            grep -Fx 'hooks = true' "$HOME/.codex/config.toml"
-            grep -F '|| "${brain}/bin/brain";' "$HOME/.pi/agent/extensions/brain-brief.ts"
+            grep -F '${brain}/bin/brain _hook claude' "$HOME/.claude/settings.json"
+            grep -F '${brain}/bin/brain _hook codex' "$HOME/.codex/hooks.json"
+            test ! -e "$HOME/.codex/config.toml"
             cmp "$HOME/.pi/agent/extensions/brain-brief.ts" ${brain}/share/brain/pi/brain-brief.ts
-            brain uninstall --claude --codex --pi
-            ! brain install --check --claude --codex --pi
+            for skill in brain-checkpoint brain-resume; do
+              cmp "$HOME/.claude/skills/$skill/SKILL.md" "${brain}/share/brain/skills/$skill/SKILL.md"
+            done
+
+            # Installing adapters must never opt the current project in.
+            if brain install --check --here; then exit 1; fi
+            brain install --here
+            brain install --check --here
+            brain checkpoint cli --goal Test --progress Packaged --next Verify
+            brain resume cli --json | grep -F Packaged
+            brain uninstall --here --claude --codex --pi
+            if brain install --check --here; then exit 1; fi
+            if brain install --check --claude --codex --pi; then exit 1; fi
             touch "$out"
           '';
         }
@@ -121,18 +111,17 @@
         in
         {
           default = pkgs.mkShell {
-            inputsFrom = [ self.packages.${system}.brain ];
-            packages = testTools pkgs ++ [
-              pkgs.uv
-              pkgs.nixfmt
+            packages = with pkgs; [
+              cargo
+              rustc
+              rustfmt
+              clippy
+              gitMinimal
+              nodejs-slim_24
+              jre_headless
+              curl
+              nixfmt
             ];
-
-            # Use the checkout directly, without creating a venv or downloading Python.
-            shellHook = ''
-              export PYTHONPATH="$PWD/src''${PYTHONPATH:+:$PYTHONPATH}"
-              export UV_PYTHON="${pkgs.python314}/bin/python3"
-              export UV_PYTHON_DOWNLOADS=never
-            '';
           };
         }
       );

@@ -1,0 +1,27 @@
+#!/bin/sh
+# Optional Linux integration test. Requires Node 22+, util-linux, iproute2,
+# Git and the three installed clients on PATH. Run cargo build first.
+set -eu
+cd "$(dirname "$0")/.."
+for tool in unshare script ip node git realpath "${CLAUDE_BIN:-claude}" codex pi; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "Missing executable '$tool'. See tests/clients/README.md for prerequisites." >&2
+        exit 1
+    fi
+done
+test -x "${BRAIN_BIN:-target/debug/brain}" || {
+    echo "Run cargo build or set BRAIN_BIN to the Brain executable." >&2
+    exit 1
+}
+brain=$(realpath "${BRAIN_BIN:-target/debug/brain}")
+claude=$(command -v "${CLAUDE_BIN:-claude}")
+codex=$(command -v codex)
+pi=$(command -v pi)
+root=$(mktemp -d)
+trap 'rm -rf -- "$root"' EXIT
+# Fail closed without network namespaces. No host configuration, keys or
+# accounts pass to the clients. PID namespace also reaps descendants on exit.
+unshare -rn --pid --fork --mount-proc --kill-child sh -ec '
+    ip link set lo up
+    exec node tests/clients/run.mjs "$@"
+' sh "$root" "$brain" "$claude" "$codex" "$pi"

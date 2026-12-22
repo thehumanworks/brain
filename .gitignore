@@ -1,10 +1,10 @@
-__pycache__/
-*.egg-info/
-.venv/
-.hypothesis/
-dist/
+/target/
 /result
 /result-*
 mise.local.toml
 mise.local.lock
 .DS_Store
+# Local environments left over from Brain 0.3
+.venv/
+.hypothesis/
+__pycache__/
