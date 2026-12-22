@@ -123,6 +123,7 @@ Brain, an unrecognizable payload or a completely unwritable disk may leave no
 marker. In such cases, recheck the source directly.
 
 A changed checkout identity prevents access through an old project key.
-Choose a fresh database for a replacement project. Filesystem device and inode
-IDs can be reused. A path moved to a new location needs new enrollment.
+Choose a fresh database for a replacement project. The identity uses inodes,
+which can be reused. Device numbers are ignored because they change across
+reboots and remounts. Running `git init` in an enrolled directory keeps it. A path moved to a new location needs new enrollment.
 Use Markdown for deliberate transfer between independent projects or machines.

@@ -156,6 +156,16 @@ impl Project {
     }
 }
 
+/// Compare inodes and ignore device numbers, which can change with a reboot or
+/// remount (btrfs, LVM, NFS, containers). Git ignores them for the same reason.
+/// Running `git init` in a known directory keeps it. The HEAD check still applies.
+pub fn same_identity(stored: &str, current: &str) -> bool {
+    // kind:device:inode, then device:inode again for the Git directory
+    let old: Vec<_> = stored.split(':').step_by(2).collect();
+    let new: Vec<_> = current.split(':').step_by(2).collect();
+    old == new || (old[0] == "dir" && new[0] == "git" && old.get(1) == new.get(1))
+}
+
 fn directory_id(path: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_dir(), "expected a directory without symlinks");

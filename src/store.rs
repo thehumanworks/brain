@@ -1,6 +1,9 @@
 //! Brain keeps the 0.3 journal path. New tables are additive and never touch the
 //! archive. A read (including an unconfigured hook) must not create a database.
-use crate::{journal, project::Project};
+use crate::{
+    journal,
+    project::{Project, same_identity},
+};
 use anyhow::{Context, Result, bail, ensure};
 use blake2::{Blake2b, Digest, digest::consts::U16};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -275,7 +278,7 @@ impl Store {
             ensure_private(&tx)?;
         }
         let old = known_identity(&tx, project)?;
-        let replaced = old.as_ref().is_some_and(|id| id != &identity);
+        let replaced = old.as_ref().is_some_and(|id| !same_identity(id, &identity));
         if replaced {
             let any: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM revisions WHERE project=?1)",
@@ -340,7 +343,7 @@ fn known_identity(db: &Connection, project: &Project) -> Result<Option<String>> 
 pub fn check_identity(db: &Connection, project: &Project) -> Result<()> {
     if let Some(id) = known_identity(db, project)? {
         ensure!(
-            id == project.identity()?,
+            same_identity(&id, &project.identity()?),
             "the checkout at this path has changed, select a fresh --db"
         );
     }
@@ -381,7 +384,7 @@ pub fn enabled(db: &Connection, project: &Project) -> Result<bool> {
         .optional()?;
     if let Some(id) = active {
         ensure_private(db)?;
-        return Ok(id == project.identity()?);
+        return Ok(same_identity(&id, &project.identity()?));
     }
     Ok(false)
 }
@@ -489,6 +492,40 @@ mod tests {
             assert!(other.init().is_err());
             assert!(other.existing(false).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn device_renumbering_and_git_init_keep_the_project() -> Result<()> {
+        // Remounts and reboots renumber devices on btrfs, LVM, NFS and containers.
+        let t = tempdir()?;
+        let store = Store::resolve(t.path().join("base").to_str())?;
+        let project = Project::discover(t.path())?;
+        store.enroll(&project, true)?;
+        let db = store.init()?;
+        let inode = fs::metadata(&project.root)?.ino();
+        db.execute(
+            "UPDATE projects SET identity=?1",
+            [format!("dir:1:{inode}")],
+        )?;
+        store.check(&project)?;
+        check_identity(&db, &project)?;
+        store.enroll(&project, true)?;
+        db.execute(
+            "UPDATE projects SET identity=?1",
+            [format!("dir:1:{}", inode + 1)],
+        )?;
+        assert!(store.check(&project).is_err());
+
+        // Starting to use Git keeps the project. Replacing its history does not.
+        store.enroll(&project, true)?;
+        crate::project::tests::git(t.path(), &["init", "-q"]);
+        let project = Project::discover(t.path())?;
+        store.check(&project)?;
+        store.enroll(&project, true)?;
+        fs::rename(t.path().join(".git"), t.path().join("old"))?;
+        crate::project::tests::git(t.path(), &["init", "-q"]);
+        assert!(store.check(&Project::discover(t.path())?).is_err());
         Ok(())
     }
 }
