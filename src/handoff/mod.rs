@@ -336,7 +336,7 @@ fn open_with(
     } else {
         String::new()
     };
-    let result = view::response(store, &pending.entries, &token)?;
+    let result = view::response(store, &pending.entries, &token, time)?;
     s.put(&tx, p, &checked.source, time)?;
     tx.commit()?;
     Ok(Some(result))

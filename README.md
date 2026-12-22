@@ -48,7 +48,7 @@ task journal.
 
 | What you do | What Brain does |
 | --- | --- |
-| Start a fresh session with “Continue” | Offers a single-use lookup for the current project. Multiple tasks produce a choice. |
+| Start a fresh session with “Continue” | Offers a single-use lookup for the current project. Several open tasks produce a menu, newest first, with the age of each. |
 | Say “Resume task retries” | Selects that exact task. A missing task never falls back to another one. |
 | Start unrelated work | Keeps previous context out of the prompt. Saves your new request locally if capture is enabled. |
 | Switch to a linked worktree | Checks the receiving HEAD and the files named in the checkpoint. |
@@ -122,12 +122,17 @@ limit and promise as JSON.
 
 ## Limits and verification
 
-Automatic notes expire after 24 hours without activity. Brain keeps up to 4 KiB
+Automatic notes expire after 7 days without activity. The text of your requests
+and the agents' replies now stays on disk for seven days after a task's last
+change, and then until the next captured event or checkpoint cleans it up.
+`brain uninstall --here` deletes it at once.
+
+Brain keeps up to 4 KiB
 of a request, 2 KiB of a reply and 32 KiB of history per task. Beyond that it
-drops the oldest turns, never the first request, and says how many. Named checkpoints
-persist. Only the listed files are checked. Brain cannot guarantee delivery of a
-missing hook, understand every change of intent or verify a previous agent's
-claims.
+drops the oldest turns, never the first request, and says how many. Named
+checkpoints persist. Only the listed files are checked. Brain cannot guarantee
+delivery of a missing hook, understand every change of intent or verify a
+previous agent's claims.
 
 [Setup and rollback](docs/setup.md) · [Protocol and privacy](docs/contracts.md) ·
 [Testing and formal checks](docs/continuity.md) · [Contributing](CONTRIBUTING.md)

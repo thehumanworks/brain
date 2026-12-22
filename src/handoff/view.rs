@@ -3,7 +3,7 @@
 use super::records::{Note, Phase};
 use crate::{
     journal::{self, Checkpoint},
-    policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE},
+    policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE, age},
     project::Project,
     store::{Store, digest},
 };
@@ -311,7 +311,12 @@ pub(super) fn stamp(entries: &[Candidate]) -> Result<String> {
     Ok(digest(&serde_json::to_string(&versions)?))
 }
 
-pub(super) fn response(store: &Store, entries: &[Candidate], token: &str) -> Result<Value> {
+pub(super) fn response(
+    store: &Store,
+    entries: &[Candidate],
+    token: &str,
+    now: i64,
+) -> Result<Value> {
     if let [one] = entries {
         return one.automatic(store, token);
     }
@@ -324,7 +329,7 @@ pub(super) fn response(store: &Store, entries: &[Candidate], token: &str) -> Res
             .chars()
             .take(MENU_LABEL)
             .collect::<String>();
-        let item = json!({"task":c.handle,"goal":label});
+        let item = json!({"task":c.handle,"goal":label,"age":age(now - c.time())});
         menu["options"].as_array_mut().unwrap().push(item);
         if !fits(&menu)? {
             menu["options"].as_array_mut().unwrap().pop();

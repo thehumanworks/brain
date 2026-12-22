@@ -33,7 +33,7 @@ pub const FILE_NAME_LIMIT: usize = 240;
 pub const SOURCE_AGENT_LIMIT: usize = 32;
 pub const SOURCE_SESSION_LIMIT: usize = 128;
 pub const DRAFT_LABEL: usize = 100;
-pub const MENU_LABEL: usize = 40;
+pub const MENU_LABEL: usize = 100;
 
 // Counts.
 pub const MAX_FILES: usize = 8;
@@ -43,8 +43,10 @@ pub const RECENT_PROMPTS: usize = 64;
 pub const CLEANUP_BATCH: i64 = 32;
 
 // Lifetimes in milliseconds, like the journal's timestamps.
-pub const NOTE_LIFETIME: i64 = DAY;
-pub const TURN_LIFETIME: i64 = DAY;
+pub const NOTE_LIFETIME: i64 = 7 * DAY;
+/// A session has to stay linked to its note for as long as the note is offered.
+/// Otherwise a correction typed there would start a new note beside it.
+pub const TURN_LIFETIME: i64 = NOTE_LIFETIME;
 pub const OFFER_LIFETIME: i64 = 15 * MINUTE;
 pub const COMPLETED_WINDOW: i64 = 7 * DAY;
 
@@ -193,6 +195,17 @@ pub fn span(ms: i64) -> String {
     }
 }
 
+/// How long ago, in the largest unit that fits.
+pub fn age(ms: i64) -> String {
+    let (n, unit) = match ms {
+        n if n >= DAY => (n / DAY, "day"),
+        n if n >= HOUR => (n / HOUR, "hour"),
+        n if n >= MINUTE => (n / MINUTE, "minute"),
+        _ => return "just now".into(),
+    };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
 /// `a`, `b` or `c`
 fn listed(items: &[&str], last: &str) -> String {
     let quoted: Vec<_> = items.iter().map(|s| format!("`{s}`")).collect();
@@ -275,6 +288,10 @@ pub fn clauses() -> Vec<Clause> {
         "select.no-fallback" Checked "An exact unknown ID never falls back to a different one.";
         "select.menu" Checked "A menu contains at most {menu} entries. It shows up to {MENU_LABEL} characters of \
             each goal. A list shows up to {DRAFT_LABEL} characters of a note's first request.";
+        "select.menu-order" Checked "A menu starts with the most recent work and says how long ago each entry \
+            changed.";
+        "select.no-recency" Checked "Every open handover within its lifetime counts, however old. Brain never \
+            picks the most recent one for the user.";
         "hook.output-limit" Enforced "The prompt hook emits at most {hook_limit} of UTF-8, including the JSON \
             envelope and the newline.";
         "hook.fixed-text" Checked "A lookup hint contains a generated reference and fixed instructions: \

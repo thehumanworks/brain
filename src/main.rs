@@ -215,8 +215,12 @@ fn summary(v: &Value) {
         .as_str()
         .map(|s| format!(" · {s}"))
         .unwrap_or_default();
+    let age = v["age"]
+        .as_str()
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default();
     println!(
-        "{}{status} · {}",
+        "{}{status}{age} · {}",
         label(v),
         v["goal"].as_str().unwrap_or_default()
     );

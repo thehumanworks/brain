@@ -587,11 +587,11 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
         let old_ref = f.offer("late");
         let mut db = f.store.init()?;
         let tx = db.transaction()?;
-        let yesterday = now() - policy::NOTE_LIFETIME - 100;
-        tx.execute("UPDATE session_links SET updated=?1", [yesterday])?;
+        let expired = now() - policy::NOTE_LIFETIME - 100;
+        tx.execute("UPDATE session_links SET updated=?1", [expired])?;
         tx.execute(
             "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
-            [yesterday],
+            [expired],
         )?;
         if collected {
             records::cleanup(&tx, now())?;
@@ -986,6 +986,87 @@ fn a_menu_is_short_even_when_the_list_is_long() -> Result<()> {
     assert!(options.iter().all(|o| length(o) == policy::MENU_LABEL));
     let rows = list(&f.store, &f.p)?;
     assert!(rows.iter().all(|r| length(r) == policy::DRAFT_LABEL));
+    Ok(())
+}
+
+/// Move a session and its only note into the past.
+fn backdate(f: &Fixture, id: &str, ms: i64) -> Result<()> {
+    let db = f.store.init()?;
+    let task = f.get(id)["task"].as_str().unwrap().to_owned();
+    db.execute(
+        "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1) WHERE handle=?2",
+        rusqlite::params![now() - ms, task],
+    )?;
+    db.execute(
+        "UPDATE session_links SET updated=?1 WHERE source=?2",
+        rusqlite::params![now() - ms, format!("codex:{id}")],
+    )?;
+    Ok(())
+}
+
+// policy: note.lifetime, record.session-links, select.no-recency
+#[test]
+fn a_note_and_its_session_last_until_the_same_moment() -> Result<()> {
+    const { assert!(policy::TURN_LIFETIME == policy::NOTE_LIFETIME) };
+    for live in [true, false] {
+        let f = Fixture::new(false);
+        f.submit(1, "Find the cause");
+        let before = f.get("sender");
+        let age = if live { -60_000 } else { 0 };
+        backdate(&f, "sender", policy::NOTE_LIFETIME + age)?;
+        assert_eq!(current(&f.store, &f.p, "codex:sender")?.is_some(), live);
+        if live {
+            // The only candidate is offered directly, however old it is.
+            assert_eq!(f.open("reader")["latest_request"], "Find the cause");
+        } else {
+            assert!(list(&f.store, &f.p)?.is_empty());
+        }
+        // A late correction reaches the same note, or starts a clean one.
+        f.submit(2, "Leave the scheduler alone");
+        let after = f.get("sender");
+        assert_eq!(after["task"] == before["task"], live);
+        assert_eq!(after["turns"], if live { 2 } else { 1 });
+    }
+    Ok(())
+}
+
+// policy: select.menu-order, select.no-recency, lookup.size
+#[test]
+fn a_menu_orders_by_age_and_never_answers_for_the_user() -> Result<()> {
+    const MINUTE: i64 = 60_000;
+    let f = Fixture::new(false);
+    let ages = [
+        ("oldest", policy::NOTE_LIFETIME - MINUTE, "6 days ago"),
+        ("fresh", 0, "just now"),
+        ("day", 25 * 60 * MINUTE, "1 day ago"),
+        ("hours", 3 * 60 * MINUTE, "3 hours ago"),
+        ("minutes", 5 * MINUTE, "5 minutes ago"),
+    ];
+    for (id, ms, _) in ages {
+        // The longest label, in characters that take the most room.
+        f.event(
+            id,
+            "UserPromptSubmit",
+            1,
+            &format!("{id} {}", "🍏".repeat(200)),
+        );
+        backdate(&f, id, ms)?;
+    }
+    let menu = f.open("reader");
+    assert_eq!(menu["kind"], "choose");
+    assert_eq!(menu["count"], ages.len());
+    let shown: Vec<_> = menu["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            let goal = o["goal"].as_str().unwrap();
+            (goal.split(' ').next().unwrap(), o["age"].as_str().unwrap())
+        })
+        .collect();
+    let expected = [1, 4, 3, 2, 0].map(|i| (ages[i].0, ages[i].2));
+    assert_eq!(shown, expected);
+    assert!(menu.to_string().len() < policy::LOOKUP_LIMIT);
     Ok(())
 }
 
