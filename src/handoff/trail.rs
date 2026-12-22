@@ -1,0 +1,721 @@
+//! What the agent did: edited files and shell commands, never their output.
+//! Tool hooks run on every call, often in parallel, so they append one line to
+//! a small file beside the journal and open no database. The prompt hook creates
+//! that file under the journal lock and writes a mark that names the note, so no
+//! file means no capture. History only, nothing here permits an action.
+use super::{
+    events::skip,
+    gate::{Excerpt, Kept},
+    records::{Gone, Session},
+};
+use crate::{
+    journal::valid_source,
+    policy::{
+        CLEANUP_BATCH, MAX_FILES, NOTE_LIFETIME, TOOL_EVENT_LIMIT, TRAIL_LIMIT, TRAIL_LINE_LIMIT,
+        TURN_ID_LIMIT, tool_hooks,
+    },
+    project::Project,
+    store::{Store, digest, now, suffix},
+};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    env, fs,
+    io::{self, Read, Write},
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Step {
+    Started,
+    Ok,
+    Failed,
+    /// Finished, but the client does not say how.
+    Ended,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Event {
+    tool: String,
+    at: i64,
+    phase: Step,
+    /// Shortened digests of the client's call and turn IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<Excerpt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<Excerpt>,
+    /// The checkout the files are relative to. Worktrees share a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkout: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    outside: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shortened: bool,
+    /// Only the name of the program is left.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    omitted: bool,
+}
+
+/// Later events of the turn belong to this note, or to none if it is empty.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Mark {
+    note: String,
+    at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<String>,
+    /// Events lost before this file began, per note.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dropped: BTreeMap<String, usize>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Line {
+    Event(Event),
+    Mark(Mark),
+}
+
+fn short(digest: &str) -> String {
+    digest.chars().take(12).collect()
+}
+
+fn native(id: &Value) -> Option<String> {
+    let id = id.as_str()?;
+    (!id.is_empty() && id.len() <= TURN_ID_LIMIT).then(|| short(&digest(id)))
+}
+
+fn checkout(p: &Project) -> Option<String> {
+    Some(short(&digest(p.top.to_str()?)))
+}
+
+/// The older half. Together the two files hold at most `TRAIL_LIMIT`.
+fn older(path: &Path) -> PathBuf {
+    suffix(path, ".old")
+}
+
+fn append(path: &Path, create: bool) -> io::Result<fs::File> {
+    let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    flags |= OFlags::NONBLOCK;
+    if create {
+        flags |= OFlags::CREATE;
+    }
+    let file = fs::File::from(open(path, flags, Mode::RUSR | Mode::WUSR)?);
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
+}
+
+/// One write per line. It starts on a new line, so a torn one before it is
+/// the only one lost.
+fn write(mut file: &fs::File, line: &Line) -> io::Result<()> {
+    file.write_all(format!("\n{}\n", serde_json::to_string(line)?).as_bytes())
+}
+
+fn lines(path: &Path) -> Vec<Line> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut bytes = Vec::new();
+    if let Ok(fd) = open(path, flags, Mode::empty()) {
+        // Concurrent hooks can push a file a little over its share.
+        let _ = fs::File::from(fd)
+            .take(2 * TRAIL_LIMIT as u64)
+            .read_to_end(&mut bytes);
+    }
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .collect()
+}
+
+fn same_file(file: &fs::File, path: &Path) -> bool {
+    let id = |m: fs::Metadata| (m.dev(), m.ino());
+    file.metadata().map(id).ok() == fs::symlink_metadata(path).map(id).ok()
+}
+
+/// Both files, oldest line first.
+fn both(path: &Path) -> (Vec<Line>, Vec<Line>) {
+    // An interrupted rotation leaves two names for one file.
+    let twin = fs::File::open(path).is_ok_and(|f| same_file(&f, &older(path)));
+    let old = if twin { vec![] } else { lines(&older(path)) };
+    (old, lines(path))
+}
+
+/// The mark that covers each event. The turn decides, because a hook can still
+/// be writing when the next prompt arrives. A turn that has no mark, such as one
+/// the client started itself, continues the work before it.
+fn covering<'a>(all: &'a [Line], at: usize, event: &Event) -> Option<(usize, &'a Mark)> {
+    let marks = |range: std::ops::Range<usize>| {
+        let start = range.start;
+        let marks = all[range].iter().enumerate();
+        marks.filter_map(move |(i, line)| match line {
+            Line::Mark(m) => Some((start + i, m)),
+            Line::Event(_) => None,
+        })
+    };
+    let same = |(_, m): &(usize, &Mark)| event.turn.is_some() && m.turn == event.turn;
+    marks(0..at)
+        .rfind(same)
+        .or_else(|| marks(at..all.len()).find(same))
+        .or_else(|| marks(0..at).next_back())
+}
+
+/// One entry per tool call of this note, the start and the end of a command joined.
+fn calls(all: &[Line], note: &str) -> Vec<Event> {
+    let mut found: Vec<Event> = Vec::new();
+    for (i, line) in all.iter().enumerate() {
+        let Line::Event(event) = line else { continue };
+        let Some((mark, m)) = covering(all, i, event).filter(|(_, m)| m.note == note) else {
+            continue;
+        };
+        let mut event = event.clone();
+        // Keep a late event before the request that follows its own turn.
+        let next = all[mark..].iter().find_map(|line| match line {
+            Line::Mark(next) if next.turn != m.turn => Some(next.at.saturating_sub(1)),
+            _ => None,
+        });
+        event.at = event.at.min(next.unwrap_or(i64::MAX)).max(m.at);
+        // A command can outlive its turn, but a client may also reuse an ID.
+        let earlier = found.iter_mut().rfind(|e| {
+            let open = e.phase == Step::Started && event.phase != Step::Started;
+            e.id.is_some() && e.id == event.id && (e.turn == event.turn || open)
+        });
+        match earlier {
+            Some(first) => {
+                let at = first.at.min(event.at);
+                if first.phase == Step::Started {
+                    *first = event;
+                }
+                first.at = at;
+            }
+            None => found.push(event),
+        }
+    }
+    found
+}
+
+/// Start a new file and keep the full one as the older half. Drops the oldest
+/// events, which the new file counts. Never waits. Only one process rotates.
+fn rotate(path: &Path, file: &fs::File) -> Option<()> {
+    flock(file, FlockOperation::NonBlockingLockExclusive).ok()?;
+    if !same_file(file, path) {
+        return None;
+    }
+    let (old, new) = both(path);
+    let mut head = None;
+    let mut dropped = BTreeMap::new();
+    let kept: HashSet<_> = new
+        .iter()
+        .filter_map(|line| match line {
+            Line::Event(e) => e.id.as_ref(),
+            Line::Mark(m) => {
+                m.dropped.iter().for_each(|(note, n)| {
+                    let known = dropped.entry(note.clone()).or_insert(0);
+                    *known = (*known).max(*n);
+                });
+                head = Some(m);
+                None
+            }
+        })
+        .collect();
+    let notes: BTreeSet<_> = old
+        .iter()
+        .filter_map(|line| match line {
+            Line::Mark(m) if !m.note.is_empty() => Some(&m.note),
+            _ => None,
+        })
+        .collect();
+    for note in notes {
+        let lost = calls(&old, note)
+            .iter()
+            .filter(|e| e.id.as_ref().is_none_or(|id| !kept.contains(id)))
+            .count();
+        if lost > 0 {
+            *dropped.entry(note.clone()).or_insert(0) += lost;
+        }
+    }
+    let head = Line::Mark(Mark {
+        dropped,
+        ..head?.clone()
+    });
+    // Rename over both names. There is always a file to append to, and a hook
+    // that still holds the full one writes where a reader looks.
+    let next = draft(path, &[head])?;
+    let link = suffix(path, &format!(".{}", std::process::id()));
+    fs::hard_link(path, &link).ok()?;
+    fs::rename(&link, older(path)).ok()?;
+    next.persist(path).ok()?;
+    Some(())
+}
+
+/// Named like the trail, so that cleanup also finds one a crash left behind.
+fn draft(path: &Path, lines: &[Line]) -> Option<tempfile::NamedTempFile> {
+    let mut prefix = path.file_name()?.to_owned();
+    prefix.push(".");
+    let file = tempfile::Builder::new()
+        .prefix(&prefix)
+        .tempfile_in(path.parent()?)
+        .ok()?;
+    lines
+        .iter()
+        .try_for_each(|line| write(file.as_file(), line))
+        .ok()?;
+    Some(file)
+}
+
+fn full(file: &fs::File) -> bool {
+    file.metadata()
+        .is_ok_and(|m| m.len() >= TRAIL_LIMIT as u64 / 2)
+}
+
+fn remove(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(older(path));
+}
+
+/// The session's tool calls belong to this note from here on. Call it under the
+/// journal lock. Only a prompt hook may create the file.
+pub(super) fn mark(
+    store: &Store,
+    p: &Project,
+    source: &str,
+    s: &Session,
+    note: Option<&str>,
+    time: i64,
+    create: bool,
+) {
+    let path = store.trail(p, source);
+    let turn = s.native_id.as_deref().map(short);
+    let line = |note: &str, turn| {
+        Line::Mark(Mark {
+            note: note.into(),
+            at: time,
+            turn,
+            dropped: BTreeMap::new(),
+        })
+    };
+    // The previous turn may have been on a task whose trail is already gone.
+    // Its last events must not count towards this one.
+    let earlier = s.recent.iter().rev();
+    let mut earlier = earlier.filter_map(|r| Some(short(r.split_once(':')?.0)));
+    let earlier = earlier.find(|t| Some(t) != turn.as_ref());
+    let marks = [
+        earlier.map(|t| line("", Some(t))),
+        Some(line(note.unwrap_or_default(), turn)),
+    ];
+    let result = (|| {
+        // A tool hook may rotate the file away between the open and the write.
+        for _ in 0..3 {
+            let file = append(&path, create)?;
+            let known = file.metadata()?.len() > 0;
+            for line in marks.iter().skip(known.into()).flatten() {
+                write(&file, line)?;
+            }
+            if same_file(&file, &path) {
+                if full(&file) {
+                    rotate(&path, &file);
+                }
+                return Ok(());
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::ResourceBusy))
+    })();
+    // Without its mark, later work would count towards the previous task.
+    if result.is_err_and(|e| e.kind() != io::ErrorKind::NotFound) {
+        remove(&path);
+    }
+}
+
+/// A tool hook. It never prints, fails or marks a gap, because the client may
+/// block the tool or change its result.
+pub fn record(store: &Store, harness: &str, reader: impl Read) {
+    let mut bytes = Vec::new();
+    let limit = TOOL_EVENT_LIMIT as u64;
+    if reader.take(limit + 1).read_to_end(&mut bytes).is_ok()
+        && bytes.len() <= TOOL_EVENT_LIMIT
+        && let Ok(data) = serde_json::from_slice(&bytes)
+    {
+        let _ = try_record(store, harness, &data);
+    }
+}
+
+fn try_record(store: &Store, harness: &str, data: &Value) -> Option<()> {
+    let (name, tool) = (
+        data["hook_event_name"].as_str()?,
+        data["tool_name"].as_str()?,
+    );
+    let wanted = tool_hooks(harness)
+        .iter()
+        .any(|(event, tools)| *event == name && tools.split('|').any(|t| t == tool));
+    if !wanted || skip(data, harness) || data["review_only"] == true {
+        return None;
+    }
+    let source = format!("{harness}:{}", data["session_id"].as_str()?);
+    let cwd = Path::new(data["cwd"].as_str()?);
+    if !valid_source(&source) || !cwd.is_absolute() {
+        return None;
+    }
+    let (path, file, p) = armed(store, harness, &source, cwd)?;
+    let shell = tool.eq_ignore_ascii_case("bash");
+    let (phase, exit) = outcome(harness, name, shell, data);
+    let mut event = Event {
+        tool: tool.into(),
+        at: now(),
+        phase,
+        // Codex starts a patch in a shell command and ends it as a patch.
+        id: native(&data["parent_tool_use_id"]).or_else(|| native(&data["tool_use_id"])),
+        turn: native(&data["turn_id"]).or_else(|| native(&data["prompt_id"])),
+        command: None,
+        exit,
+        files: Vec::new(),
+        checkout: None,
+        outside: false,
+        shortened: false,
+        omitted: false,
+    };
+    let input = &data["tool_input"];
+    if shell {
+        let (text, kept) = Excerpt::command(input["command"].as_str()?)?;
+        event.command = Some(text);
+        event.shortened = kept == Kept::Shortened;
+        event.omitted = kept == Kept::Program;
+    } else {
+        let paths = if tool == "apply_patch" {
+            patched(input["command"].as_str()?)
+        } else {
+            let mut keys = ["file_path", "notebook_path", "path"].iter();
+            vec![keys.find_map(|key| input[key].as_str())?]
+        };
+        event.checkout = checkout(&p);
+        for path in paths {
+            match inside(&p, cwd, path) {
+                Place::Inside(name) if event.files.contains(&name) => (),
+                Place::Inside(name) if event.files.len() < MAX_FILES => event.files.push(name),
+                Place::Inside(_) | Place::Unnamed => event.shortened = true,
+                Place::Outside => event.outside = true,
+            }
+        }
+    }
+    let mut line = Line::Event(event);
+    while serde_json::to_string(&line).ok()?.len() > TRAIL_LINE_LIMIT {
+        let Line::Event(event) = &mut line else { break };
+        event.files.pop()?;
+        event.shortened = true;
+    }
+    write(&file, &line).ok()?;
+    if full(&file) {
+        rotate(&path, &file);
+    }
+    Some(())
+}
+
+/// The trail this session's prompt hook created, with the checkout the tool
+/// worked in. Codex reports the command's own directory, so try the hook's too.
+fn armed(
+    store: &Store,
+    harness: &str,
+    source: &str,
+    cwd: &Path,
+) -> Option<(PathBuf, fs::File, Project)> {
+    let start = (harness == "claude")
+        .then(|| env::var_os("CLAUDE_PROJECT_DIR").map(PathBuf::from))
+        .flatten()
+        .filter(|dir| dir.is_absolute());
+    let here = Project::discover(cwd).ok();
+    let known = [start.as_deref(), Some(cwd), Some(Path::new("."))];
+    for p in known
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| Project::discover(dir).ok())
+    {
+        let path = store.trail(&p, source);
+        if let Ok(file) = append(&path, false) {
+            // Capture has paused in this project.
+            if store.gap(&p) {
+                return None;
+            }
+            let p = here.filter(|h| h.key() == p.key()).unwrap_or(p);
+            return Some((path, file, p));
+        }
+    }
+    None
+}
+
+/// Say no more than the client did. A successful Claude Code command has no exit
+/// code, a finished Codex one has neither a result nor a code.
+fn outcome(harness: &str, name: &str, shell: bool, data: &Value) -> (Step, Option<i64>) {
+    let response = &data["tool_response"];
+    match name {
+        "PreToolUse" => (Step::Started, None),
+        "PostToolUseFailure" => {
+            let code = data["error"]
+                .as_str()
+                .and_then(|e| e.strip_prefix("Exit code "))
+                .and_then(|e| e.split_whitespace().next()?.parse().ok());
+            (Step::Failed, code.or_else(|| data["exit_code"].as_i64()))
+        }
+        // Sent to the background, where it may still be running.
+        _ if response["backgroundTaskId"].is_string() => (Step::Started, None),
+        _ if response["interrupted"] == true => (Step::Failed, None),
+        _ if shell && harness == "codex" => (Step::Ended, None),
+        _ => (Step::Ok, data["exit_code"].as_i64()),
+    }
+}
+
+/// Header lines only. In the body every line starts with a space, `+`, `-` or `@`.
+fn patched(patch: &str) -> Vec<&str> {
+    let headers = [
+        "*** Add File: ",
+        "*** Update File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    ];
+    patch
+        .lines()
+        .filter_map(|line| headers.iter().find_map(|h| line.strip_prefix(h)))
+        .map(str::trim)
+        .collect()
+}
+
+enum Place {
+    Inside(Excerpt),
+    Outside,
+    /// Inside, with a name that is too long or looks like a credential.
+    Unnamed,
+}
+
+fn inside(p: &Project, cwd: &Path, raw: &str) -> Place {
+    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    let path = match (raw.strip_prefix("~/"), env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => cwd.join(raw),
+    };
+    let mut full = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                full.pop();
+            }
+            part => full.push(part),
+        }
+    }
+    // A link in the path can lead out of the checkout, or into it. The file and
+    // its directory may be gone by now.
+    let real = full.ancestors().skip(1).find_map(|dir| {
+        let rest = full.strip_prefix(dir).ok()?;
+        Some(dir.canonicalize().ok()?.join(rest))
+    });
+    let full = real.unwrap_or_else(|| full.clone());
+    match full.strip_prefix(&p.top) {
+        Ok(name) => name
+            .to_str()
+            .and_then(Excerpt::file)
+            .map_or(Place::Unnamed, Place::Inside),
+        Err(_) => Place::Outside,
+    }
+}
+
+/// What a reader sees of one task, oldest first.
+#[derive(Default)]
+pub(super) struct Trail {
+    calls: Vec<(String, Event)>,
+    pub dropped: usize,
+}
+
+impl Trail {
+    pub fn load(store: &Store, p: &Project, sources: &BTreeSet<String>, note: &str) -> Self {
+        let mut trail = Self::default();
+        for source in sources {
+            let (mut all, new) = both(&store.trail(p, source));
+            all.extend(new);
+            // An older half counts what it knew, and the newer one all of it.
+            let dropped = all.iter().filter_map(|line| match line {
+                Line::Mark(m) => m.dropped.get(note),
+                Line::Event(_) => None,
+            });
+            trail.dropped += dropped.max().unwrap_or(&0);
+            let calls = calls(&all, note);
+            trail
+                .calls
+                .extend(calls.into_iter().map(|e| (source.clone(), e)));
+        }
+        trail.calls.sort_by_key(|(_, e)| e.at);
+        trail
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.dropped == 0
+    }
+
+    /// Distinct files, last edited first.
+    pub fn files(&self) -> Vec<&str> {
+        self.edited(|_| true)
+    }
+
+    /// Only those edited in this checkout, not in another worktree.
+    pub fn files_in(&self, p: &Project) -> Vec<&str> {
+        let here = checkout(p);
+        self.edited(|e| e.checkout == here)
+    }
+
+    fn edited(&self, wanted: impl Fn(&Event) -> bool) -> Vec<&str> {
+        let mut files: Vec<&str> = Vec::new();
+        for (_, event) in self.calls.iter().rev() {
+            if event.phase == Step::Ok && wanted(event) {
+                for name in event.files.iter().rev() {
+                    if files.len() < MAX_FILES && !files.contains(&&**name) {
+                        files.push(name);
+                    }
+                }
+            }
+        }
+        files
+    }
+
+    /// The last shell command since then. "started" means nothing reported its end.
+    pub fn last_command(&self, since: i64) -> Option<Value> {
+        let (_, event) = self
+            .calls
+            .iter()
+            .rfind(|(_, e)| e.command.is_some() && e.at >= since)?;
+        Some(event.shown())
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (i64, Value)> {
+        self.calls.iter().map(|(source, event)| {
+            let mut entry = json!({"type":"tool","at":event.at,"source":source,"tool":event.tool});
+            let shown = event.shown();
+            entry
+                .as_object_mut()
+                .unwrap()
+                .extend(shown.as_object().unwrap().clone());
+            (event.at, entry)
+        })
+    }
+}
+
+impl Event {
+    fn shown(&self) -> Value {
+        let mut out = json!({});
+        if let Some(command) = &self.command {
+            out["command"] = json!(command);
+        }
+        if !self.files.is_empty() {
+            out["files"] = json!(self.files);
+        }
+        if self.outside {
+            out["outside"] = json!(true);
+        }
+        out["phase"] = json!(self.phase);
+        if self.command.is_some() && self.phase != Step::Started {
+            out["exit"] = self.exit.map_or(json!("unknown"), |code| json!(code));
+        }
+        if self.shortened {
+            out["shortened"] = json!(true);
+        }
+        if self.omitted {
+            out["omitted"] = json!(true);
+        }
+        out
+    }
+}
+
+/// Follow the journal's own cleanup, under its lock.
+pub(super) fn tidy(store: &Store, gone: &[Gone], now: i64) {
+    gone.iter().for_each(|note| forget(store, note));
+    sweep(store, now);
+}
+
+/// Delete one note's events. Call it under the journal lock.
+pub(super) fn forget(store: &Store, gone: &Gone) {
+    for source in &gone.sources {
+        let path = store.trail_of(&gone.project, source);
+        let (old, new) = both(&path);
+        let all: Vec<_> = old.iter().chain(&new).cloned().collect();
+        let ours = |line: &Line| matches!(line, Line::Mark(m) if m.note == gone.note || m.dropped.contains_key(&gone.note));
+        if !all.iter().any(ours) {
+            continue;
+        }
+        let keep = all.iter().enumerate().filter_map(|(i, line)| match line {
+            Line::Event(e) => covering(&all, i, e)
+                .is_some_and(|(_, m)| m.note != gone.note)
+                .then(|| line.clone()),
+            // Keep an empty mark, or what follows would join the task before it.
+            Line::Mark(m) => {
+                let mut m = m.clone();
+                m.dropped.remove(&gone.note);
+                if m.note == gone.note {
+                    m.note.clear();
+                }
+                Some(Line::Mark(m))
+            }
+        });
+        let kept: Vec<_> = keep.collect();
+        let named = |line: &Line| matches!(line, Line::Mark(m) if !m.note.is_empty());
+        if !kept.iter().any(named) {
+            remove(&path);
+        } else if draft(&path, &kept).is_some_and(|d| d.persist(&path).is_ok()) {
+            let _ = fs::remove_file(older(&path));
+        } else {
+            // Better no history than one that outlives its note.
+            remove(&path);
+        }
+    }
+}
+
+/// Every trail of a project, deleted together with its notes.
+pub fn forget_project(store: &Store, p: &Project) -> io::Result<()> {
+    for path in beside(store, &store.trail_prefix(p.key()))? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Files of the journal that start like this.
+fn beside(store: &Store, prefix: &Path) -> io::Result<Vec<PathBuf>> {
+    let (Some(dir), Some(prefix)) = (store.path.parent(), prefix.file_name()) else {
+        return Ok(Vec::new());
+    };
+    let prefix = prefix.as_encoded_bytes();
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(prefix) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// Trails of sessions that did nothing for as long as a note lives. This also
+/// finds what no note leads to any more.
+fn sweep(store: &Store, now: i64) {
+    let Ok(files) = beside(store, &suffix(&store.path, ".trail-")) else {
+        return;
+    };
+    let idle = |path: &Path| {
+        // The older half lives as long as the newer one.
+        let name = path.to_str().and_then(|s| s.strip_suffix(".old"));
+        let meta = name
+            .and_then(|current| fs::symlink_metadata(current).ok())
+            .or_else(|| fs::symlink_metadata(path).ok());
+        let changed = meta.and_then(|m| m.modified().ok()?.duration_since(UNIX_EPOCH).ok());
+        changed.is_some_and(|t| now - t.as_millis() as i64 >= NOTE_LIFETIME)
+    };
+    // The older half first, or it would outlive the file that dates it.
+    let mut idle: Vec<_> = files.into_iter().filter(|path| idle(path)).collect();
+    idle.sort_by_key(|path| !path.to_string_lossy().ends_with(".old"));
+    for path in idle.iter().take(CLEANUP_BATCH as usize) {
+        let _ = fs::remove_file(path);
+    }
+}

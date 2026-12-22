@@ -1,5 +1,6 @@
 //! Exercise the public CLI and actual files in disposable homes. Every invocation
 //! has a fresh environment so host agent directories and databases cannot leak in.
+use brain::policy;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -64,7 +65,7 @@ fn argv(hook: &Value) -> Vec<String> {
     shell_words::split(hook["command"].as_str().unwrap()).unwrap()
 }
 
-// policy: events.claude, events.codex
+// policy: events.claude, events.codex, trail.events
 #[test]
 fn install_check_repeat_and_remove_all() {
     let home = Home::new();
@@ -89,7 +90,14 @@ fn install_check_repeat_and_remove_all() {
     for (agent, file) in [("claude", CLAUDE), ("codex", CODEX)] {
         let data = home.json(file);
         let hooks = data["hooks"].as_object().unwrap();
-        assert_eq!(hooks.len(), if agent == "codex" { 4 } else { 5 });
+        let tools = policy::tool_hooks(agent);
+        assert_eq!(hooks.len(), policy::hook_events(agent).len() + tools.len());
+        for (event, matcher) in tools {
+            let groups = hooks[*event].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0]["matcher"], *matcher);
+            assert_eq!(&argv(&groups[0]["hooks"][0])[1..], ["_trail", agent]);
+        }
         assert_eq!(hooks.contains_key("StopFailure"), agent == "claude");
         for event in ["SessionStart", "UserPromptSubmit", "Stop", "Interrupt"] {
             let hook = &hooks[event][0]["hooks"][0];
@@ -284,6 +292,42 @@ fn replaces_unedited_files_from_the_previous_release() {
             assert_ne!(home.read(path), text);
         }
         home.run(&["install", "--check", "--pi"]);
+    }
+    // 0.4.0 had no hooks for tools. Codex trusts by position, so the ones it
+    // knows must stay where they are.
+    for (agent, file) in [("claude", CLAUDE), ("codex", CODEX)] {
+        let home = Home::new();
+        let install = format!("--{agent}");
+        home.run(&["install", &install]);
+        let current = home.json(file);
+        let mut old = current.clone();
+        for (event, _) in policy::tool_hooks(agent) {
+            old["hooks"].as_object_mut().unwrap().shift_remove(*event);
+        }
+        let other = json!({"matcher":"Bash","hooks":[{"type":"command","command":"audit"}]});
+        old["hooks"]["PreToolUse"] = json!([other]);
+        home.write(file, &old.to_string());
+        home.fails(&["install", "--check", &install]);
+        home.run(&["install", &install]);
+        let new = home.json(file);
+        for event in policy::hook_events(agent) {
+            assert_eq!(new["hooks"][event], old["hooks"][event]);
+        }
+        let before = new["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(before[0], other);
+        assert_eq!(
+            before[1..],
+            current["hooks"]["PreToolUse"].as_array().unwrap()[..]
+        );
+        home.run(&["install", "--check", &install]);
+        // An edited one is the user's.
+        let mut edited = new.clone();
+        edited["hooks"]["PostToolUse"][0]["matcher"] = json!("*");
+        home.write(file, &edited.to_string());
+        home.fails(&["install", &install]);
+        home.write(file, &new.to_string());
+        home.run(&["uninstall", &install]);
+        assert_eq!(home.json(file), json!({"hooks":{"PreToolUse":[other]}}));
     }
     let home = Home::new();
     home.write(PI, &plain);

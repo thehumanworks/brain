@@ -18,7 +18,13 @@ pub const LOOKUP_LIMIT: usize = 8 * KIB;
 pub const REQUEST_LIMIT: usize = 4 * KIB;
 pub const REPLY_LIMIT: usize = 2 * KIB;
 pub const LOG_LIMIT: usize = 32 * KIB;
+pub const COMMAND_LIMIT: usize = 240;
+/// For both files of one session.
+pub const TRAIL_LIMIT: usize = 64 * KIB;
+pub const TRAIL_LINE_LIMIT: usize = 2 * KIB;
 pub const EVENT_LIMIT: usize = MIB;
+/// Larger, because an edit can come with the whole file.
+pub const TOOL_EVENT_LIMIT: usize = 8 * MIB;
 pub const FILE_LIMIT: u64 = 4 * MIB as u64;
 pub const CODEX_HEADER_LIMIT: u64 = 256 * KIB as u64;
 pub const TURN_ID_LIMIT: usize = 200;
@@ -118,6 +124,51 @@ pub const CREDENTIALS: &str = concat!(
     r"|-----BEGIN [\w ]*PRIVATE KEY-----",
 );
 
+/// The ways a shell command takes a credential. Stricter than for prose, because a
+/// wrong match only costs the arguments of one command. ASCII classes, because
+/// compiling Unicode ones would double the time of every tool hook.
+pub const COMMAND_CREDENTIALS: &str = concat!(
+    // FOO_TOKEN=abc cmd, export FOO_TOKEN=abc, --env=FOO_TOKEN=abc
+    r"(?i)(?:token|secret|pass|_pwd|key|credential|(?:^|[^0-9a-z_-])[0-9a-z_]*auth)[0-9a-z_]*\+?=\S",
+    // git config x.token abc, set -x FOO_TOKEN abc
+    r"|(?-u:\b)(?:set|config)\s[^;&|\n]*(?:token|secret|pass|key|credential|auth)\S*\s+\S",
+    // --password abc, --api-key=abc, -pass abc, --auth-type abc
+    r#"|(?:^|[\s"'(])--?[0-9a-z_-]*(?:pass(?:w(?:or)?d|phrase|code|in|out)?|pwd|token|secret|key"#,
+    r"|credentials?|cookie|auth(?:oriz[0-9a-z_]*|entic[0-9a-z_]*)?)(?:[-_][0-9a-z_-]*)?[=\s]\s*\S",
+    // The credential comes from the command before the pipe.
+    r"|password-stdin|with-token|passwd\s+--stdin|(?-u:\b)chpasswd(?-u:\b)|(?-u:\b)sudo\s+(?:-\S+\s+)*-(?-i:[0-9A-Za-z_]*S)(?-u:\b)",
+    // mysql -pabc, docker login -p abc
+    r#"|(?:^|[\s"'(])(?-i:-p)[^\s]"#,
+    r"|(?-u:\b)(?:sshpass|login|mongo[0-9a-z_]*|redis-cli)(?-u:\b)[^;&|\n]*\s-[pa]\s+\S",
+    // -u user:pass, --user=user:pass, -b name=value
+    r#"|(?:^|[\s"'(])(?:-[0-9a-z_]*u|--(?:proxy-)?user)[=\s]*(?:"[^":]*|'[^':]*|[^\s:"']*):\S"#,
+    r#"|\s-b\s*["']?[^\s="']+=\S"#,
+    // scheme://user:pass@host, https://token@host
+    r"|://[^\s/@:]*:\S*@|(?-u:\b)https?://[^\s/@]+@",
+    // -H 'Authorization: abc', -H 'X-Api-Key: abc'
+    r#"|(?:authorization|cookie|[0-9a-z_]-[0-9a-z_-]*(?:key|token|secret|auth|session|signature)[0-9a-z_-]*)["']?\s*:\s*\S"#,
+    // openssl -passin pass:abc
+    r"|(?-u:\b)pass:\S",
+);
+
+/// The program of a shell command, after plain assignments. Anything harder to
+/// read has no match, because part of a value could look like the program.
+pub const PROGRAM: &str = concat!(
+    r#"\A\s*(?:[A-Za-z_][0-9A-Za-z_]*=(?:'[^']*'|"(?:[^"$`\\]|\$[0-9A-Za-z_]+|\$\{[0-9A-Za-z_]+\})*""#,
+    r#"|(?:[^\s'"$`\\;&|()<>]|\$[0-9A-Za-z_]+|\$\{[0-9A-Za-z_]+\})*)\s+)*"#,
+    r"(?:[0-9A-Za-z_.~+-]*/)*([A-Za-z_][0-9A-Za-z_.+-]{0,40})(?:[\s;&|]|\z)",
+);
+
+/// Where the text of a heredoc begins, if a line follows. Not a here-string.
+pub const HEREDOC: &str = r#"(?:\A|[^<])<<-?[ \t]*(?:'[^'\n]*'|"[^"\n]*"|[^\s'"<(;&|]+)"#;
+
+/// Brain's own command in a shell line.
+pub const OWN_COMMAND: &str = concat!(
+    r#"(?:^|[\s;&|("'`])(?:[^\s"'`]*/)?brain"#,
+    r#"(?:\s+--db[\s=]+(?:'[^']*'|"[^"]*"|\S+))?"#,
+    r"\s+(?:checkpoint|resume|install|uninstall)\b",
+);
+
 const HOOK_EVENTS: [&str; 5] = [
     "SessionStart",
     "UserPromptSubmit",
@@ -132,6 +183,25 @@ pub fn hook_events(agent: &str) -> &'static [&'static str] {
         &HOOK_EVENTS
     } else {
         &HOOK_EVENTS[..4]
+    }
+}
+
+/// The tools whose calls are recorded, as an event and its matcher. The extension
+/// reports Pi's own events under the same names.
+pub fn tool_hooks(agent: &str) -> &'static [(&'static str, &'static str)] {
+    match agent {
+        "claude" => &[
+            ("PreToolUse", "Bash"),
+            ("PostToolUse", "Bash|Edit|Write|NotebookEdit"),
+            ("PostToolUseFailure", "Bash|Edit|Write|NotebookEdit"),
+        ],
+        "codex" => &[("PreToolUse", "Bash"), ("PostToolUse", "Bash|apply_patch")],
+        "pi" => &[
+            ("PreToolUse", "bash"),
+            ("PostToolUse", "bash|write|edit"),
+            ("PostToolUseFailure", "bash|write|edit"),
+        ],
+        _ => &[],
     }
 }
 
@@ -163,15 +233,17 @@ const PROJECT: &str = "How Brain decides what to bring forward";
 const DELIVERY: &str = "Capture and delivery";
 const SAVED: &str = "What is saved";
 const TRANSCRIPT: &str = "The client's own transcript";
+const TRAIL: &str = "What the agent did";
 const WRITES: &str = "Writes and checks";
 const FAILURE: &str = "Failure boundaries";
 
 /// Section titles with the header of the table each one opens with.
-const SECTIONS: [(&str, Option<&str>); 6] = [
+const SECTIONS: [(&str, Option<&str>); 7] = [
     (PROJECT, None),
     (DELIVERY, Some("Harness | First prompt | End of a turn")),
     (SAVED, Some("Record | Lifetime | Purpose")),
     (TRANSCRIPT, None),
+    (TRAIL, None),
     (WRITES, None),
     (FAILURE, None),
 ];
@@ -317,8 +389,8 @@ pub fn clauses() -> Vec<Clause> {
         "lookup.history" Checked "It includes the first request unless that is also the latest, the number of \
             turns and, when the task has more history than it shows or a transcript is on record, the exact \
             command that prints all of it.";
-        "lookup.truncated" Checked "If full evidence would not fit, the agent gets a review with `truncated` \
-            and no actionable step. Brain removes whole fields and never cuts text to make it fit. Read `brain resume ID --json` explicitly for the full record.";
+        "lookup.truncated" Checked "If the text would not fit, the agent gets a review with `truncated` \
+            and no actionable step, because what is missing may be a correction. Brain removes whole fields and never cuts text to make it fit. Read `brain resume ID --json` explicitly for the full record.";
         "reminder.once" Checked "The first captured prompt of a session also adds one fixed reminder: “{REMINDER}”";
         "reminder.reason" Declared "Codex lists skills without their descriptions, so the skill alone does not \
             say when it applies.";
@@ -367,7 +439,7 @@ pub fn clauses() -> Vec<Clause> {
             turns are dropped, except the first request, and every reader sees how many.";
         "timeline.lifetime" Checked "The history expires with its note. An active task keeps older turns until \
             {note_life} pass without a change. Completing the task deletes them.";
-        "timeline.read" Checked "`brain resume ID --timeline` shows the turns and the checkpoints in time order.";
+        "timeline.read" Checked "`brain resume ID --timeline` shows the turns, the checkpoints and the tool calls in time order.";
         "timeline.no-next-step" Checked "The timeline leaves out the next step of every checkpoint. Only a read with \
             `--revision` shows a superseded one.";
         "timeline.old-notes" Checked "A note saved by Brain 0.4.0 has no history and still reads as before.";
@@ -413,7 +485,8 @@ pub fn clauses() -> Vec<Clause> {
             the clients keep their session files for this project, including its linked worktrees. Without it \
             no path is recorded or shown. `brain install --check --here` says which it is.";
         "transcript.opt-out" Checked "`brain uninstall --here --transcripts` turns it off and erases the recorded \
-            paths. Capture goes on. Disabling capture turns it off too, and enrolling again leaves it off.";
+            paths. It also erases the project's tool calls, because a command that read such a file names \
+            it. Capture goes on. Disabling capture turns it off too, and enrolling again leaves it off.";
         "transcript.marker" Checked "The choice is an empty file beside the journal.";
         "transcript.recorded" Checked "Each captured event of a session that works on a task records the path its \
             client names, the size of the file at that moment and the time. A session has one entry, the \
@@ -440,6 +513,73 @@ pub fn clauses() -> Vec<Clause> {
     }
 
     let files = count(MAX_FILES);
+    let tools = |agent| {
+        listed(
+            &tool_hooks(agent)[1].1.split('|').collect::<Vec<_>>(),
+            " and ",
+        )
+    };
+    let (claude, codex, pi) = (tools("claude"), tools("codex"), tools("pi"));
+    let trail_limit = bytes(TRAIL_LIMIT as u64);
+    let tool_limit = bytes(TOOL_EVENT_LIMIT as u64);
+    clauses! { all, TRAIL;
+        "trail.events" Checked "Brain records when a shell command starts and when a command or a file edit \
+            finishes. It covers {claude} in Claude Code, {codex} in Codex, and {pi} in Pi. It records no \
+            reads, searches or MCP tools.";
+        "trail.fields" Checked "An entry has the time, the session, the tool, its phase and either the command \
+            or the files. A finished command also has its exit code, or `unknown` if the client gave none.";
+        "trail.no-output" Checked "It never has the output of a tool or the text of an edit.";
+        "trail.filter" Checked "A command takes up to {COMMAND_LIMIT} bytes. A longer one is marked `shortened`. \
+            A file name that looks like a credential is left out.";
+        "trail.secrets" Checked "Commands pass a stricter filter than prose. It looks for options such as \
+            `-u USER:PASS`, `-pVALUE`, `--password`, `--token`, `--api-key`, `--secret` and `--auth`, for \
+            `Authorization`, `Cookie` and `X-…-Key` headers, for a user in a URL and for assignments such as \
+            `FOO_TOKEN=`. On a match the entry has only the name of the program and is marked `omitted`.";
+        "trail.heredoc" Checked "A command is cut where the text of a heredoc or a patch begins.";
+        "trail.outside" Checked "File names are relative to the checkout. For a file outside it the entry only \
+            says `outside`.";
+        "trail.own-commands" Checked "Brain's own commands are left out, because the arguments of a checkpoint \
+            would show a next step that no longer holds.";
+        "trail.armed" Checked "Only a session whose request was captured is recorded. A project without \
+            capture, or with capture paused, records nothing.";
+        "trail.lock-free" Checked "The tool hook appends one line to a private file beside the journal. It \
+            does not open the journal or wait for its lock.";
+        "trail.silent" Checked "The tool hook never prints, never reports an error and never marks a gap. \
+            It skips an event over {tool_limit}, and a reader skips a damaged line.";
+        "trail.turn" Checked "Each entry belongs to the task and the turn that the session was on, also when \
+            the client reports it late or the task gets a name.";
+        "trail.limit" Checked "A session keeps up to about {trail_limit} of entries. The oldest go first, and \
+            `dropped_tools` counts them for every reader.";
+        "trail.lifetime" Checked "Entries go with the text of their note: when it expires, when the task is \
+            complete and when capture is turned off or reset. A file unused for {note_life} is removed, up \
+            to {CLEANUP_BATCH} at a time.";
+        "trail.review" Checked "A handover shows up to {files} edited files, the latest first, and the last \
+            command of a turn that did not end. `started` means that Brain saw no end, so it may have been \
+            running. Neither changes the review.";
+        "trail.fit" Checked "An opened record that is too large first drops these two and sets \
+            `trail_omitted`. Its kind, reason and next step stay as they would be without them. If there is \
+            no room for the flag or the `history` command either, those go too.";
+        "trail.checkpoint-files" Checked "Without `--file`, a checkpoint also tracks the files that this session \
+            edited for the task in this checkout, the latest first, while there is room for {files}. It \
+            leaves out one that cannot be tracked. With no such file the set stays empty and the next \
+            session has to review.";
+        "trail.files-source" Checked "Brain remembers which files of the latest checkpoint came from the trail. \
+            The checkpoint prints them. Every read then has `files_source`, which is `trail`, or `mixed` if the \
+            author named some. A full read lists them as `files_from_trail`.";
+        "trail.checkpoint-gaps" Declared "Files changed by shell commands or by nested agents are not in that \
+            set. A handover can look unchanged although such a file has changed since.";
+        "trail.history" Declared "The entries are history. They do not permit an action or prove a result.";
+        "trail.command-text" Declared "The filter for commands is best effort. A secret in a form it does not \
+            know is kept as typed. So are paths outside the checkout and text that a command writes to a file.";
+        "trail.codex-exit" Declared "Codex reports that a command finished, not its exit code or whether it \
+            worked. Brain records it as `ended`. Codex sends nothing for a patch that failed.";
+        "trail.claude-exit" Declared "Claude Code gives an exit code only for a command that failed.";
+        "trail.order" Declared "Clients run hooks at the same time, so entries of parallel calls can swap places.";
+        "trail.lost" Declared "A client that is killed can lose its last event, and a full disk loses entries \
+            without a count.";
+        "trail.shell-edits" Declared "A file changed by a shell command or by a nested agent is not listed as edited.";
+    }
+
     let file_limit = bytes(FILE_LIMIT);
     let fingerprint = Fingerprint::output_size();
     let names = count(COMPLETED_NAMES);
@@ -471,7 +611,7 @@ pub fn clauses() -> Vec<Clause> {
         "save.record-only" Declared "A revision check protects a record, never the files.";
         "files.limits" Checked "A checkpoint takes up to {files} checkout-local file names of at most \
             {FILE_NAME_LIMIT} characters, each file at most {file_limit}.";
-        "files.inherit" Checked "Omitting `--file` on an update inherits the previous set. Supplying it replaces the set.";
+        "files.inherit" Checked "Omitting `--file` on an update inherits the previous set. Supplying it replaces the set, and nothing is added to it.";
         "files.missing" Checked "Missing files are valid observations.";
         "files.excluded" Checked "Symlinks, nested repositories, special files and paths outside the checkout \
             are excluded.";

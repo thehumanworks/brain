@@ -82,7 +82,12 @@ impl Lab {
             // Pi's JS callbacks are exercised separately against the same stdin protocol.
             body["origin"] = json!("interactive");
             let mut cmd = self.cmd_at(dir, BRAIN);
-            cmd.arg("--db").arg(&self.db).args(["_hook", "pi"]);
+            let verb = if event.contains("ToolUse") {
+                "_trail"
+            } else {
+                "_hook"
+            };
+            cmd.arg("--db").arg(&self.db).args([verb, "pi"]);
             cmd
         } else {
             let config = if agent == "claude" {

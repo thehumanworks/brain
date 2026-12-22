@@ -176,8 +176,10 @@ test('a tool event reaches the transcript, and the binary only if it asked for i
   try {
     lab.replay(s.sender[0])
     const wanted = JSON.parse(readFileSync(join(lab.home, '.claude/settings.json'), 'utf8')).hooks
-    const sent = events(s).filter(e => e.event === 'PreToolUse').length
-    assert.equal(lab.undelivered.PreToolUse ?? 0, wanted.PreToolUse ? 0 : sent)
+    // An installed hook names its tools. The others stay undelivered.
+    const asked = tool => (wanted.PreToolUse ?? []).some(g => new RegExp(`^(?:${g.matcher})$`).test(tool))
+    const rest = events(s).filter(e => e.event === 'PreToolUse' && !asked(e.payload.tool_name))
+    assert.equal(lab.undelivered.PreToolUse ?? 0, rest.length)
     assert.match(readFileSync(lab.transcript('claude', s.sender[0].session), 'utf8'), /libvips-cpp/)
   } finally { lab.remove() }
 })

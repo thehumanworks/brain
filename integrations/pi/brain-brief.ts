@@ -7,10 +7,10 @@ import { randomUUID } from "node:crypto";
 const BRAIN = "brain";
 const ARGS = ["_hook", "pi"];
 
-function hook(event: object): Promise<string | undefined> {
+function hook(event: object, args = ARGS): Promise<string | undefined> {
   // pi.exec has no stdin option. Keep the prompt out of argv and shell history.
   return new Promise<string | undefined>((resolve) => {
-    const proc = execFile(BRAIN, ARGS, { timeout: 500, maxBuffer: 4096 }, (error, stdout) => {
+    const proc = execFile(BRAIN, args, { timeout: 500, maxBuffer: 4096 }, (error, stdout) => {
       if (error || !stdout || Buffer.byteLength(stdout) > 512) return resolve(undefined);
       try {
         const result = JSON.parse(stdout).hookSpecificOutput;
@@ -30,6 +30,9 @@ function excerpt(text: string): string {
   return text.slice(0, 8192).replace(/\p{Surrogate}$/u, "");
 }
 
+// Only the tools that change files or run commands.
+const TOOLS = ["bash", "write", "edit"];
+
 type Turn = {
   id: string;
   prompt: string;
@@ -43,15 +46,29 @@ export default function (pi: ExtensionAPI) {
   let pending: { text: string; attached: boolean } | undefined;
   let queued: { text: string; interactive: boolean; attached: boolean }[] = [];
   let turn: Turn | undefined;
+  // The end of a call has no arguments, so keep them from its start.
+  const calls = new Map<string, object>();
+  const sending = new Set<Promise<unknown>>();
 
   function reset() {
     session = undefined;
     turn = undefined;
     pending = undefined;
     queued = [];
+    calls.clear();
   }
 
-  pi.on("session_shutdown", reset);
+  // Pi waits for a handler without a limit. Never hold up a tool for its record.
+  function record(event: object) {
+    const sent = hook(event, ARGS.with(-2, "_trail")).finally(() => sending.delete(sent));
+    sending.add(sent);
+  }
+
+  pi.on("session_shutdown", async () => {
+    reset();
+    // Each of these gives up after its own timeout.
+    await Promise.all(sending);
+  });
   pi.on("session_start", async (event, ctx) => {
     reset();
     if (ctx.mode !== "tui") return;
@@ -116,6 +133,31 @@ export default function (pi: ExtensionAPI) {
       turn.answer = turn.failed ? undefined : excerpt(text);
       turn.truncated = turn.answer !== text || message.stopReason === "length";
     }
+  });
+
+  pi.on("tool_execution_start", ({ toolCallId, toolName, args }) => {
+    if (!session || !turn || !TOOLS.includes(toolName)) return;
+    const shell = toolName === "bash";
+    const text = shell ? args?.command : args?.path;
+    if (typeof text !== "string") return;
+    // Never the content of an edit.
+    const call = {
+      ...session, turn_id: turn.id, tool_use_id: toolCallId, tool_name: toolName,
+      tool_input: shell ? { command: excerpt(text) } : { path: text },
+    };
+    calls.set(toolCallId, call);
+    if (shell) record({ ...call, hook_event_name: "PreToolUse" });
+  });
+
+  pi.on("tool_execution_end", ({ toolCallId, result, isError }) => {
+    const call = calls.get(toolCallId);
+    calls.delete(toolCallId);
+    if (!call) return;
+    // Only the exit code of the result, never its text.
+    record({
+      ...call, hook_event_name: isError ? "PostToolUseFailure" : "PostToolUse",
+      exit_code: result?.structuredContent?.exit_code,
+    });
   });
 
   // agent_end may precede an automatic retry. Only the final settled answer counts.

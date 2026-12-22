@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +68,27 @@ pub(super) struct Note {
     /// One for each session, the latest last. Empty unless the project opted in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<Pointer>,
+    /// Marks this note's tool calls in the trails of its sessions. The handle
+    /// can change and a task ID outlives its history.
+    #[serde(default)]
+    pub trail: Option<String>,
+    /// Which files of a checkpoint came from a trail. As metadata of the
+    /// checkpoint it outlives the text of the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traced: Option<Traced>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Traced {
+    pub revision: i64,
+    pub files: Vec<String>,
+}
+
+/// A note whose text is gone, so its tool calls must go too.
+pub(super) struct Gone {
+    pub project: String,
+    pub note: String,
+    pub sources: BTreeSet<String>,
 }
 
 impl Note {
@@ -78,10 +99,34 @@ impl Note {
         self.log.clear();
         self.dropped = 0;
         self.transcripts.clear();
+        self.trail = None;
+    }
+
+    /// The files of this revision that nobody named.
+    pub fn traced(&self, revision: i64) -> &[String] {
+        let known = self.traced.as_ref().filter(|t| t.revision == revision);
+        known.map_or(&[], |t| &t.files)
     }
 
     pub fn live(&self, now: i64) -> bool {
         (0..NOTE_LIFETIME).contains(&now.saturating_sub(self.updated))
+    }
+
+    /// The sessions known from the note itself.
+    pub fn sources(&self) -> BTreeSet<String> {
+        let named = self.source.iter().chain(&self.requested_by);
+        named
+            .chain(self.log.iter().map(|t| &t.source))
+            .cloned()
+            .collect()
+    }
+
+    pub fn gone(&self, project: &str) -> Option<Gone> {
+        Some(Gone {
+            project: project.into(),
+            note: self.trail.clone()?,
+            sources: self.sources(),
+        })
     }
 
     /// Record how a turn ended. A reply answers the last request only if the same
@@ -139,6 +184,9 @@ impl Note {
     pub fn save(&mut self, tx: &Transaction, p: &Project, handle: &str, now: i64) -> Result<()> {
         self.trim()?;
         self.version = nonce()?;
+        if self.trail.is_none() {
+            self.trail = Some(nonce()?[..16].into());
+        }
         self.updated = now;
         tx.execute("INSERT INTO handoffs(project,handle,updated,data) VALUES (?1,?2,?3,?4)
                     ON CONFLICT(project,handle) DO UPDATE SET updated=excluded.updated, data=excluded.data",
@@ -193,7 +241,8 @@ fn parse(handle: &str, data: &str, now: i64) -> Result<Option<Note>> {
 
 /// Limit cleanup on the synchronous hook path. Expired prose on disk is never
 /// returned, even while a backlog of expired rows awaits physical cleanup.
-pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<()> {
+/// Returns the notes whose tool calls the caller has to delete.
+pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<Vec<Gone>> {
     // The request expires. A session can still resume its named task
     // weeks later. Keep only its binding so new input invalidates that
     // checkpoint instead of creating an unrelated note.
@@ -236,7 +285,10 @@ pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<()> {
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut gone = Vec::new();
     for (project, handle, data) in rows {
+        let old = serde_json::from_str::<Note>(&data);
+        gone.extend(old.ok().and_then(|n| n.gone(&project)));
         if handle.starts_with('@') {
             tx.execute(
                 "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
@@ -253,7 +305,21 @@ pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<()> {
             )?;
         }
     }
-    Ok(())
+    Ok(gone)
+}
+
+/// The sessions that are on this task now. One that only opened it has not
+/// changed the note yet.
+pub(super) fn sessions(db: &Connection, p: &Project, handle: &str) -> Result<Vec<String>> {
+    if schema_version(db)? == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT source FROM session_links
+            WHERE project=?1 AND json_extract(data,'$.link.handle')=?2",
+    )?;
+    let rows = stmt.query_map([p.key(), handle], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn remove_draft(tx: &Transaction, p: &Project, id: &str) -> Result<()> {

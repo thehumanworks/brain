@@ -1,7 +1,7 @@
 //! Claude Code and Codex share the command-hook schema. Only edit generated
 //! commands in their known event groups. Leave wrappers and other handlers alone.
 use super::{Action, arguments};
-use crate::policy::{HOOK_TIMEOUT_SECS, hook_events};
+use crate::policy::{HOOK_TIMEOUT_SECS, hook_events, tool_hooks};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value, json};
@@ -63,6 +63,7 @@ fn recognize(
     hook: &Value,
     agent: &str,
     event: &str,
+    verb: &str,
     legacy_matcher: bool,
 ) -> Option<(bool, Option<String>)> {
     let command = hook.get("command")?.as_str()?;
@@ -82,7 +83,7 @@ fn recognize(
         ("brief", "--hook") if matches!(event, "SessionStart" | "UserPromptSubmit") => {
             python_command(&args) == command && *hook == entry(command, 5)
         }
-        ("_hook", name) if name == agent => {
+        (cmd, name) if cmd == verb && name == agent => {
             !legacy_matcher
                 && shell_words::join(&args) == command
                 && *hook == entry(command, HOOK_TIMEOUT_SECS)
@@ -125,18 +126,24 @@ pub(super) fn settings(
         .context("expected hooks to be an object")?;
     let mut pins = Vec::new();
     let mut positions = Vec::new();
-    for &event in hook_events(agent) {
+    // Codex trusts a hook by its position, so new groups go after existing ones.
+    let turns = hook_events(agent).iter().map(|&e| (e, None));
+    let tools = tool_hooks(agent).iter().map(|&(e, m)| (e, Some(m)));
+    for (event, matcher) in turns.chain(tools) {
+        let verb = if matcher.is_some() { "_trail" } else { "_hook" };
         let mut position = None;
         if let Some(groups) = hooks.get_mut(event) {
             let groups = groups
                 .as_array_mut()
                 .with_context(|| format!("expected hooks.{event} to be an array"))?;
             for mut group in std::mem::take(groups) {
-                let legacy = event == "SessionStart"
-                    && group.get("matcher").and_then(Value::as_str) == Some("^(startup|clear)$");
-                let known = group
-                    .as_object()
-                    .is_some_and(|g| g.len() == 1 + usize::from(legacy));
+                let found = group.get("matcher").and_then(Value::as_str);
+                let legacy = event == "SessionStart" && found == Some("^(startup|clear)$");
+                let ours = legacy || (matcher.is_some() && found == matcher);
+                let known = (ours || matcher.is_none())
+                    && group
+                        .as_object()
+                        .is_some_and(|g| g.len() == 1 + usize::from(ours));
                 let commands = group
                     .get_mut("hooks")
                     .and_then(Value::as_array_mut)
@@ -144,7 +151,7 @@ pub(super) fn settings(
                 let count = commands.len();
                 let mut edited = false;
                 commands.retain(|hook| {
-                    let Some((owned, pin)) = recognize(hook, agent, event, legacy) else {
+                    let Some((owned, pin)) = recognize(hook, agent, event, verb, legacy) else {
                         return true;
                     };
                     if !owned || !known {
@@ -170,7 +177,7 @@ pub(super) fn settings(
                 hooks.shift_remove(event);
             }
         }
-        positions.push((event, position));
+        positions.push((event, matcher, verb, position));
     }
     if db.is_none() && !remove && pins.windows(2).any(|pair| pair[0] != pair[1]) {
         bail!("conflicting database paths, specify --db before install");
@@ -181,15 +188,19 @@ pub(super) fn settings(
             root.shift_remove("hooks");
         }
     } else {
-        let command = shell_words::join(std::iter::once(bin).chain(arguments(agent, db)));
-        let group = json!({"hooks": [entry(&command, HOOK_TIMEOUT_SECS)]});
-        for (event, position) in positions {
+        for (event, matcher, verb, position) in positions {
+            let words = std::iter::once(bin).chain(arguments(verb, agent, db));
+            let handlers = json!([entry(&shell_words::join(words), HOOK_TIMEOUT_SECS)]);
+            let group = match matcher {
+                Some(tools) => json!({"matcher": tools, "hooks": handlers}),
+                None => json!({"hooks": handlers}),
+            };
             let groups = hooks
                 .entry(event)
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .context("expected an event array")?;
-            groups.insert(position.unwrap_or(groups.len()), group.clone());
+            groups.insert(position.unwrap_or(groups.len()), group);
         }
     }
     if data == original {

@@ -16,7 +16,7 @@ pub(super) fn render(bin: &str, db: Option<&str>) -> Result<String> {
     let cmd = format!(
         "const BRAIN = {};\nconst ARGS = {};",
         serde_json::to_string(bin)?,
-        serde_json::to_string(&arguments("pi", db))?
+        serde_json::to_string(&arguments("_hook", "pi", db))?
     );
     Ok(TEMPLATE.replacen(MARKER, &cmd, 1))
 }

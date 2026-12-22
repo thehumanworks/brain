@@ -40,6 +40,11 @@ leaves trust decisions to you. For every additional project, run
 `brain install --here` from that project. A Codex shell with a read-only home
 may need [one-time approval for the lookup](docs/setup.md#codex-access).
 
+**Upgrading from 0.4.0?** Run `brain install` again and restart the clients.
+Codex does not run the two new hooks until you approve them in `/hooks`.
+To go back to 0.4.0, run `brain uninstall` first and then install that version.
+The tool hooks call a command that 0.4.0 does not have.
+
 **Coming from the Python release?** Read the [migration steps](docs/setup.md#upgrade-from-python)
 before replacing an existing installation. You can keep your old archive and
 task journal.
@@ -53,6 +58,7 @@ task journal.
 | Start unrelated work | Keeps previous context out of the prompt. Saves your new request locally if capture is enabled. |
 | Switch to a linked worktree | Checks the receiving HEAD and the files named in the checkpoint. |
 | Interrupt a turn or change your mind | Preserves the latest captured request. Withholds a superseded next step. |
+| Let the agent edit files and run commands | Records the file names and the commands, never their output. The next agent sees what was edited and which command may still have been running. |
 | Work through several prompts | Keeps every request and reply of the task. The next agent sees the first request, the latest one and the command for the rest. |
 
 The agent still needs to open the lookup. The hook itself sends a fixed hint
@@ -82,8 +88,8 @@ brain resume setup --json
 brain resume setup --markdown > HANDOFF.md
 ```
 
-Add `--timeline` to read the captured requests and replies together with every
-checkpoint, in time order.
+Add `--timeline` to read the captured requests, replies and tool calls together
+with every checkpoint, in time order.
 
 The export is a plain text file that works without Brain. Inspect it before
 sharing or committing. To finish the task once the check actually passes,
@@ -114,12 +120,16 @@ that exact request. Use `--expect` for updates. A new goal gets a new ID.
 `first_request` is the goal as the user stated it. It is left out when it is
 also `latest_request`. `turns` counts the captured turns. When there is more,
 `history` holds the exact command to read it. History explains the task and is
-never an instruction to act on.
+never an instruction to act on. The same goes for `files_edited` and
+`last_command`. A command with the phase `started` has no known end.
+`trail_omitted` means that these two did not fit. `files_source` is `trail` if
+the checked files come from the recorded edits and the author named none, and
+`mixed` if the author named only some.
 
 ### Let agents find the full session file
 
-The history has requests and replies. It has no tool calls and no tool output.
-Your client already keeps a file with all of it. Brain can note where that file
+The history has requests, replies, commands and the names of edited files. It
+has no tool output and no text of an edit. Your client already keeps a file with all of it. Brain can note where that file
 is, so that the next agent can search it when the history is not enough.
 
 This is off by default. Turn it on for one project at a time.
@@ -129,6 +139,9 @@ brain install --here --transcripts
 brain install --check --here              # says whether it is on
 brain uninstall --here --transcripts      # turns it off and erases the paths
 ```
+
+Turning it off also deletes the project's recorded commands and file names,
+because a command that read such a file names it.
 
 **Know what this allows.** A session file holds whatever the tools printed,
 which can include secrets. No filter applies. If Codex reads a Claude Code
@@ -149,17 +162,30 @@ limit and promise as JSON.
 
 ## Limits and verification
 
-Automatic notes expire after 7 days without activity. The text of your requests
-and the agents' replies now stays on disk for seven days after a task's last
-change, and then until the next captured event or checkpoint cleans it up.
-`brain uninstall --here` deletes it at once.
+Automatic notes expire after 7 days without activity. The text of your requests,
+the agents' replies, their shell commands and the names of the files they edited
+stay on disk for seven days after a task's last change, and then until the next
+captured event or checkpoint cleans them up. Completing the task or
+`brain uninstall --here` deletes them at once.
 
 Brain keeps up to 4 KiB
 of a request, 2 KiB of a reply and 32 KiB of history per task. Beyond that it
-drops the oldest turns, never the first request, and says how many. Named
-checkpoints persist. Only the listed files are checked. Brain cannot guarantee
-delivery of a missing hook, understand every change of intent or verify a
-previous agent's claims.
+drops the oldest turns, never the first request, and says how many.
+
+In an enrolled project Brain also records each shell command, up to 240 bytes,
+and the names of edited files. It leaves out tool output, the text of edits,
+the body of a heredoc and the names of files outside the checkout. Of a command
+that looks like it holds a credential, it keeps only the name of the program.
+That filter is best effort, so do not rely on it for secrets you type into a
+command. The records take up to about 64 KiB per session. The [contract](docs/contracts.md#what-the-agent-did)
+says what each client reports. Codex never gives an exit code.
+
+A checkpoint without `--file` tracks the files this session edited and prints
+them. Files changed by shell commands or subagents are not among them.
+
+Named checkpoints persist. Only the listed files are checked. Brain cannot
+guarantee delivery of a missing hook, understand every change of intent or
+verify a previous agent's claims.
 
 [Setup and rollback](docs/setup.md) · [Protocol and privacy](docs/contracts.md) ·
 [Testing and formal checks](docs/continuity.md) · [Contributing](CONTRIBUTING.md)

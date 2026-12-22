@@ -1,6 +1,9 @@
 //! Build the same decision for a manual read and a hook. Only a historical
 //! read can expose a superseded next step.
-use super::records::{Note, Phase};
+use super::{
+    records::{Note, Phase, sessions},
+    trail::Trail,
+};
 use crate::{
     journal::{self, Checkpoint},
     policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE, age},
@@ -16,35 +19,57 @@ pub(super) struct Candidate {
     pub note: Option<Note>,
     pub saved: Option<Checkpoint>,
     draft_head_changed: Option<bool>,
+    trail: Trail,
 }
 
 impl Candidate {
     pub fn read(db: &Connection, p: &Project, handle: &str, now: i64) -> Result<Option<Self>> {
         let note = Note::read(db, p, handle, now)?;
-        let saved = journal::read(db, p, handle, None)?;
+        let mut saved = journal::read(db, p, handle, None)?;
+        if let (Some(c), Some(n)) = (&mut saved, &note) {
+            c.credit(n.traced(c.revision));
+        }
         if saved.is_none() && (note.is_none() || !handle.starts_with('@')) {
             return Ok(None);
         }
         Ok(Some(Self {
             handle: handle.into(),
             draft_head_changed: None,
+            trail: Trail::default(),
             note,
             saved,
         }))
     }
 
+    /// Add what its sessions did. Reads files, so call it without a lock.
+    pub fn follow(&mut self, db: &Connection, store: &Store, p: &Project) -> Result<()> {
+        if let Some(note) = &self.note
+            && let Some(id) = &note.trail
+        {
+            let mut sources = note.sources();
+            sources.extend(sessions(db, p, &self.handle)?);
+            self.trail = Trail::load(store, p, &sources, id);
+        }
+        Ok(())
+    }
+
     pub fn list(db: &Connection, p: &Project, now: i64) -> Result<Vec<Self>> {
         let mut notes = Note::all(db, p, now)?;
         let mut entries = Vec::new();
-        for c in journal::list(db, p)? {
+        for mut c in journal::list(db, p)? {
             if c.status == "done" {
                 continue;
             }
+            let note = notes.remove(&c.task);
+            if let Some(n) = &note {
+                c.credit(n.traced(c.revision));
+            }
             entries.push(Self {
                 handle: c.task.clone(),
-                note: notes.remove(&c.task),
+                note,
                 saved: Some(c),
                 draft_head_changed: None,
+                trail: Trail::default(),
             });
         }
         for (handle, note) in notes {
@@ -54,6 +79,7 @@ impl Candidate {
                     note: Some(note),
                     saved: None,
                     draft_head_changed: None,
+                    trail: Trail::default(),
                 });
             }
         }
@@ -193,6 +219,22 @@ impl Candidate {
             if n.limited || n.partial {
                 out["excerpts_only"] = json!(true);
             }
+            let files = self.trail.files();
+            if !files.is_empty() {
+                out["files_edited"] = json!(files);
+            }
+            // In the turn nobody answered, or after the last answer when a
+            // receiver carried on and has not reported back.
+            let since = match n.phase {
+                Phase::Answered | Phase::Manual => n.updated,
+                _ => n.log.last().map_or(0, |t| t.at),
+            };
+            if let Some(command) = self.trail.last_command(since) {
+                out["last_command"] = command;
+            }
+            if self.trail.dropped > 0 {
+                out["dropped_tools"] = json!(self.trail.dropped);
+            }
         }
         if let Some(reason) = reason {
             if let Some(saved) = &self.saved {
@@ -236,7 +278,7 @@ impl Candidate {
                 "status":c.status,"progress":c.progress,"evidence":c.evidence,"source":c.source});
             (c.recorded_at, entry)
         });
-        let mut all: Vec<_> = log.chain(saves).collect();
+        let mut all: Vec<_> = log.chain(saves).chain(self.trail.entries()).collect();
         all.sort_by_key(|(at, _)| *at);
         all.into_iter().map(|(_, entry)| entry).collect()
     }
@@ -254,6 +296,7 @@ impl Candidate {
         // in a bounded lookup. An explicit 'resume task' supplies full details.
         for field in [
             "files",
+            "files_from_trail",
             "head",
             "recorded_at",
             "source",
@@ -269,7 +312,7 @@ impl Candidate {
         let earlier = self.note.as_ref().is_some_and(|n| n.turns() > 1)
             || self.saved.as_ref().is_some_and(|c| c.revision > 1)
             || self.pointed(store, p);
-        compact(out, earlier, history)
+        compact(out, earlier, !self.trail.is_empty(), history)
     }
 }
 
@@ -365,13 +408,48 @@ pub(super) fn command(store: &Store, args: &[&str]) -> Option<String> {
     Some(shell_words::join(parts))
 }
 
+/// Fields that only tell what was done. Unlike text they cannot hold a correction.
+const TRAIL: [&str; 2] = ["files_edited", "last_command"];
+
+fn remove(out: &mut Value, field: &str) -> bool {
+    out.as_object_mut().unwrap().remove(field).is_some()
+}
+
 /// Names the command for the full history whenever the record leaves some out.
-pub(super) fn compact(mut out: Value, earlier: bool, history: Option<String>) -> Result<Value> {
-    if earlier && let Some(command) = &history {
-        out["history"] = json!(command);
+/// `earlier` text and a trail (`traced`) are both reasons to read it.
+pub(super) fn compact(
+    mut out: Value,
+    earlier: bool,
+    traced: bool,
+    history: Option<String>,
+) -> Result<Value> {
+    // Without its trail, this record decides whether the reader has to review.
+    let mut bare = out.clone();
+    for field in TRAIL.iter().chain(&["dropped_tools"]) {
+        remove(&mut bare, field);
+    }
+    if let Some(command) = &history {
+        if earlier {
+            bare["history"] = json!(command);
+        }
+        if earlier || traced {
+            out["history"] = json!(command);
+        }
     }
     if fits(&out)? {
         return Ok(out);
+    }
+    if fits(&bare)? {
+        out["trail_omitted"] = json!(true);
+        for field in TRAIL.iter().chain(&["dropped_tools"]) {
+            remove(&mut out, field);
+            if fits(&out)? {
+                return Ok(out);
+            }
+        }
+        let mut flagged = bare.clone();
+        flagged["trail_omitted"] = json!(true);
+        return Ok(if fits(&flagged)? { flagged } else { bare });
     }
     if let Some(command) = history {
         out["history"] = json!(command);
@@ -384,6 +462,14 @@ pub(super) fn compact(mut out: Value, earlier: bool, history: Option<String>) ->
     if out.get("reason").is_none() {
         out["reason"] = json!("open_full_record");
     }
+    for field in TRAIL {
+        if remove(&mut out, field) {
+            out["trail_omitted"] = json!(true);
+        }
+    }
+    if fits(&out)? {
+        return Ok(out);
+    }
     for field in [
         "reported_reply",
         "previous_request",
@@ -395,7 +481,7 @@ pub(super) fn compact(mut out: Value, earlier: bool, history: Option<String>) ->
         "goal",
         "latest_request",
     ] {
-        out.as_object_mut().unwrap().remove(field);
+        remove(&mut out, field);
         if fits(&out)? {
             return Ok(out);
         }

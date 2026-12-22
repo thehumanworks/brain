@@ -52,6 +52,12 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if args.command() == "_trail" {
+        if let Ok(store) = Store::resolve(db) {
+            handoff::record(&store, args.required("harness")?, io::stdin().lock());
+        }
+        return Ok(());
+    }
     let store = Store::resolve(db)?;
     if matches!(args.command(), "install" | "uninstall") {
         return setup(&args, store);
@@ -70,12 +76,19 @@ fn run() -> Result<()> {
                 status: args.text("status").unwrap_or("active").into(),
                 source: args.text("source").map(String::from).or_else(source),
                 files: args.files(),
+                edited: Vec::new(),
             };
             let saved = handoff::checkpoint(&store, &p, edit, args.text("turn"))?;
             if args.has("json") {
                 println!("{}", serde_json::to_string(&saved)?);
             } else {
                 println!("{} r{} · {}", saved.task, saved.revision, saved.status);
+                if !saved.files_from_trail.is_empty() {
+                    println!(
+                        "Tracked because they were edited here, not named with --file: {}",
+                        saved.files_from_trail.join(", ")
+                    );
+                }
             }
             if saved.status == "done" {
                 eprintln!(
@@ -130,7 +143,7 @@ fn setup(args: &Args, mut store: Store) -> Result<()> {
                 store.allow_transcripts(&project, false)?;
                 if !quiet {
                     println!(
-                        "Transcript pointers disabled and erased for {}",
+                        "Transcript pointers disabled. Recorded paths and tool calls erased for {}",
                         project.root.display()
                     );
                 }
@@ -292,6 +305,10 @@ fn show(v: &Value, md: bool) {
         ("first_request", "First request"),
         ("turns", "Captured turns"),
         ("dropped", "Dropped turns"),
+        ("files_edited", "Files edited"),
+        ("last_command", "Last command"),
+        ("dropped_tools", "Dropped tool calls"),
+        ("trail_omitted", "Tool calls left out"),
         ("status", "Status"),
         ("goal", "Goal"),
         ("progress", "Saved progress"),
@@ -305,6 +322,8 @@ fn show(v: &Value, md: bool) {
         ("latest_source", "Last session"),
         ("head", "Recorded HEAD"),
         ("files", "Tracked files"),
+        ("files_source", "Files chosen by"),
+        ("files_from_trail", "Files from edits"),
         ("changed_files", "Changed files"),
         ("head_changed", "HEAD changed"),
     ] {
@@ -317,6 +336,11 @@ fn show(v: &Value, md: bool) {
                 .join(", "),
             Value::Bool(b) => b.to_string(),
             Value::Number(n) if n.as_i64() != Some(0) => n.to_string(),
+            call @ Value::Object(_) => format!(
+                "{} ({})",
+                call["command"].as_str().unwrap_or_default(),
+                outcome(call)
+            ),
             _ => continue,
         };
         let val = if key == "reason" {
@@ -375,9 +399,45 @@ fn pointers(v: &Value, files: &[Value]) {
     }
 }
 
-/// One turn or checkpoint of a timeline.
+/// How a tool call went, as far as the client said.
+fn outcome(call: &Value) -> String {
+    let phase = call["phase"].as_str().unwrap_or("unknown");
+    let mut text = match &call["exit"] {
+        Value::Null => phase.into(),
+        Value::Number(code) => format!("{phase}, exit {code}"),
+        _ => format!("{phase}, exit unknown"),
+    };
+    if call["omitted"] == true {
+        text += ", arguments omitted";
+    }
+    text
+}
+
+/// One turn, checkpoint or tool call of a timeline.
 fn moment(v: &Value, md: bool) {
     let text = |key: &str| v[key].as_str().map(|s| s.replace(char::is_control, " "));
+    if v["type"] == "tool" {
+        let mut what: Vec<_> = text("command").into_iter().collect();
+        let files = v["files"].as_array().into_iter().flatten();
+        what.extend(files.filter_map(Value::as_str).map(String::from));
+        if v["outside"] == true {
+            what.push("a file outside the checkout".into());
+        }
+        let what = what.join(", ").replace(char::is_control, " ");
+        let time = utc(v["at"].as_i64().unwrap_or(0));
+        let mut title = vec![time, text("tool").unwrap_or_default(), outcome(v)];
+        title.extend(text("source"));
+        if v["shortened"] == true {
+            title.push("shortened".into());
+        }
+        let title = title.join(" · ");
+        if md {
+            println!("### {title}\n\n    {what}\n");
+        } else {
+            println!("{title}\n  {what}\n");
+        }
+        return;
+    }
     let kind = match (v["revision"].as_i64(), v.get("request")) {
         (Some(n), _) => format!("Checkpoint r{n}"),
         (None, Some(_)) => "Request".into(),

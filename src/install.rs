@@ -65,12 +65,12 @@ fn path_text(path: &Path) -> Result<&str> {
     Ok(text)
 }
 
-fn arguments<'a>(agent: &'a str, db: Option<&'a str>) -> Vec<&'a str> {
+fn arguments<'a>(verb: &'a str, agent: &'a str, db: Option<&'a str>) -> Vec<&'a str> {
     let mut args = Vec::new();
     if let Some(db) = db {
         args.extend(["--db", db]);
     }
-    args.extend(["_hook", agent]);
+    args.extend([verb, agent]);
     args
 }
 

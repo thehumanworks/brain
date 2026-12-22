@@ -170,6 +170,10 @@ fn help(spec: &Spec, cmd: &SpecCommand) {
             "Use --next while active or blocked. Completion requires --evidence and is final."
         );
         println!(
+            "Without --file, a save tracks the previous files and those this session edited, up to {}.",
+            policy::count(policy::MAX_FILES)
+        );
+        println!(
             "Longest text in characters: --goal {}, --progress {}, --next {}, --evidence {}.",
             policy::GOAL_LIMIT,
             policy::PROGRESS_LIMIT,

@@ -43,7 +43,7 @@ node --test eval/selftest.mjs
 ```
 
 The scripted provider opens the lookup, follows every command and file that
-Brain names and repeats all it has read. Its recall says whether a fact was
+Brain names, such as the files edited in the checkout, and repeats all it has read. Its recall says whether a fact was
 in reach. It says nothing about what a model would do. `scripts/check` runs
 the self-test, which checks the harness and works offline.
 

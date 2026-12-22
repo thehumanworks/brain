@@ -3,6 +3,7 @@
 use super::{
     gate::{Excerpt, HookOutput},
     records::{self, Note, Offer, Phase, Session, Turn},
+    trail,
     transcript::Pointer,
     view::{command, select, stamp},
 };
@@ -99,7 +100,7 @@ pub(super) fn missed(store: &Store, p: &Project) {
     }
 }
 
-fn skip(data: &Value, harness: &str) -> bool {
+pub(super) fn skip(data: &Value, harness: &str) -> bool {
     if !matches!(harness, "claude" | "codex" | "pi")
         || !data["agent_id"].is_null()
         || !data["agentId"].is_null()
@@ -348,7 +349,15 @@ fn capture(
     // Ask again under the lock, after which turning it off erases every path.
     s.transcript = transcript.filter(|_| store.transcripts(p));
     s.point(&tx, p, time)?;
-    records::cleanup(&tx, time)?;
+    let gone = records::cleanup(&tx, time)?;
+    trail::tidy(store, &gone, time);
+    if name == "UserPromptSubmit" {
+        let note = match &s.link {
+            Some(link) => Note::read(&tx, p, &link.handle, time)?.and_then(|n| n.trail),
+            None => None,
+        };
+        trail::mark(store, p, source, &s, note.as_deref(), time, true);
+    }
     s.put(&tx, p, source, time)?;
     tx.commit()?;
     Ok(output)
@@ -372,6 +381,8 @@ fn submit(
             fresh.log = previous.log;
             fresh.dropped = previous.dropped;
             fresh.transcripts = previous.transcripts;
+            fresh.trail = previous.trail.take();
+            fresh.traced = previous.traced.take();
             let depends_on_prior = fresh.request.as_deref().is_some_and(|r| {
                 let reply = r.trim_end_matches(['.', '!']).to_ascii_lowercase();
                 DEPENDENT_REPLIES.contains(&reply.as_str())

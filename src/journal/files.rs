@@ -17,11 +17,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The hashes, and which of `edited` are among them only because of that list.
 pub(super) fn capture(
     project: &Project,
     paths: Option<&[PathBuf]>,
     inherited: Vec<String>,
-) -> Result<Map<String, Value>> {
+    edited: &[String],
+) -> Result<(Map<String, Value>, Vec<String>)> {
     let mut hashes = Map::new();
     if let Some(paths) = paths {
         for path in paths {
@@ -48,7 +50,19 @@ pub(super) fn capture(
         *hash = fingerprint(&project.top, name)
             .with_context(|| format!("invalid checkpoint file {name:?}"))?;
     }
-    Ok(hashes)
+    let mut added = Vec::new();
+    if paths.is_none() {
+        for name in edited {
+            if hashes.len() < MAX_FILES
+                && !hashes.contains_key(name)
+                && let Ok(hash) = fingerprint(&project.top, name)
+            {
+                hashes.insert(name.clone(), hash);
+                added.push(name.clone());
+            }
+        }
+    }
+    Ok((hashes, added))
 }
 
 /// A missing path is a valid baseline, distinct from an unreadable one. Validate

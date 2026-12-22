@@ -83,6 +83,12 @@ pub struct Checkpoint {
     pub files: Vec<String>,
     pub changed_files: Option<Vec<String>>,
     pub head_changed: Option<bool>,
+    /// Who chose the files, unless it was the author alone. The journal has no
+    /// place for it, so the note keeps it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files_from_trail: Vec<String>,
     #[serde(skip)]
     hashes: Map<String, Value>,
 }
@@ -99,6 +105,9 @@ pub struct Save {
     pub source: Option<String>,
     /// None inherits the previous revision's paths. Every save rehashes them.
     pub files: Option<Vec<PathBuf>>,
+    /// Checkout files to add without `files`, as far as there is room. One that
+    /// cannot be tracked is left out.
+    pub edited: Vec<String>,
 }
 
 impl Default for Save {
@@ -113,6 +122,7 @@ impl Default for Save {
             evidence: None,
             source: None,
             files: None,
+            edited: Vec::new(),
         }
     }
 }
@@ -177,8 +187,23 @@ fn record(row: &Row<'_>) -> Result<Checkpoint> {
         files: hashes.keys().cloned().collect(),
         changed_files: None,
         head_changed: None,
+        files_source: None,
+        files_from_trail: Vec::new(),
         hashes,
     })
+}
+
+impl Checkpoint {
+    /// Say which files nobody named.
+    pub fn credit(&mut self, traced: &[String]) {
+        let ours = self.files.iter().filter(|f| traced.contains(f));
+        self.files_from_trail = ours.cloned().collect();
+        self.files_source = match self.files_from_trail.len() {
+            0 => None,
+            n if n == self.files.len() => Some("trail"),
+            _ => Some("mixed"),
+        };
+    }
 }
 
 /// Latest revision for each task, including completed ones. No filesystem checks.
@@ -237,6 +262,8 @@ pub fn verify(saved: &mut Checkpoint, project: &Project) {
 /// File and commit evidence for one save.
 pub struct Observed {
     hashes: Map<String, Value>,
+    /// Files from `Save::edited`.
+    pub added: Vec<String>,
     head: Option<String>,
 }
 
@@ -253,8 +280,10 @@ pub fn observe(db: &Connection, project: &Project, edit: &Save) -> Result<Observ
     } else {
         Vec::new()
     };
+    let (hashes, added) = files::capture(project, edit.files.as_deref(), inherited, &edit.edited)?;
     Ok(Observed {
-        hashes: files::capture(project, edit.files.as_deref(), inherited)?,
+        hashes,
+        added,
         head: project.head(),
     })
 }

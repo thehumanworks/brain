@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-// policy: events.pi, skip.pi-batch, filter.tool-output
+// policy: events.pi, skip.pi-batch, filter.tool-output, trail.events, trail.no-output
 test("Pi records user turns and only the settled assistant text", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "brain pi "));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -43,7 +43,7 @@ test("Pi records user turns and only the settled assistant text", async (t) => {
   const settle = (aborted = false) => callbacks.agent_settled({ aborted });
   const events = async () => (await readFile(log, "utf8")).trim().split("\n").map((line) => {
     const [args, event] = JSON.parse(line);
-    assert.deepEqual(args, ["_hook", "pi"]);
+    assert.deepEqual(args, [event.tool_name ? "_trail" : "_hook", "pi"]);
     assert.equal(event.cwd, dir);
     assert.equal(event.session_id, "local");
     return event;
@@ -142,5 +142,39 @@ test("Pi records user turns and only the settled assistant text", async (t) => {
   await message("assistant", long);
   await settle();
   assert.equal((await events()).at(-1).truncated, true);
+
+  // Tool calls of a human turn, without waiting for Brain and without content.
+  const from = (await events()).length;
+  const begin = (toolCallId, toolName, args) => callbacks.tool_execution_start({ toolCallId, toolName, args });
+  const end = (toolCallId, isError, exit_code) => callbacks.tool_execution_end({
+    toolCallId, isError, result: { content: [{ type: "text", text: "secret" }], structuredContent: { exit_code } },
+  });
+  begin("early", "bash", { command: "secret" });
+  input("edit it");
+  await before("edit it");
+  const { turn_id } = (await events()).at(-1);
+  const args = Object.freeze({ command: "make" });
+  assert.equal(begin("a", "bash", args), undefined);
+  assert.equal(begin("b", "write", { path: "src/a.rs", content: "secret" }), undefined);
+  begin("c", "read", { path: "secret" });
+  begin("d", "bash", undefined);
+  begin("e", "edit", { path: 7 });
+  end("b", false);
+  end("a", true, 2);
+  for (const id of ["c", "d", "e", "unknown"]) end(id, false);
+  await settle();
+  // Shutdown waits for what is still on its way.
+  await callbacks.session_shutdown({ reason: "quit" });
+  begin("late", "bash", { command: "secret" });
+  const sent = (await events()).slice(from).filter((e) => e.tool_name);
+  const seen = sent.map((e) => [e.tool_use_id, e.hook_event_name, e.tool_name, e.tool_input, e.exit_code]);
+  assert.deepEqual(seen.sort(), [
+    ["a", "PostToolUseFailure", "bash", { command: "make" }, 2],
+    ["a", "PreToolUse", "bash", { command: "make" }, undefined],
+    ["b", "PostToolUse", "write", { path: "src/a.rs" }, undefined],
+  ]);
+  assert.ok(sent.every((e) => e.turn_id === turn_id && e.origin === "interactive"));
+  // The session file and the tool calls travel together. Only prompts and replies use the path.
+  assert.ok(sent.every((e) => e.transcript_path === file));
   assert.doesNotMatch(await readFile(log, "utf8"), /secret|thinking|skip|old result|private|robot|left behind/);
 });

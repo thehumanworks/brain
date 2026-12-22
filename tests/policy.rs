@@ -148,6 +148,21 @@ fn copies_outside_rust_match_the_policy() {
             format!("Limits in characters: {fields}"),
         ),
         ("README.md", format!("expire after {life}")),
+        (
+            "README.md",
+            format!("up to {} bytes", policy::COMMAND_LIMIT),
+        ),
+        (
+            "README.md",
+            format!(
+                "about {} per session",
+                policy::bytes(policy::TRAIL_LIMIT as u64)
+            ),
+        ),
+        (
+            "skills/brain-checkpoint/SKILL.md",
+            format!("up to {files} in total"),
+        ),
         ("README.md", format!("keeps up to {request}\nof a request")),
         (
             "README.md",

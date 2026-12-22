@@ -3,7 +3,7 @@
 use super::*;
 use crate::{policy, project::tests::git};
 use proptest::prelude::*;
-use std::{fs, io::Read, sync::Barrier, thread};
+use std::{fs, io::Read, path::PathBuf, sync::Barrier, thread};
 use tempfile::TempDir;
 
 fn hook(store: &Store, harness: &str, input: impl Read) -> Option<String> {
@@ -1538,7 +1538,7 @@ fn an_opened_record_drops_whole_fields_in_a_fixed_order() -> Result<()> {
             };
             full[*key] = json!("x".repeat(size));
         }
-        let seen = view::compact(full.clone(), false, Some("brain history".into()))?;
+        let seen = view::compact(full.clone(), false, false, Some("brain history".into()))?;
         assert!(seen.to_string().len() < policy::LOOKUP_LIMIT);
         for (i, key) in ORDER.iter().enumerate() {
             let expected = (i >= lost).then_some(&full[*key]);
@@ -1553,7 +1553,64 @@ fn an_opened_record_drops_whole_fields_in_a_fixed_order() -> Result<()> {
         assert_eq!(seen["reason"], "open_full_record");
         assert!(seen["next_step"].is_null());
         assert_eq!(seen["history"], "brain history");
+        assert!(seen.get("trail_omitted").is_none());
     }
+    Ok(())
+}
+
+// policy: trail.fit, lookup.size
+#[test]
+fn a_trail_that_does_not_fit_changes_nothing_else() -> Result<()> {
+    let history = || Some("brain history".to_owned());
+    let own = ["files_edited", "last_command", "dropped_tools"];
+    let command = json!({"command":"make","phase":"started"});
+    let (mut whole, mut cut, mut reviews) = (0, 0, 0);
+    for reason in [None, Some("head_changed")] {
+        for earlier in [true, false] {
+            for size in policy::LOOKUP_LIMIT - 500..policy::LOOKUP_LIMIT + 20 {
+                let mut plain = json!({"kind":"checkpoint","next_step":"Roll out"});
+                if let Some(reason) = reason {
+                    plain = json!({"kind":"review","next_step":null,"reason":reason});
+                }
+                plain["progress"] = json!("x".repeat(size));
+                let mut full = plain.clone();
+                full["files_edited"] = json!(["a".repeat(150)]);
+                full["last_command"] = command.clone();
+                full["dropped_tools"] = json!(7);
+                let expected = view::compact(plain, earlier, false, history())?;
+                let mut seen = view::compact(full.clone(), earlier, true, history())?;
+                assert!(seen.to_string().len() < policy::LOOKUP_LIMIT);
+                for key in ["kind", "reason", "truncated", "next_step"] {
+                    assert_eq!(seen.get(key), expected.get(key), "{key} at {size}");
+                }
+                if seen.get("truncated").is_some() {
+                    reviews += 1;
+                    assert_eq!(seen["trail_omitted"], true);
+                    continue;
+                }
+                let kept = seen["files_edited"] == full["files_edited"];
+                if kept {
+                    whole += 1;
+                    assert!(seen.get("trail_omitted").is_none());
+                    assert_eq!(seen["last_command"], command);
+                } else if seen.get("trail_omitted").is_some() && seen.get("history").is_some() {
+                    cut += 1;
+                }
+                // Nothing but the trail and its two notes is different.
+                for key in own.iter().chain(&["trail_omitted"]) {
+                    seen.as_object_mut().unwrap().remove(*key);
+                }
+                if expected.get("history").is_none() {
+                    seen.as_object_mut().unwrap().remove("history");
+                }
+                assert_eq!(seen, expected);
+            }
+        }
+    }
+    assert!(
+        whole > 0 && cut > 0 && reviews > 0,
+        "{whole} {cut} {reviews}"
+    );
     Ok(())
 }
 
@@ -1689,15 +1746,25 @@ fn a_transcript_path_is_kept_only_while_the_project_allows_it() -> Result<()> {
     assert!(f.store.transcripts(&f.p));
 
     send(3);
+    // A command can name the file that a pointer led to.
+    let call = json!({"hook_event_name":"PostToolUse","cwd":f.p.cwd,"session_id":"s",
+        "turn_id":"t3","tool_use_id":"c","tool_name":"Bash",
+        "tool_input":{"command":format!("grep cause {}", path.display())}});
+    record(&f.store, "claude", call.to_string().as_bytes());
+    assert!(fs::read_to_string(&f.trails()[0])?.contains("session.jsonl"));
     f.store.allow_transcripts(&f.p, false)?;
     hidden();
+    assert!(f.trails().is_empty());
     assert_eq!(f.get_as("claude:s")["turns"], 1, "the text stays");
     send(4);
     hidden();
     f.store.allow_transcripts(&f.p, true)?;
     assert!(f.pointers(&f.only_task()).is_empty(), "nothing comes back");
 
+    send(5);
+    assert!(f.stored().contains("session.jsonl") && f.trails().len() == 1);
     f.store.enroll(&f.p, false)?;
+    assert!(!f.stored().contains("session.jsonl") && f.trails().is_empty());
     assert!(!f.store.transcripts(&f.p));
     // 0.4.0 disables capture without knowing about the marker.
     f.store.allow_transcripts(&f.p, true)?;
@@ -1906,5 +1973,617 @@ fn a_transcript_pointer_goes_when_its_note_does() -> Result<()> {
     assert!(f.pointers("retries").is_empty());
     let notes: i64 = db.query_row("SELECT count(*) FROM handoffs", [], |r| r.get(0))?;
     assert_eq!(notes, 0);
+    Ok(())
+}
+
+/// Tool calls reach Brain through their own command.
+impl Fixture {
+    fn tool(&self, id: &str, event: &str, turn: u8, call: &str, tool: &str, command: &str) {
+        let e = json!({"hook_event_name":event,"cwd":self.p.cwd,"session_id":id,
+            "turn_id":format!("t{turn}"),"tool_use_id":store::digest(call),"tool_name":tool,
+            "tool_input":{"command":command},"tool_response":"PRIVATE OUTPUT"});
+        record(&self.store, "codex", e.to_string().as_bytes());
+    }
+    fn edit(&self, turn: u8, names: &[&str]) {
+        let files = names.iter().map(|n| format!("*** Update File: {n}\n-a\n"));
+        let patch = format!(
+            "*** Begin Patch\n{}*** End Patch",
+            files.collect::<String>()
+        );
+        let call = format!("edit {names:?} {:?}", std::time::Instant::now());
+        self.tool("sender", "PostToolUse", turn, &call, "apply_patch", &patch);
+    }
+    fn shell(&self, turn: u8, command: &str) {
+        for event in ["PreToolUse", "PostToolUse"] {
+            self.tool("sender", event, turn, command, "Bash", command);
+        }
+    }
+    fn trails(&self) -> Vec<PathBuf> {
+        let files = fs::read_dir(self._dir.path()).unwrap();
+        let files = files.map(|f| f.unwrap().path());
+        files
+            .filter(|f| f.to_str().unwrap().contains(".trail-"))
+            .collect()
+    }
+    /// The commands and files of one task, oldest first.
+    fn did(&self, task: &str) -> Vec<String> {
+        let all = timeline(&self.store, &self.p, task).unwrap();
+        let entries = all["timeline"].as_array().unwrap().iter();
+        entries
+            .filter(|e| e["type"] == "tool")
+            .map(|e| match e["command"].as_str() {
+                Some(command) => format!("{command} {}", e["phase"].as_str().unwrap()),
+                None => e["files"].to_string(),
+            })
+            .collect()
+    }
+}
+
+// policy: trail.armed
+#[test]
+fn only_a_captured_session_has_a_trail() {
+    let f = Fixture::new(false);
+    f.shell(1, "early");
+    f.event("sender", "SessionStart", 0, "");
+    f.shell(1, "early");
+    assert!(f.trails().is_empty());
+    f.submit(1, "Fix the timer");
+    f.shell(1, "ls");
+    f.tool("other", "PreToolUse", 1, "a", "Bash", "stranger");
+    assert_eq!(
+        f.did(list(&f.store, &f.p).unwrap()[0]["task"].as_str().unwrap()),
+        ["ls ended"]
+    );
+    let [path] = &f.trails()[..] else { panic!() };
+    let before = fs::read(path).unwrap();
+    f.store.mark_gap(&f.p);
+    f.shell(1, "paused");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+// policy: trail.turn
+#[test]
+fn each_call_stays_with_its_task_and_turn() -> Result<()> {
+    let f = Fixture::new(true);
+    f.submit(1, "Fix the timer");
+    f.shell(1, "one");
+    f.tool("sender", "PreToolUse", 1, "slow", "Bash", "slow");
+    let draft = list(&f.store, &f.p)?[0]["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(f.did(&draft), ["one ended", "slow started"]);
+    // Naming the draft keeps what came before and after.
+    f.save(0, f.get("sender")["turn"].as_str())?;
+    f.shell(1, "two");
+    let done = |status: &str| Save {
+        task: "retries".into(),
+        expect: 1,
+        status: status.into(),
+        progress: "Fixed".into(),
+        evidence: Some("test passed".into()),
+        source: Some("codex:sender".into()),
+        ..Save::default()
+    };
+    assert_eq!(f.did("retries"), ["one ended", "slow started", "two ended"]);
+    f.event("sender", "Stop", 1, "Fixed");
+
+    // The next session continues it, and later moves on to work of its own.
+    f.open("reader");
+    f.tool("reader", "PreToolUse", 1, "r", "Bash", "theirs");
+    f.submit(2, "Also the docs");
+    f.tool("sender", "PostToolUse", 1, "slow", "Bash", "slow");
+    f.shell(2, "three");
+    let all = f.did("retries");
+    assert_eq!(
+        all,
+        [
+            "one ended",
+            "slow ended",
+            "two ended",
+            "theirs started",
+            "three ended"
+        ]
+    );
+    let entries = timeline(&f.store, &f.p, "retries")?["timeline"].clone();
+    let at = |find: &str| {
+        let mut entries = entries.as_array().unwrap().iter();
+        entries.position(|e| e.to_string().contains(find)).unwrap()
+    };
+    assert!(at("slow") < at("Also the docs") && at("Also the docs") < at("three"));
+
+    // A completed task absorbs nothing more, and new work does not inherit it.
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    checkpoint(&f.store, &f.p, done("done"), turn.as_deref())?;
+    f.shell(2, "after");
+    f.submit(3, "Something new");
+    f.shell(3, "four");
+    f.tool("sender", "PostToolUse", 2, "late", "Bash", "late");
+    let next = list(&f.store, &f.p)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(f.did(next[0]["task"].as_str().unwrap()), ["four ended"]);
+    assert!(f.did("retries").is_empty());
+    Ok(())
+}
+
+// policy: trail.limit
+#[test]
+fn a_full_trail_drops_the_oldest_calls_and_counts_them() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let total = 900;
+    for i in 0..total {
+        // All within one turn, where no prompt hook can help.
+        f.shell(1, &format!("call {i} {}", "x".repeat(80)));
+    }
+    let size: u64 = f.trails().iter().map(|p| p.metadata().unwrap().len()).sum();
+    assert!(size <= (policy::TRAIL_LIMIT + 2 * policy::TRAIL_LINE_LIMIT) as u64);
+    assert_eq!(f.trails().len(), 2);
+    let task = list(&f.store, &f.p)?[0]["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let kept = f.did(&task);
+    let all = timeline(&f.store, &f.p, &task)?;
+    assert_eq!(all["dropped_tools"], total - kept.len());
+    assert!(kept.len() > 50);
+    for (i, command) in kept.iter().rev().enumerate() {
+        assert!(
+            command.starts_with(&format!("call {} ", total - 1 - i)),
+            "{command}"
+        );
+    }
+    let seen = f.open("reader");
+    assert_eq!(seen["dropped_tools"], total - kept.len());
+    // Two hooks can find the file full at the same moment.
+    thread::scope(|s| {
+        for id in 0..4 {
+            let f = &f;
+            s.spawn(move || (0..150).for_each(|i| f.shell(1, &format!("thread {id} call {i}"))));
+        }
+    });
+    let all = timeline(&f.store, &f.p, &task)?;
+    let kept = f.did(&task).len() as u64;
+    assert_eq!(
+        all["dropped_tools"].as_u64().unwrap() + kept,
+        total as u64 + 600
+    );
+    Ok(())
+}
+
+// policy: trail.lifetime
+#[test]
+fn a_trail_goes_with_its_note() -> Result<()> {
+    let start = || {
+        let f = Fixture::new(false);
+        f.submit(1, "Fix the timer");
+        f.shell(1, "PRIVATE");
+        assert_eq!(f.trails().len(), 1);
+        f
+    };
+    for enable in [false, true] {
+        let f = start();
+        f.store.mark_gap(&f.p);
+        f.store.enroll(&f.p, enable)?;
+        assert!(f.trails().is_empty(), "enable {enable}");
+    }
+    // An expired note takes its calls along, but leaves those of newer work.
+    let f = start();
+    let old = list(&f.store, &f.p)?[0]["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = f.store.init()?;
+    let text: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    let mut data: Value = serde_json::from_str(&text)?;
+    let past = now() - policy::NOTE_LIFETIME - 1;
+    data["updated"] = json!(past);
+    db.execute(
+        "UPDATE handoffs SET updated=?1, data=?2",
+        (past, data.to_string()),
+    )?;
+    assert!(read(&f.store, &f.p, &old, None).is_err());
+    f.submit(2, "Write the docs");
+    f.shell(2, "newer");
+    let bytes: String = f
+        .trails()
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(!bytes.contains("PRIVATE") && bytes.contains("newer"));
+
+    // Files that no note leads to go by their age, a batch at a time.
+    let f = start();
+    let batch = policy::CLEANUP_BATCH as usize;
+    for i in 0..batch + 3 {
+        let path = store::suffix(&f.store.path, &format!(".trail-lost-{i}"));
+        let file = fs::File::create(path)?;
+        file.set_modified(std::time::UNIX_EPOCH)?;
+    }
+    f.event("sender", "Stop", 1, "Done");
+    assert_eq!(f.trails().len(), 1 + 3);
+    f.submit(2, "Next");
+    assert_eq!(f.trails().len(), 1);
+    Ok(())
+}
+
+// policy: trail.filter, trail.own-commands, trail.no-output, trail.outside
+#[test]
+fn a_trail_keeps_no_secret_output_or_foreign_path() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let long = "🍏".repeat(policy::COMMAND_LIMIT);
+    for command in [
+        "deploy --token hunter2hunter2",
+        "DB_PASSWORD=hunter2 make",
+        "brain checkpoint retries --next 'Roll out'",
+        "/bin/brain --db '/my db' resume retries",
+        "cd x && brain checkpoint retries --next 'Roll out'",
+        "brain resume x; rm out",
+        &long,
+    ] {
+        f.shell(1, command);
+    }
+    f.shell(
+        1,
+        "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: x\n+PRIVATE",
+    );
+    f.edit(1, &["../../elsewhere/PRIVATE.txt"]);
+    f.edit(1, &["src/a.rs", "/etc/PRIVATE", "DB_PASSWORD=hunter2"]);
+    let bytes = fs::read_to_string(&f.trails()[0])?;
+    for bad in ["hunter2", "Roll out", "PRIVATE", "elsewhere", "etc"] {
+        assert!(!bytes.contains(bad), "{bad}: {bytes}");
+    }
+    let tools: Vec<_> = f
+        .timeline()
+        .into_iter()
+        .filter(|e| e["type"] == "tool")
+        .collect();
+    let commands: Vec<_> = tools.iter().filter_map(|e| e["command"].as_str()).collect();
+    assert_eq!(commands[..2], ["deploy", "make"]);
+    assert!(tools[..2].iter().all(|e| e["omitted"] == true));
+    assert_eq!(commands[2..4], ["cd x && brain checkpoint", "brain resume"]);
+    assert_eq!(commands[4].len(), policy::COMMAND_LIMIT);
+    assert_eq!(commands[5], "apply_patch <<'EOF'");
+    assert!(tools[2..6].iter().all(|e| e["shortened"] == true));
+    let [outside, mixed] = &tools[6..] else {
+        panic!("{tools:?}")
+    };
+    assert_eq!(outside["outside"], true);
+    assert!(outside.get("files").is_none());
+    assert_eq!(mixed["files"], json!(["src/a.rs"]));
+    assert!(mixed["outside"] == true && mixed["shortened"] == true);
+    Ok(())
+}
+
+// policy: trail.secrets
+#[test]
+fn a_command_with_a_credential_leaves_only_its_program() {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let omitted = policy::OMITTED;
+    let secrets = [
+        ("curl -u bob:hunter2 host", "curl"),
+        ("curl -ubob:hunter2 host", "curl"),
+        ("curl -sSu 'bob:hunter2' host", "curl"),
+        ("curl -u \"bob smith:hunter2\" host", "curl"),
+        ("curl --user bob:hunter2 host", "curl"),
+        ("curl --user=bob:hunter2 host", "curl"),
+        ("curl --proxy-user bob:hunter2 host", "curl"),
+        ("curl \\\n  -u \\\n  bob:hunter2 host", "curl"),
+        ("/usr/bin/mysql -phunter2 db", "mysql"),
+        ("mysql -p'hunter2' db", "mysql"),
+        ("bash -c \"mysql -phunter2\"", "bash"),
+        ("docker login -u bob -p hunter2", "docker"),
+        ("sshpass -p hunter2 ssh host", "sshpass"),
+        ("mysql --password hunter2", "mysql"),
+        ("mysql --password=hunter2", "mysql"),
+        ("tool --pass hunter2", "tool"),
+        ("tool --pass=hunter2", "tool"),
+        ("java -storepass hunter2", "java"),
+        ("openssl rsa -passin pass:hunter2", "openssl"),
+        ("tool --token hunter2", "tool"),
+        ("tool --token=hunter2", "tool"),
+        ("tool --auth-token hunter2", "tool"),
+        ("tool --api-key hunter2", "tool"),
+        ("tool --apikey=hunter2", "tool"),
+        ("tool --secret hunter2", "tool"),
+        ("tool --client-secret=hunter2", "tool"),
+        ("tool --secret-string hunter2", "tool"),
+        ("tool --auth hunter2", "tool"),
+        ("tool --auth=hunter2", "tool"),
+        ("tool --private-key hunter2", "tool"),
+        ("curl --cookie s=hunter2 host", "curl"),
+        ("curl -b s=hunter2 host", "curl"),
+        ("psql postgres://bob:hunter2@host/db", "psql"),
+        ("psql postgres://:hunter2/x@host/db", "psql"),
+        ("git clone https://hunter2@host/x", "git"),
+        ("curl -H 'Authorization: hunter2' host", "curl"),
+        ("curl -H 'Authorization: Basic hunter2' host", "curl"),
+        ("curl -H Cookie:s=hunter2 host", "curl"),
+        ("curl -H \"X-Api-Key: hunter2\" host", "curl"),
+        ("curl -H 'x-goog-api-key:hunter2' host", "curl"),
+        ("FOO_TOKEN=hunter2 cmd --flag", "cmd"),
+        ("A=1 FOO_TOKEN='x hunter2' ./bin/cmd", "cmd"),
+        ("FOO_TOKEN=\"$A hunter2\" cmd", "cmd"),
+        ("export FOO_TOKEN=hunter2", "export"),
+        ("export A=1 DB_PASSWORD=hunter2; run", "export"),
+        ("MY_SECRET_ID=hunter2 cmd", "cmd"),
+        ("DB_PASSWD=hunter2 cmd", "cmd"),
+        ("SSH_KEY_DATA=hunter2 cmd", "cmd"),
+        ("AWS_CREDENTIALS=hunter2 cmd", "cmd"),
+        ("BASIC_AUTH=hunter2 cmd", "cmd"),
+        ("db_password=hunter2 cmd", "cmd"),
+        ("MYSQL_PWD=hunter2 mysql", "mysql"),
+        ("docker run -e FOO_TOKEN=hunter2 image", "docker"),
+        ("docker run --env=FOO_TOKEN=hunter2 image", "docker"),
+        ("set -x FOO_TOKEN hunter2", "set"),
+        ("npm config set //host/:_authToken hunter2", "npm"),
+        ("echo hunter2 | docker login --password-stdin", "echo"),
+        ("echo hunter2 | sudo -S ls", "echo"),
+        ("echo bob:hunter2 | chpasswd", "echo"),
+        // The name of the program is uncertain, so nothing is left.
+        ("FOO_TOKEN=$(echo hunter2 x) cmd", omitted),
+        ("FOO_TOKEN=`echo hunter2 x` cmd", omitted),
+        ("FOO_TOKEN=\"a\\\" hunter2 x\" cmd", omitted),
+        ("FOO_TOKEN=a\\ hunter2 cmd", omitted),
+        ("https://bob:hunter2@host", omitted),
+        ("(FOO_TOKEN=hunter2 cmd)", omitted),
+    ];
+    let plain = [
+        "cargo test -p brain --locked",
+        "git log --author=Bob --oneline",
+        "git push -u origin main",
+        "git diff HEAD~1 -- src/policy.rs",
+        "mkdir -p out",
+        "curl -s http://localhost:8080/health",
+        "npm test -- --max-tokens 5 --passWithNoTests",
+        "grep -rn tokenizer src",
+        "cat <<< text",
+    ];
+    for command in secrets.iter().map(|(c, _)| c).chain(&plain) {
+        f.shell(1, command);
+    }
+    let bytes = fs::read_to_string(&f.trails()[0]).unwrap();
+    assert!(!bytes.contains("hunter2"), "{bytes}");
+    let story = f.timeline();
+    let mut tools = story.iter().filter(|e| e["type"] == "tool");
+    for (command, program) in secrets {
+        let entry = tools.next().unwrap();
+        assert_eq!(entry["command"], program, "{command}");
+        assert_eq!(entry["omitted"], true, "{command}");
+    }
+    for command in plain {
+        let entry = tools.next().unwrap();
+        assert_eq!(entry["command"], command);
+        assert!(entry.get("omitted").is_none(), "{command}");
+    }
+}
+
+// policy: trail.heredoc
+#[test]
+fn a_command_stops_where_a_heredoc_begins() {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let cases = [
+        ("cat > x <<EOF\nPRIVATE\nEOF", "cat > x <<EOF"),
+        ("cat <<'EOF' > x\nPRIVATE\nEOF", "cat <<'EOF'"),
+        ("cat <<-\"END\" | sh\nPRIVATE\nEND", "cat <<-\"END\""),
+        ("cat << \\EOF\nPRIVATE\nEOF\nPRIVATE", "cat << \\EOF"),
+        (
+            "cd x\npython3 - <<'PY'\nPRIVATE\nPY",
+            "cd x python3 - <<'PY'",
+        ),
+        // The text of the file is not a command, whatever it holds.
+        (
+            "cat > x <<EOF\nPRIVATE\nbrain resume y\nEOF",
+            "cat > x <<EOF",
+        ),
+        ("cat > x <<EOF\nA_TOKEN=PRIVATE\nEOF", "cat > x <<EOF"),
+        (
+            "brain checkpoint x --next \"$(cat <<EOF\nPRIVATE\nEOF\n)\"",
+            "brain checkpoint",
+        ),
+        (
+            "apply_patch <<'EOF'\n*** Begin Patch\n+PRIVATE",
+            "apply_patch <<'EOF'",
+        ),
+    ];
+    for (command, _) in cases {
+        f.shell(1, command);
+    }
+    let whole = "cat <<< a\necho $((1 << 3))";
+    f.shell(1, whole);
+    assert!(
+        !fs::read_to_string(&f.trails()[0])
+            .unwrap()
+            .contains("PRIVATE")
+    );
+    let story = f.timeline();
+    let mut tools = story.iter().filter(|e| e["type"] == "tool");
+    for (command, shown) in cases {
+        let entry = tools.next().unwrap();
+        assert_eq!(entry["command"], shown, "{command}");
+        assert_eq!(entry["shortened"], true, "{command}");
+        assert!(entry.get("omitted").is_none(), "{command}");
+    }
+    let last = tools.next().unwrap();
+    assert_eq!(last["command"], whole.replace('\n', " "));
+    assert!(last.get("shortened").is_none());
+}
+
+// policy: trail.review
+#[test]
+fn a_reader_sees_the_edits_and_the_command_that_never_ended() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Saved");
+    let mut before = read(&f.store, &f.p, "retries", None)?;
+    for i in 0..policy::MAX_FILES + 2 {
+        f.edit(1, &[&format!("f{i}")]);
+    }
+    f.edit(1, &["f5"]);
+    f.shell(1, "make");
+    let mut after = read(&f.store, &f.p, "retries", None)?;
+    let files = after["files_edited"].take();
+    let files: Vec<_> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["f5", "f9", "f8", "f7", "f6", "f4", "f3", "f2"]);
+    for key in ["files_edited", "last_command"] {
+        after.as_object_mut().unwrap().remove(key);
+        before.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(after, before, "the decision is the same");
+    assert_eq!(after["next_step"], "Roll out");
+
+    f.submit(2, "Check the rollout");
+    assert!(
+        read(&f.store, &f.p, "retries", None)?
+            .get("last_command")
+            .is_none()
+    );
+    f.tool("sender", "PreToolUse", 2, "k", "Bash", "make deploy");
+    let seen = f.open("reader");
+    assert_eq!(
+        seen["last_command"],
+        json!({"command":"make deploy","phase":"started"})
+    );
+    assert_eq!(seen["reason"], "newer_unanswered_request");
+    assert!(seen["next_step"].is_null() && seen["history"].is_string());
+    Ok(())
+}
+
+// policy: trail.checkpoint-files, files.inherit
+#[test]
+fn a_checkpoint_tracks_the_files_this_session_edited() -> Result<()> {
+    let f = Fixture::new(true);
+    let save = |task: &str, expect, files: Option<Vec<PathBuf>>, turn: Option<&str>| {
+        let edit = Save {
+            task: task.into(),
+            expect,
+            goal: (expect == 0).then(|| "Fix retries".into()),
+            progress: "Edited".into(),
+            next_step: Some("Test".into()),
+            source: Some("codex:sender".into()),
+            files,
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, edit, turn).map(|c| c.files)
+    };
+    f.submit(1, "Fix the timer");
+    fs::create_dir(f.p.top.join("sub"))?;
+    fs::create_dir(f.p.top.join("nested"))?;
+    fs::create_dir(f.p.top.join("nested/.git"))?;
+    std::os::unix::fs::symlink("input", f.p.top.join("link"))?;
+    f.edit(
+        1,
+        &["sub/new", "input", "link", "nested/file", "../outside"],
+    );
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    assert_eq!(
+        save("retries", 0, None, turn.as_deref())?,
+        ["input", "sub/new"]
+    );
+    // A name given by the author is the whole set, also an empty trail's.
+    assert_eq!(
+        save("retries", 1, Some(vec!["input".into()]), None)?,
+        ["input"]
+    );
+    f.edit(1, &["later"]);
+    assert_eq!(
+        save("retries", 2, None, None)?,
+        ["input", "later", "sub/new"]
+    );
+    for i in 0..policy::MAX_FILES {
+        f.edit(1, &[&format!("more{i}")]);
+    }
+    let all = save("retries", 3, None, None)?;
+    assert_eq!(all.len(), policy::MAX_FILES);
+    assert!(all.contains(&"input".into()) && all.contains(&"more7".into()));
+    assert!(!all.contains(&"more0".into()));
+    // Another task has nothing to do with these edits.
+    assert!(save("docs", 0, None, None)?.is_empty());
+    Ok(())
+}
+
+// policy: trail.files-source, trail.checkpoint-files
+#[test]
+fn a_reader_sees_which_files_nobody_named() -> Result<()> {
+    let f = Fixture::new(true);
+    let turn = || f.get("sender")["turn"].as_str().map(str::to_owned);
+    let save = |expect, files: Option<&str>, status: &str| {
+        let edit = Save {
+            task: "retries".into(),
+            expect,
+            status: status.into(),
+            goal: (expect == 0).then(|| "Fix retries".into()),
+            progress: "Edited".into(),
+            next_step: (status != "done").then(|| "Test".into()),
+            evidence: Some("passed".into()),
+            files: files.map(|name| vec![name.into()]),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, edit, turn().as_deref())
+    };
+    let source = |v: &Value| {
+        (
+            v["files_source"].as_str().map(str::to_owned),
+            v["files_from_trail"].clone(),
+        )
+    };
+    let see = |rev| source(&read(&f.store, &f.p, "retries", rev).unwrap());
+    let nobody = (None, Value::Null);
+    let trail = |files| (Some("trail".to_owned()), files);
+
+    // A shell command may change files, but the trail cannot name them.
+    f.submit(1, "Fix the timer");
+    f.shell(1, "sed -i s/1/2/ input");
+    let first = save(0, None, "active")?;
+    assert!(first.files.is_empty() && first.files_source.is_none());
+    let seen = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(seen["reason"], "no_files_tracked");
+    assert_eq!(seen["unverified_next"], "Test");
+    assert!(seen["next_step"].is_null());
+    assert_eq!(source(&seen), nobody);
+
+    f.edit(1, &["input"]);
+    let second = save(1, None, "active")?;
+    assert_eq!(second.files_from_trail, ["input"]);
+    assert_eq!(second.files_source, Some("trail"));
+    assert_eq!(see(None), trail(json!(["input"])));
+    assert_eq!(see(Some(2)), trail(json!(["input"])));
+    assert_eq!(see(Some(1)), nobody);
+    let opened = f.open("reader");
+    assert_eq!(opened["kind"], "checkpoint");
+    assert_eq!(opened["next_step"], "Test");
+    assert_eq!(opened["files_source"], "trail");
+    assert!(opened.get("files_from_trail").is_none());
+
+    // A later request keeps the checkpoint, so it keeps this too.
+    f.submit(2, "Go on");
+    assert_eq!(see(None), trail(json!(["input"])));
+    // An inherited file was still not named by anybody.
+    assert_eq!(save(2, None, "active")?.files_source, Some("trail"));
+    assert_eq!(save(3, Some("input"), "active")?.files_source, None);
+    assert_eq!(see(None), nobody);
+    f.edit(2, &["other"]);
+    save(4, None, "active")?;
+    let mixed = (Some("mixed".to_owned()), json!(["other"]));
+    assert_eq!(see(None), mixed);
+
+    // It describes the checkpoint, which outlives the text of the note.
+    let old = now() - policy::NOTE_LIFETIME;
+    let db = f.store.init()?;
+    db.execute(
+        "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
+        [old],
+    )?;
+    assert_eq!(see(None), mixed);
+    f.submit(3, "Something else");
+    assert_eq!(see(None), mixed);
     Ok(())
 }

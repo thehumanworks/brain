@@ -4,6 +4,7 @@
 mod events;
 mod gate;
 mod records;
+mod trail;
 mod transcript;
 mod view;
 
@@ -14,12 +15,15 @@ use crate::{
     store::{self, Store, digest, now},
 };
 use anyhow::{Context, Result, ensure};
-use records::{Note, Session};
+use records::{Note, Session, Traced};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use trail::Trail;
 use view::{Candidate, select, stamp};
 
 pub use events::hook;
+pub use trail::{forget_project, record};
 
 pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
     let Some(db) = store.existing(false)? else {
@@ -59,6 +63,9 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
     if let Some(rev) = revision {
         let mut c = journal::read(&tx, p, handle, Some(rev))?
             .context("no matching revision in this project")?;
+        if let Some(note) = Note::read(&tx, p, handle, now())? {
+            c.credit(note.traced(rev));
+        }
         drop(tx);
         journal::verify(&mut c, p);
         let mut out = serde_json::to_value(c)?;
@@ -69,6 +76,7 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
         Candidate::read(&tx, p, handle, now())?.context("no matching handover in this project")?;
     drop(tx);
     found.verify(p);
+    found.follow(&db, store, p)?;
     found.detail(store.gap(p))
 }
 
@@ -84,6 +92,7 @@ pub fn timeline(store: &Store, p: &Project, handle: &str) -> Result<Value> {
     let revisions = journal::history(&tx, p, handle)?;
     drop(tx);
     found.verify(p);
+    found.follow(&db, store, p)?;
     let mut out = found.detail(store.gap(p))?;
     out["timeline"] = json!(found.timeline(&revisions));
     out["dropped"] = json!(found.note.as_ref().map_or(0, |n| n.dropped));
@@ -164,12 +173,17 @@ fn checkpoint_with(
     between: impl FnOnce() -> Result<()>,
 ) -> Result<Checkpoint> {
     let mut db = store.init()?;
+    if edit.files.is_none() {
+        // Only a convenience. It must not stand in the way of a save.
+        edit.edited = edited(&db, store, p, &edit, turn).unwrap_or_default();
+    }
     let seen = journal::observe(&db, p, &edit)?;
     between()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let time = now();
     store::remember_identity(&tx, p)?;
-    records::cleanup(&tx, time)?;
+    let gone = records::cleanup(&tx, time)?;
+    trail::tidy(store, &gone, time);
     if let Some(token) = turn {
         ensure!(
             !store.gap(p) && store::enabled(&tx, p)?,
@@ -233,9 +247,25 @@ fn checkpoint_with(
             "a request is unresolved, review it and close with its current --turn token"
         );
     }
-    let saved = journal::save(&tx, p, &edit, seen, time)?;
+    let mut traced = if edit.files.is_none() {
+        note.traced(edit.expect).to_vec()
+    } else {
+        Vec::new()
+    };
+    traced.extend(seen.added.iter().cloned());
+    let mut saved = journal::save(&tx, p, &edit, seen, time)?;
+    saved.credit(&traced);
+    note.traced = (!saved.files_from_trail.is_empty()).then(|| Traced {
+        revision: saved.revision,
+        files: saved.files_from_trail.clone(),
+    });
     if saved.status == "done" {
         // Completed tasks are terminal and cannot absorb future work.
+        if let Some(mut gone) = note.gone(p.key()) {
+            gone.sources.extend(records::sessions(&tx, p, &edit.task)?);
+            gone.sources.extend(edit.source.clone());
+            trail::forget(store, &gone);
+        }
         Session::clear_task(&tx, p, &edit.task)?;
         tx.execute(
             "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
@@ -264,10 +294,41 @@ fn checkpoint_with(
         }
     }
     if attach && let (Some(s), Some(source)) = (&session, edit.source.as_ref()) {
+        let mine = s.link.as_ref().and(note.trail.as_deref());
+        trail::mark(store, p, source, s, mine, time, false);
         s.put(&tx, p, source, time)?;
     }
     tx.commit()?;
     Ok(saved)
+}
+
+/// The files this session edited for the task it is saving, last edited first.
+fn edited(
+    db: &Connection,
+    store: &Store,
+    p: &Project,
+    edit: &Save,
+    turn: Option<&str>,
+) -> Result<Vec<String>> {
+    let time = now();
+    let source = match turn {
+        Some(token) => Session::by_turn(db, p, token, time)?,
+        None => edit.source.clone(),
+    };
+    let Some(source) = source else {
+        return Ok(Vec::new());
+    };
+    let link = Session::get(db, p, &source, time)?.and_then(|s| s.link);
+    let Some(link) =
+        link.filter(|l| l.handle == edit.task || (l.handle.starts_with('@') && edit.expect == 0))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(id) = Note::read(db, p, &link.handle, time)?.and_then(|n| n.trail) else {
+        return Ok(Vec::new());
+    };
+    let trail = Trail::load(store, p, &BTreeSet::from([source]), &id);
+    Ok(trail.files_in(p).into_iter().map(String::from).collect())
 }
 
 struct Lookup {
@@ -340,6 +401,7 @@ fn open_with(
     // Do the slow filesystem work without holding a SQLite write lock.
     if let [entry] = pending.entries.as_mut_slice() {
         entry.verify(p);
+        entry.follow(&db, store, p)?;
     }
     between()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -364,6 +426,15 @@ fn open_with(
             // The session may be killed before its next event.
             s.point(&tx, p, time)?;
         }
+        trail::mark(
+            store,
+            p,
+            &checked.source,
+            s,
+            n.trail.as_deref(),
+            time,
+            false,
+        );
         token
     } else {
         String::new()

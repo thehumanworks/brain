@@ -1,7 +1,7 @@
 //! Brain keeps the 0.3 journal path. New tables are additive and never touch the
 //! archive. A read (including an unconfigured hook) must not create a database.
 use crate::{
-    journal,
+    handoff, journal,
     policy::{COMMAND_WAIT, HOOK_WAIT},
     project::{Project, same_identity},
 };
@@ -66,7 +66,7 @@ pub struct Store {
     pub explicit: Option<PathBuf>,
 }
 
-fn suffix(path: &Path, ending: &str) -> PathBuf {
+pub(crate) fn suffix(path: &Path, ending: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(ending);
     name.into()
@@ -245,6 +245,19 @@ impl Store {
         self.marker("gap", project)
     }
 
+    pub(crate) fn trail_prefix(&self, project: &str) -> PathBuf {
+        suffix(&self.path, &format!(".trail-{}-", digest(project)))
+    }
+
+    pub(crate) fn trail_of(&self, project: &str, source: &str) -> PathBuf {
+        suffix(&self.trail_prefix(project), &digest(source))
+    }
+
+    /// What one session did in one project. See handoff/trail.rs.
+    pub(crate) fn trail(&self, project: &Project, source: &str) -> PathBuf {
+        self.trail_of(project.key(), source)
+    }
+
     /// A busy journal must not make a missed prompt look like a successful save.
     pub fn mark_gap(&self, project: &Project) {
         let _ = mark(&self.gap_path(project));
@@ -260,8 +273,9 @@ impl Store {
             .unwrap_or(false)
     }
 
-    /// Turning it off also erases the recorded paths. The marker goes first, so
-    /// that no hook adds one afterwards.
+    /// Turning it off also erases the recorded paths, and the tool calls, because
+    /// a command that read such a file names it. The marker goes first, so that
+    /// no hook adds one afterwards.
     pub fn allow_transcripts(&self, project: &Project, allow: bool) -> Result<()> {
         let marker = self.marker(TRANSCRIPTS, project);
         if allow {
@@ -278,6 +292,7 @@ impl Store {
         ] {
             tx.execute(sql, [project.key()])?;
         }
+        handoff::forget_project(self, project)?;
         Ok(tx.commit()?)
     }
 
@@ -346,6 +361,7 @@ impl Store {
             // append-only journal is retained for explicit inspection.
             tx.execute("DELETE FROM session_links WHERE project=?1", [key])?;
             tx.execute("DELETE FROM handoffs WHERE project=?1", [key])?;
+            handoff::forget_project(self, project)?;
         }
         tx.execute("INSERT INTO projects VALUES (?1,?2,?3)
                     ON CONFLICT(project) DO UPDATE SET identity=excluded.identity, enabled=excluded.enabled",

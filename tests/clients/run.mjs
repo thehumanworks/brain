@@ -29,6 +29,14 @@ const confirmed = 'Read the fixture handover.'
 const batch = 'Inspect fixture eight in batch mode.'
 const reminder = 'use the brain-checkpoint skill.'
 const testedBatch = new Set()
+// What each client is made to do before it answers, and what it tells Brain.
+const secret = 'Text of the new file.'
+const hangs = 'tail -f /dev/null'
+const did = {
+  claude: ['Write made.txt ok', 'Bash printf ok ok unknown', 'Bash false failed 1'],
+  codex: ['apply_patch made.txt ok', 'Bash printf ok ended unknown', 'Bash false ended unknown'],
+  pi: ['write made.txt ok', 'bash printf ok ok 0', 'bash false failed 1'],
+}
 
 async function pair(from, to, crash = false) {
   const home = mkdtempSync(root + '/home-')
@@ -56,6 +64,12 @@ async function pair(from, to, crash = false) {
   const pointed = !testedBatch.has(from)
   brain('install', '--claude', '--codex', '--pi', '--here', ...pointed ? ['--transcripts'] : [])
 
+  // The scripted sender may write its file and run its commands. Nothing else.
+  write('/checkout/.claude/settings.local.json', {
+    permissions: { allow: ['Write', 'Bash(printf:*)', 'Bash(false)', 'Bash(tail:*)'] },
+  })
+  const steps = [{ file: cwd + '/made.txt', content: secret }, 'printf ok', 'false']
+
   let agent, failure, opened, command, awaitingCorrection
   const server = createServer(async (req, res) => {
     try {
@@ -75,10 +89,11 @@ async function pair(from, to, crash = false) {
         assert(input.includes(request))
         assert.equal(reminders, 1, 'expected one checkpoint reminder per session')
         if (crash && input.includes(correction)) {
-          // Hold the second request in flight until the source is killed.
+          // Leave the second request in a command until the source is killed.
           awaitingCorrection = true
-          return
+          return stream(res, agent, body.model, '', hangs)
         }
+        if (steps.length) return stream(res, agent, body.model, '', steps.shift())
         return stream(res, agent, body.model, answer)
       }
       if (!command) {
@@ -102,6 +117,8 @@ async function pair(from, to, crash = false) {
         assert.equal(note.next_step, null)
         assert.equal(note.first_request, request)
       }
+      assert.deepEqual(note.files_edited, ['made.txt'])
+      assert.deepEqual(note.last_command, crash ? { command: hangs, phase: 'started' } : undefined)
       assert(note.turn)
       opened = true
       stream(res, agent, body.model, confirmed)
@@ -144,8 +161,8 @@ trust_level = "trusted"
       if (raw.includes('\x1b[6n')) child.stdin.write('\x1b[1;1R')
       if (raw.includes('\x1b[c')) child.stdin.write('\x1b[?1;2c')
       log = (log + clean(raw)).slice(-3000)
-      // Only this generated home with four freshly installed Brain hooks.
-      if (name === 'codex' && !trusted && log.includes('4 hooks are new') && log.includes('Trust all and continue')) {
+      // Only this generated home with six freshly installed Brain hooks.
+      if (name === 'codex' && !trusted && log.includes('6 hooks are new') && log.includes('Trust all and continue')) {
         trusted = true
         setTimeout(() => child.stdin.write('2\r'), 200)
       }
@@ -163,6 +180,8 @@ trust_level = "trusted"
         if (corrected && awaitingCorrection && row?.status === 'pending') {
           // The list names a note by its first request, not by the correction.
           assert.equal(row.goal, request)
+          const { last_command } = JSON.parse(brain('resume', row.task, '--json'))
+          if (last_command?.phase !== 'started') continue
           const pid = Number(readFileSync(home + '/client.pid', 'utf8'))
           assert(Number.isInteger(pid) && pid > 1)
           process.kill(pid, 'SIGKILL')
@@ -193,8 +212,8 @@ trust_level = "trusted"
   }
   try {
     await turn(from, request, answer)
+    const [{ task }] = JSON.parse(brain('resume', '--json'))
     if (pointed) {
-      const [{ task }] = JSON.parse(brain('resume', '--json'))
       const [file, ...others] = JSON.parse(brain('resume', task, '--transcript', '--json')).transcripts
       assert.equal(others.length, 0)
       assert.equal(file.client, from)
@@ -203,6 +222,10 @@ trust_level = "trusted"
       assert(readFileSync(file.path, 'utf8').includes(request), 'not the session of this request')
       console.log(`PASS ${from}  session file is where Brain says`)
     }
+    const story = brain('resume', task, '--timeline', '--json')
+    const seen = JSON.parse(story).timeline.filter(e => e.type === 'tool')
+    assert.deepEqual(seen.map(e => [e.tool, e.command ?? e.files.join(), e.phase, e.exit].filter(v => v != null).join(' ')).slice(0, 3), did[from])
+    assert(!story.includes(secret))
     // Run batch mode only after trusting this client's hooks interactively.
     if (!testedBatch.has(from)) {
       const before = brain('resume', '--json')
@@ -217,6 +240,7 @@ trust_level = "trusted"
       assert(reply.includes('Fixture eight inspected.'))
       assert.equal(brain('resume', '--json'), before, from + ' captured a noninteractive turn')
       testedBatch.add(from)
+      console.log(`PASS ${from}  recorded its edit and commands`)
       console.log(`PASS ${from}  ignored batch turn`)
     }
     await turn(to, 'continue', confirmed)

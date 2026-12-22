@@ -60,7 +60,7 @@ assumption, a disclosure, a known limit or advice.
 - A superseded, consumed or expired lookup yields `null`. `lookup.null` *checked*
 - The checked result fits in 8 KiB of UTF-8, including the newline. `lookup.size` *checked*
 - It includes the first request unless that is also the latest, the number of turns and, when the task has more history than it shows or a transcript is on record, the exact command that prints all of it. `lookup.history` *checked*
-- If full evidence would not fit, the agent gets a review with `truncated` and no actionable step. Brain removes whole fields and never cuts text to make it fit. Read `brain resume ID --json` explicitly for the full record. `lookup.truncated` *checked*
+- If the text would not fit, the agent gets a review with `truncated` and no actionable step, because what is missing may be a correction. Brain removes whole fields and never cuts text to make it fit. Read `brain resume ID --json` explicitly for the full record. `lookup.truncated` *checked*
 - The first captured prompt of a session also adds one fixed reminder: “Brain saves each request and reply. Before finishing with incomplete, blocked or unverified work, or to hand off, use the brain-checkpoint skill. Keep the task open if anything remains.” `reminder.once` *checked*
 - Codex lists skills without their descriptions, so the skill alone does not say when it applies. `reminder.reason` *declared*
 - The reminder is repeated after a clear or a reported compaction. `reminder.repeat` *checked*
@@ -86,7 +86,7 @@ assumption, a disclosure, a known limit or advice.
 - The first request is never dropped. It labels an unnamed note in lists and menus. `timeline.pinned` *checked*
 - The history takes up to 32 KiB per task as stored. Beyond that, the oldest turns are dropped, except the first request, and every reader sees how many. `timeline.dropped` *checked*
 - The history expires with its note. An active task keeps older turns until 7 days pass without a change. Completing the task deletes them. `timeline.lifetime` *checked*
-- `brain resume ID --timeline` shows the turns and the checkpoints in time order. `timeline.read` *checked*
+- `brain resume ID --timeline` shows the turns, the checkpoints and the tool calls in time order. `timeline.read` *checked*
 - The timeline leaves out the next step of every checkpoint. Only a read with `--revision` shows a superseded one. `timeline.no-next-step` *checked*
 - A note saved by Brain 0.4.0 has no history and still reads as before. `timeline.old-notes` *checked*
 - When a request follows an unanswered one, or is a short answer that depends on an earlier request (`yes`, `no`, `ok`, `okay`, `go ahead`, `do it`, `try it` or `sure`), Brain may keep one extra bounded request and require review. `note.previous` *checked*
@@ -116,7 +116,7 @@ assumption, a disclosure, a known limit or advice.
 ## The client's own transcript
 
 - Off by default. `brain install --here --transcripts` lets Brain note where the clients keep their session files for this project, including its linked worktrees. Without it no path is recorded or shown. `brain install --check --here` says which it is. `transcript.opt-in` *checked*
-- `brain uninstall --here --transcripts` turns it off and erases the recorded paths. Capture goes on. Disabling capture turns it off too, and enrolling again leaves it off. `transcript.opt-out` *checked*
+- `brain uninstall --here --transcripts` turns it off and erases the recorded paths. It also erases the project's tool calls, because a command that read such a file names it. Capture goes on. Disabling capture turns it off too, and enrolling again leaves it off. `transcript.opt-out` *checked*
 - The choice is an empty file beside the journal. `transcript.marker` *checked*
 - Each captured event of a session that works on a task records the path its client names, the size of the file at that moment and the time. A session has one entry, the latest. A task keeps the eight most recent sessions. `transcript.recorded` *checked*
 - Brain asks the filesystem whether the file exists and how large it is. It never opens, copies or hashes a file to record or show a pointer. `transcript.pointer-only` *checked*
@@ -129,6 +129,35 @@ assumption, a disclosure, a known limit or advice.
 - The file can be moved, compressed or deleted by its client at any time. Its format is private to the client and can change. `transcript.missing` *declared*
 - Brain cannot grant access. Another client's sandbox may not reach the file, and Claude Code asks before it reads outside the project in its manual permission mode. `transcript.access` *declared*
 - The file can hold anything a tool printed, including secrets. No filter applies. An agent that reads it sends what it reads to its own model provider. `transcript.data-flow` *declared*
+
+## What the agent did
+
+- Brain records when a shell command starts and when a command or a file edit finishes. It covers `Bash`, `Edit`, `Write` and `NotebookEdit` in Claude Code, `Bash` and `apply_patch` in Codex, and `bash`, `write` and `edit` in Pi. It records no reads, searches or MCP tools. `trail.events` *checked*
+- An entry has the time, the session, the tool, its phase and either the command or the files. A finished command also has its exit code, or `unknown` if the client gave none. `trail.fields` *checked*
+- It never has the output of a tool or the text of an edit. `trail.no-output` *checked*
+- A command takes up to 240 bytes. A longer one is marked `shortened`. A file name that looks like a credential is left out. `trail.filter` *checked*
+- Commands pass a stricter filter than prose. It looks for options such as `-u USER:PASS`, `-pVALUE`, `--password`, `--token`, `--api-key`, `--secret` and `--auth`, for `Authorization`, `Cookie` and `X-…-Key` headers, for a user in a URL and for assignments such as `FOO_TOKEN=`. On a match the entry has only the name of the program and is marked `omitted`. `trail.secrets` *checked*
+- A command is cut where the text of a heredoc or a patch begins. `trail.heredoc` *checked*
+- File names are relative to the checkout. For a file outside it the entry only says `outside`. `trail.outside` *checked*
+- Brain's own commands are left out, because the arguments of a checkpoint would show a next step that no longer holds. `trail.own-commands` *checked*
+- Only a session whose request was captured is recorded. A project without capture, or with capture paused, records nothing. `trail.armed` *checked*
+- The tool hook appends one line to a private file beside the journal. It does not open the journal or wait for its lock. `trail.lock-free` *checked*
+- The tool hook never prints, never reports an error and never marks a gap. It skips an event over 8 MiB, and a reader skips a damaged line. `trail.silent` *checked*
+- Each entry belongs to the task and the turn that the session was on, also when the client reports it late or the task gets a name. `trail.turn` *checked*
+- A session keeps up to about 64 KiB of entries. The oldest go first, and `dropped_tools` counts them for every reader. `trail.limit` *checked*
+- Entries go with the text of their note: when it expires, when the task is complete and when capture is turned off or reset. A file unused for 7 days is removed, up to 32 at a time. `trail.lifetime` *checked*
+- A handover shows up to eight edited files, the latest first, and the last command of a turn that did not end. `started` means that Brain saw no end, so it may have been running. Neither changes the review. `trail.review` *checked*
+- An opened record that is too large first drops these two and sets `trail_omitted`. Its kind, reason and next step stay as they would be without them. If there is no room for the flag or the `history` command either, those go too. `trail.fit` *checked*
+- Without `--file`, a checkpoint also tracks the files that this session edited for the task in this checkout, the latest first, while there is room for eight. It leaves out one that cannot be tracked. With no such file the set stays empty and the next session has to review. `trail.checkpoint-files` *checked*
+- Brain remembers which files of the latest checkpoint came from the trail. The checkpoint prints them. Every read then has `files_source`, which is `trail`, or `mixed` if the author named some. A full read lists them as `files_from_trail`. `trail.files-source` *checked*
+- Files changed by shell commands or by nested agents are not in that set. A handover can look unchanged although such a file has changed since. `trail.checkpoint-gaps` *declared*
+- The entries are history. They do not permit an action or prove a result. `trail.history` *declared*
+- The filter for commands is best effort. A secret in a form it does not know is kept as typed. So are paths outside the checkout and text that a command writes to a file. `trail.command-text` *declared*
+- Codex reports that a command finished, not its exit code or whether it worked. Brain records it as `ended`. Codex sends nothing for a patch that failed. `trail.codex-exit` *declared*
+- Claude Code gives an exit code only for a command that failed. `trail.claude-exit` *declared*
+- Clients run hooks at the same time, so entries of parallel calls can swap places. `trail.order` *declared*
+- A client that is killed can lose its last event, and a full disk loses entries without a count. `trail.lost` *declared*
+- A file changed by a shell command or by a nested agent is not listed as edited. `trail.shell-edits` *declared*
 
 ## Writes and checks
 
@@ -149,7 +178,7 @@ assumption, a disclosure, a known limit or advice.
 - `brain resume` names up to three tasks completed in the last 7 days on stderr, and `brain resume ID` still reads them. `done.named` *checked*
 - A revision check protects a record, never the files. `save.record-only` *declared*
 - A checkpoint takes up to eight checkout-local file names of at most 240 characters, each file at most 4 MiB. `files.limits` *checked*
-- Omitting `--file` on an update inherits the previous set. Supplying it replaces the set. `files.inherit` *checked*
+- Omitting `--file` on an update inherits the previous set. Supplying it replaces the set, and nothing is added to it. `files.inherit` *checked*
 - Missing files are valid observations. `files.missing` *checked*
 - Symlinks, nested repositories, special files and paths outside the checkout are excluded. `files.excluded` *checked*
 - Brain stores the presence or 16-byte BLAKE2b fingerprint, never the file contents. `files.fingerprint` *checked*
