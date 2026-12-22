@@ -25,9 +25,9 @@ function hook(event: object): Promise<string | undefined> {
   }).catch(() => undefined);
 }
 
-// Leave enough for Brain's 1 KiB budget and truncation flag, even for plain ASCII.
+// Leave enough for Brain's 4 KiB request limit and truncation flag, even for plain ASCII.
 function excerpt(text: string): string {
-  return text.slice(0, 2048).replace(/\p{Surrogate}$/u, "");
+  return text.slice(0, 8192).replace(/\p{Surrogate}$/u, "");
 }
 
 type Turn = {

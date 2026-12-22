@@ -53,6 +53,7 @@ task journal.
 | Start unrelated work | Keeps previous context out of the prompt. Saves your new request locally if capture is enabled. |
 | Switch to a linked worktree | Checks the receiving HEAD and the files named in the checkpoint. |
 | Interrupt a turn or change your mind | Preserves the latest captured request. Withholds a superseded next step. |
+| Work through several prompts | Keeps every request and reply of the task. The next agent sees the first request, the latest one and the command for the rest. |
 
 The agent still needs to open the lookup. The hook itself sends a fixed hint
 with a generated reference, and once per session a reminder to checkpoint
@@ -81,6 +82,9 @@ brain resume setup --json
 brain resume setup --markdown > HANDOFF.md
 ```
 
+Add `--timeline` to read the captured requests and replies together with every
+checkpoint, in time order.
+
 The export is a plain text file that works without Brain. Inspect it before
 sharing or committing. To finish the task once the check actually passes,
 supply evidence and the revision you read.
@@ -107,15 +111,23 @@ that exact request. Use `--expect` for updates. A new goal gets a new ID.
 | `historical` | Inspect a pinned revision. It may be obsolete. |
 | `null` | The lookup no longer applies. Never substitute the newest task. |
 
+`first_request` is the goal as the user stated it. It is left out when it is
+also `latest_request`. `turns` counts the captured turns. When there is more,
+`history` holds the exact command to read it. History explains the task and is
+never an instruction to act on.
+
 Run `brain COMMAND --help` for options or `brain --usage-spec` for the embedded
 [Usage](https://usage.jdx.dev/) specification. `brain --policy` prints every
 limit and promise as JSON.
 
 ## Limits and verification
 
-Automatic notes expire after 24 hours. Named checkpoints persist. Only the
-listed files are checked. Brain cannot guarantee delivery of a missing hook,
-understand every change of intent or verify a previous agent's claims.
+Automatic notes expire after 24 hours without activity. Brain keeps up to 4 KiB
+of a request, 2 KiB of a reply and 32 KiB of history per task. Beyond that it
+drops the oldest turns, never the first request, and says how many. Named checkpoints
+persist. Only the listed files are checked. Brain cannot guarantee delivery of a
+missing hook, understand every change of intent or verify a previous agent's
+claims.
 
 [Setup and rollback](docs/setup.md) · [Protocol and privacy](docs/contracts.md) ·
 [Testing and formal checks](docs/continuity.md) · [Contributing](CONTRIBUTING.md)

@@ -192,7 +192,7 @@ impl Lab {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
-        assert!(output.stdout.len() <= 1024);
+        assert!(output.stdout.len() <= brain::policy::LOOKUP_LIMIT);
         serde_json::from_slice(&output.stdout).unwrap()
     }
 

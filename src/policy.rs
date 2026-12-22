@@ -14,8 +14,10 @@ const DAY: i64 = 24 * HOUR;
 
 // Sizes in bytes. The two output limits include the newline.
 pub const HOOK_OUTPUT_LIMIT: usize = 512;
-pub const LOOKUP_LIMIT: usize = KIB;
-pub const TEXT_LIMIT: usize = KIB;
+pub const LOOKUP_LIMIT: usize = 8 * KIB;
+pub const REQUEST_LIMIT: usize = 4 * KIB;
+pub const REPLY_LIMIT: usize = 2 * KIB;
+pub const LOG_LIMIT: usize = 32 * KIB;
 pub const EVENT_LIMIT: usize = MIB;
 pub const FILE_LIMIT: u64 = 4 * MIB as u64;
 pub const CODEX_HEADER_LIMIT: u64 = 256 * KIB as u64;
@@ -272,7 +274,7 @@ pub fn clauses() -> Vec<Clause> {
         "select.ambiguous" Checked "A blocked or stale task still counts when deciding whether the choice is ambiguous.";
         "select.no-fallback" Checked "An exact unknown ID never falls back to a different one.";
         "select.menu" Checked "A menu contains at most {menu} entries. It shows up to {MENU_LABEL} characters of \
-            each goal. A list shows up to {DRAFT_LABEL} characters of a note's request.";
+            each goal. A list shows up to {DRAFT_LABEL} characters of a note's first request.";
         "hook.output-limit" Enforced "The prompt hook emits at most {hook_limit} of UTF-8, including the JSON \
             envelope and the newline.";
         "hook.fixed-text" Checked "A lookup hint contains a generated reference and fixed instructions: \
@@ -290,8 +292,10 @@ pub fn clauses() -> Vec<Clause> {
             already has the ability to read local notes.";
         "lookup.null" Checked "A superseded, consumed or expired lookup yields `null`.";
         "lookup.size" Checked "The checked result fits in {lookup_limit} of UTF-8, including the newline.";
+        "lookup.history" Checked "It includes the first request unless that is also the latest, the number of \
+            turns and, when the task has more history than it shows, the exact command that prints all of it.";
         "lookup.truncated" Checked "If full evidence would not fit, the agent gets a review with `truncated` \
-            and no actionable step. Read `brain resume ID --json` explicitly for the full record.";
+            and no actionable step. Brain removes whole fields and never cuts text to make it fit. Read `brain resume ID --json` explicitly for the full record.";
         "reminder.once" Checked "The first captured prompt of a session also adds one fixed reminder: “{REMINDER}”";
         "reminder.reason" Declared "Codex lists skills without their descriptions, so the skill alone does not \
             say when it applies.";
@@ -304,7 +308,9 @@ pub fn clauses() -> Vec<Clause> {
         "agent.claims" Declared "A report that a check passed is a claim to verify.";
     }
 
-    let text_limit = bytes(TEXT_LIMIT as u64);
+    let request_limit = bytes(REQUEST_LIMIT as u64);
+    let reply_limit = bytes(REPLY_LIMIT as u64);
+    let log_limit = bytes(LOG_LIMIT as u64);
     let note_life = span(NOTE_LIFETIME);
     let turn_life = span(TURN_LIFETIME);
     let offer_life = span(OFFER_LIFETIME);
@@ -317,13 +323,31 @@ pub fn clauses() -> Vec<Clause> {
         "record.projects" Checked ["`projects`", "Until reconfigured"]
             "Opt-in state and local filesystem identity";
         "record.handoffs" Checked ["`handoffs`", format!("{note_life} for automatic prose")]
-            "One current note and enough metadata to keep an obsolete step suppressed";
+            "One current note with the history of its turns, and enough metadata to keep an obsolete \
+            step suppressed";
         "record.session-links" Checked ["`session_links`", format!("{turn_life} of inactivity for turn data")]
             "A text-free link to an open named task survives until closure or revocation, so a later \
             correction still invalidates it.";
 
-        "note.text-limit" Enforced "Automatic notes store at most {text_limit} each of request and reply, \
-            and only after the credential filter.";
+        "note.text-limit" Enforced "Automatic notes store at most {request_limit} of each request and \
+            {reply_limit} of each reply, and only after the credential filter.";
+        "timeline.append" Checked "A note keeps the turns of its task in order. Each has the request, the reply, \
+            how it ended, the time and the session. A session that opens the task adds its requests to the \
+            same history.";
+        "timeline.continued" Checked "Asking to continue is not a request. What the session then does is a turn \
+            of its own with no request, unless its own last request is still open. It never becomes the \
+            answer to another session's request or replaces the reply to an earlier prompt.";
+        "timeline.diverge" Checked "When another session changed the task first, a new request starts a separate \
+            note with its own history.";
+        "timeline.pinned" Checked "The first request is never dropped. It labels an unnamed note in lists and menus.";
+        "timeline.dropped" Checked "The history takes up to {log_limit} per task as stored. Beyond that, the oldest \
+            turns are dropped, except the first request, and every reader sees how many.";
+        "timeline.lifetime" Checked "The history expires with its note. An active task keeps older turns until \
+            {note_life} pass without a change. Completing the task deletes them.";
+        "timeline.read" Checked "`brain resume ID --timeline` shows the turns and the checkpoints in time order.";
+        "timeline.no-next-step" Checked "The timeline leaves out the next step of every checkpoint. Only a read with \
+            `--revision` shows a superseded one.";
+        "timeline.old-notes" Checked "A note saved by Brain 0.4.0 has no history and still reads as before.";
         "note.previous" Checked "When a request follows an unanswered one, or is a short answer that depends on \
             an earlier request ({dependent}), Brain may keep one extra bounded request and require review.";
         "note.short-reply" Checked "A shortened reply sets `excerpts_only` and does not withdraw the next step \

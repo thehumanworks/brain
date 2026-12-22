@@ -129,7 +129,7 @@ test("Pi records user turns and only the settled assistant text", async (t) => {
   assert.deepEqual((await events()).at(-1).attachments, [true]);
   await settle();
   assert.equal((await events()).at(-1).last_assistant_message, null);
-  const long = "continue" + " ".repeat(2039) + "🐝 keep waiting";
+  const long = "continue" + " ".repeat(8183) + "🐝 keep waiting";
   input(long);
   await before(long);
   const cut = (await events()).at(-1);

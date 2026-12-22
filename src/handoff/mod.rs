@@ -71,6 +71,24 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
     found.detail(store.gap(p))
 }
 
+/// The full read plus every turn and checkpoint Brain still has.
+pub fn timeline(store: &Store, p: &Project, handle: &str) -> Result<Value> {
+    let db = store
+        .existing(false)?
+        .context("no handovers in this project")?;
+    let tx = db.unchecked_transaction()?;
+    store::check_identity(&tx, p)?;
+    let mut found =
+        Candidate::read(&tx, p, handle, now())?.context("no matching handover in this project")?;
+    let revisions = journal::history(&tx, p, handle)?;
+    drop(tx);
+    found.verify(p);
+    let mut out = found.detail(store.gap(p))?;
+    out["timeline"] = json!(found.timeline(&revisions));
+    out["dropped"] = json!(found.note.as_ref().map_or(0, |n| n.dropped));
+    Ok(out)
+}
+
 pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>> {
     let Some(db) = store.existing(false)? else {
         return Ok(None);
@@ -318,7 +336,7 @@ fn open_with(
     } else {
         String::new()
     };
-    let result = view::response(&pending.entries, &token)?;
+    let result = view::response(store, &pending.entries, &token)?;
     s.put(&tx, p, &checked.source, time)?;
     tx.commit()?;
     Ok(Some(result))

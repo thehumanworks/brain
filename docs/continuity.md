@@ -15,11 +15,11 @@ for prerequisites and the pre-commit hook.
 | [Journal tests](../src/journal/tests.rs) | Old SQLite rows are lost, stale writers win, a task reopens, or a second edit to a dirty file goes undetected. |
 | [Store tests](../src/store.rs) | A read creates an archive, an upgrade clobbers a snapshot or an incompatible journal gets migrated. |
 | [Project tests](../src/project.rs) | A stale worktree pointer links projects or inherited Git variables redirect a check. |
-| [Turn tests](../src/handoff/tests.rs) | An old reply wins over a correction, two readers consume the same offer, an expired draft revives an action or a late completion drops a pending request. |
+| [Turn tests](../src/handoff/tests.rs) | An old reply wins over a correction, two readers consume the same offer, an expired draft revives an action, a late completion drops a pending request, or the history loses the first request or credits a reply to the wrong session. |
 | [Installer tests](../tests/install.rs) | Install, check or removal rewrites unrelated settings, edited files or custom database pins. |
 | [Policy tests](../tests/policy.rs) | The [contract](contracts.md) differs from the code that uses it, or a checked clause names no test. |
 | [Pi callback tests](../tests/pi-hook.mjs) | A retry ends too early, a queued instruction gets lost or the extension responds to its own output. |
-| [CLI replays](../tests/transfer.rs) | An actual command returns the wrong handover, a stale next step or an out-of-scope result. |
+| [CLI replays](../tests/transfer.rs) | An actual command returns the wrong handover, a stale next step, an out-of-scope result or a record without the first request. |
 
 The journal and event tests include property-based histories. Tests also
 exercise real SQLite transactions, Git worktrees, a legacy SQL fixture and

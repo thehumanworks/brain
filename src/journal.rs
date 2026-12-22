@@ -210,6 +210,15 @@ pub fn read(
     rows.next()?.map(record).transpose()
 }
 
+/// Every revision of a task, oldest first. No filesystem checks.
+pub fn history(db: &Connection, project: &Project, task: &str) -> Result<Vec<Checkpoint>> {
+    let mut statement =
+        db.prepare("SELECT * FROM revisions WHERE project = ?1 AND task = ?2 ORDER BY revision")?;
+    statement
+        .query_and_then([project.key(), task], record)?
+        .collect()
+}
+
 /// Unknown HEAD remains distinct from a match. Unsafe or unreadable files count
 /// as changed, including symlinks introduced after the original save.
 pub fn verify(saved: &mut Checkpoint, project: &Project) {

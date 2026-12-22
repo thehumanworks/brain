@@ -1,21 +1,26 @@
 //! Two promises held by privacy. The fields below are private to this module, so
 //! automatic text is always filtered and hook output always fits.
-use crate::policy::{CREDENTIALS, HOOK_OUTPUT_LIMIT, OMITTED, TEXT_LIMIT};
+use crate::policy::{CREDENTIALS, HOOK_OUTPUT_LIMIT, OMITTED, REPLY_LIMIT, REQUEST_LIMIT};
 use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{fmt, ops::Deref, sync::LazyLock};
 
-/// Stored automatic text. Reading a stored note is the only way around `new`.
+/// Stored automatic text. Reading a stored note is the only way around `request`
+/// and `reply`. Both also say whether anything was shortened or omitted.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
 pub(super) struct Excerpt(String);
 
 impl Excerpt {
-    /// Also says whether anything was shortened or omitted.
-    pub fn new(input: &str) -> (Self, bool) {
-        let (text, limited) = excerpt(input);
+    pub fn request(input: &str) -> (Self, bool) {
+        let (text, limited) = excerpt(input, REQUEST_LIMIT);
+        (Self(text), limited)
+    }
+
+    pub fn reply(input: &str) -> (Self, bool) {
+        let (text, limited) = excerpt(input, REPLY_LIMIT);
         (Self(text), limited)
     }
 }
@@ -55,7 +60,7 @@ impl fmt::Display for HookOutput {
     }
 }
 
-pub(super) fn excerpt(input: &str) -> (String, bool) {
+fn excerpt(input: &str, limit: usize) -> (String, bool) {
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(CREDENTIALS).unwrap());
     if SENSITIVE.is_match(input) {
         return (OMITTED.into(), true);
@@ -69,7 +74,7 @@ pub(super) fn excerpt(input: &str) -> (String, bool) {
             limited = true;
             continue;
         }
-        if text.len() + ch.len_utf8() > TEXT_LIMIT {
+        if text.len() + ch.len_utf8() > limit {
             limited = true;
             break;
         }

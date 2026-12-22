@@ -98,6 +98,7 @@ async function pair(from, to, crash = false) {
       if (crash) {
         assert.equal(note.status, 'pending')
         assert.equal(note.next_step, null)
+        assert.equal(note.first_request, request)
       }
       assert(note.turn)
       opened = true
@@ -158,7 +159,8 @@ trust_level = "trusted"
         if (failure) throw failure
         const [row] = JSON.parse(brain('resume', '--json'))
         if (corrected && awaitingCorrection && row?.status === 'pending') {
-          assert.equal(row.goal, correction)
+          // The list names a note by its first request, not by the correction.
+          assert.equal(row.goal, request)
           const pid = Number(readFileSync(home + '/client.pid', 'utf8'))
           assert(Number.isInteger(pid) && pid > 1)
           process.kill(pid, 'SIGKILL')

@@ -169,6 +169,13 @@ fn help(spec: &Spec, cmd: &SpecCommand) {
         println!(
             "Use --next while active or blocked. Completion requires --evidence and is final."
         );
+        println!(
+            "Longest text in characters: --goal {}, --progress {}, --next {}, --evidence {}.",
+            policy::GOAL_LIMIT,
+            policy::PROGRESS_LIMIT,
+            policy::NEXT_LIMIT,
+            policy::EVIDENCE_LIMIT
+        );
     }
     if root {
         println!("  {:<23}Print version\n", "-V --version");

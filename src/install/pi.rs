@@ -1,14 +1,14 @@
-//! Recognize complete templates, including the two released Python versions.
+//! Recognize complete templates, including those of earlier releases.
 //! The filename by itself does not establish ownership.
-use super::arguments;
+use super::{arguments, fingerprint};
 use anyhow::{Result, ensure};
-use blake2::{Blake2b, Digest, digest::consts::U32};
 use std::path::Path;
 
 const TEMPLATE: &str = include_str!("../../integrations/pi/brain-brief.ts");
 const LEGACY_BIN: &str = "const BRAIN = process.env.BRAIN_BIN || ";
 const LEGACY_02: &str = "5d992aa1e2d1a536578928ca7feea002f42675dcf38b6b757279afcc0c190e2c";
 const LEGACY_03: &str = "7b31f8eb5e3f78b4cfb133029fd693fb5b16ca54923e76506e1ab2f6e50d7757";
+const LEGACY_04: &str = "9eb8df23034e8d0bc94e1c67e168384ff795359a07f0b7c97dd4eb49c2b9ee18";
 
 pub(super) fn render(bin: &str, db: Option<&str>) -> Result<String> {
     const MARKER: &str = "const BRAIN = \"brain\";\nconst ARGS = [\"_hook\", \"pi\"];";
@@ -41,16 +41,24 @@ pub(super) fn owned(source: &str) -> Option<Option<String>> {
         [_, _] | [] => None,
         _ => return None,
     };
-    if !legacy {
-        return (render(&bin, db.as_deref()).ok()? == source).then_some(db);
+    if !legacy && render(&bin, db.as_deref()).ok()? == source {
+        return Some(db);
     }
     let mut original = source.replacen(raw_bin, "\"brain\"", 1);
     if let Some(raw) = raw_args {
-        if !args.ends_with(&["brief".into(), "--hook".into()]) {
+        let (last, plain) = if legacy {
+            (["brief", "--hook"], r#"["brief", "--hook"]"#)
+        } else {
+            (["_hook", "pi"], r#"["_hook", "pi"]"#)
+        };
+        if !args.ends_with(&last.map(String::from)) {
             return None;
         }
-        original = original.replacen(raw, "[\"brief\", \"--hook\"]", 1);
+        original = original.replacen(raw, plain, 1);
     }
-    let hash = format!("{:x}", Blake2b::<U32>::digest(original.as_bytes()));
-    matches!(hash.as_str(), LEGACY_02 | LEGACY_03).then_some(db)
+    matches!(
+        fingerprint(&original).as_str(),
+        LEGACY_02 | LEGACY_03 | LEGACY_04
+    )
+    .then_some(db)
 }

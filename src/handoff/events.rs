@@ -2,8 +2,8 @@
 //! reminder can enter privileged context. Keep prompt text and task data out of it.
 use super::{
     gate::{Excerpt, HookOutput},
-    records::{self, Note, Offer, Phase, Session},
-    view::{select, stamp},
+    records::{self, Note, Offer, Phase, Session, Turn},
+    view::{command, select, stamp},
 };
 use crate::{
     journal::{valid_source, valid_task},
@@ -204,11 +204,11 @@ fn capture(
             s.awaiting = true;
             s.turn = None;
             s.offer = None;
-            let attach = conflicting
-                || data["truncated"] == true
+            let omitted = data["truncated"] == true
                 || data["attachments"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty());
+            let attach = conflicting || omitted;
             match request(prompt) {
                 Some(Some(task))
                     if !attach && s.link.as_ref().is_some_and(|l| l.handle == task) =>
@@ -247,7 +247,15 @@ fn capture(
                     }
                 }
                 _ => {
-                    let (text, limited) = Excerpt::new(prompt);
+                    let (text, limited) = Excerpt::request(prompt);
+                    let turn = Turn {
+                        at: time,
+                        source: source.into(),
+                        request: Some(text.clone()),
+                        reply: None,
+                        end: Phase::Pending,
+                        shortened: limited || omitted || prompt.is_empty(),
+                    };
                     let note = Note {
                         source: Some(source.into()),
                         requested_by: Some(source.into()),
@@ -256,6 +264,7 @@ fn capture(
                         limited: limited || attach || prompt.is_empty(),
                         head,
                         generation: Some(nonce()?),
+                        log: vec![turn],
                         ..Note::default()
                     };
                     submit(&tx, p, &mut s, note, time)?;
@@ -287,6 +296,7 @@ fn capture(
             if id.is_some() && s.native_id.is_some() && id != s.native_id {
                 return Ok(None);
             }
+            let repeat = !s.awaiting;
             s.awaiting = false;
             s.offer = None;
             if let Some(link) = &s.link
@@ -300,21 +310,24 @@ fn capture(
                     .filter(|s| !s.is_empty());
                 // Never attribute the previous agent's reply to an interrupted receiver.
                 n.answer = None;
+                let mut shortened = false;
                 if s.ambiguous || s.native_id.is_some() != id.is_some() {
                     n.phase = Phase::Uncertain;
                 } else if name != "Stop" || answer.is_none() {
                     n.phase = Phase::Interrupted;
                 } else if let Some(answer) = answer {
-                    let (text, limited) = Excerpt::new(answer);
+                    let (text, limited) = Excerpt::reply(answer);
                     n.phase = Phase::Answered;
                     n.answer = Some(text);
-                    n.partial |= limited || data["truncated"] == true;
+                    shortened = limited || data["truncated"] == true;
+                    n.partial |= shortened;
                     n.head = head;
                 }
                 if n.phase != Phase::Answered {
                     // An eventual reply must not revive the interrupted step.
                     n.covered_revision = None;
                 }
+                n.finish(time, source, repeat, shortened);
                 n.source = Some(source.into());
                 n.save(&tx, p, &handle, time)?;
                 s.bind(&handle, &n);
@@ -347,6 +360,9 @@ fn submit(
         if link.version == previous.version {
             handle.clone_from(&link.handle);
             fresh.conflict = previous.conflict;
+            previous.log.append(&mut fresh.log);
+            fresh.log = previous.log;
+            fresh.dropped = previous.dropped;
             let depends_on_prior = fresh.request.as_deref().is_some_and(|r| {
                 let reply = r.trim_end_matches(['.', '!']).to_ascii_lowercase();
                 DEPENDENT_REPLIES.contains(&reply.as_str())
@@ -402,18 +418,9 @@ fn request(prompt: &str) -> Option<Option<&str>> {
 }
 
 fn hint(store: &Store, reference: &str) -> Result<Option<String>> {
-    let mut parts = vec!["brain"];
-    if let Some(db) = &store.explicit {
-        let Some(path) = db.to_str() else {
-            return Ok(None);
-        };
-        if path.contains(char::is_control) || path.contains(char::from(96)) {
-            return Ok(None);
-        }
-        parts.extend(["--db", path]);
-    }
-    parts.extend(["resume", "--open", reference, "--json"]);
-    let command = shell_words::join(parts);
+    let Some(command) = command(store, &["resume", "--open", reference, "--json"]) else {
+        return Ok(None);
+    };
     let prompt = format!("{HINT}\n{command}");
     Ok(HookOutput::context(&prompt)?.map(|_| prompt))
 }

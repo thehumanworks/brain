@@ -237,6 +237,64 @@ fn migrates_exact_legacy_entries_retaining_custom_db_and_unrelated_settings() {
     assert_eq!(home.json(CODEX), original);
 }
 
+/// The exact files 0.4.0 installed, which differ from the current ones.
+#[test]
+fn replaces_unedited_files_from_the_previous_release() {
+    let old = [
+        (
+            ".pi/agent/skills/brain-resume/SKILL.md",
+            include_str!("fixtures/install/brain-resume-v0.4.txt"),
+        ),
+        (
+            ".pi/agent/skills/brain-checkpoint/SKILL.md",
+            include_str!("fixtures/install/brain-checkpoint-v0.4.txt"),
+        ),
+    ];
+    let extension = |args: Value| {
+        let marker = "const BRAIN = \"brain\";\nconst ARGS = [\"_hook\", \"pi\"];";
+        let text = include_str!("fixtures/install/pi-v0.4.txt");
+        assert!(text.contains(marker));
+        text.replace(
+            marker,
+            &format!("const BRAIN = \"/old/bin/brain\";\nconst ARGS = {args};"),
+        )
+    };
+    let plain = extension(json!(["_hook", "pi"]));
+    for (pi, args) in [
+        (&plain, json!(["_hook", "pi"])),
+        (
+            &extension(json!(["--db", "/my db", "_hook", "pi"])),
+            json!(["--db", "/my db", "_hook", "pi"]),
+        ),
+    ] {
+        let home = Home::new();
+        home.write(PI, pi);
+        for (path, text) in old {
+            home.write(path, text);
+        }
+        assert!(
+            home.fails(&["install", "--check", "--pi"])
+                .contains("out of date")
+        );
+        home.run(&["install", "--pi"]);
+        let now = home.read(PI);
+        assert!(now.contains(&format!("const ARGS = {args};")) && !now.contains("/old/bin"));
+        assert!(now.contains("slice(0, 8192)"));
+        for (path, text) in old {
+            assert_ne!(home.read(path), text);
+        }
+        home.run(&["install", "--check", "--pi"]);
+    }
+    let home = Home::new();
+    home.write(PI, &plain);
+    home.run(&["uninstall", "--pi"]);
+    assert!(!home.file(PI).exists());
+    let edited = plain + "// local edit\n";
+    home.write(PI, &edited);
+    home.fails(&["install", "--pi"]);
+    assert_eq!(home.read(PI), edited);
+}
+
 #[test]
 fn auto_detects_only_existing_directories_and_continues_after_a_bad_config() {
     let home = Home::new();

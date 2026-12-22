@@ -122,6 +122,15 @@ fn help_describes_only_the_continuity_surface() {
         assert!(!help.contains(old));
     }
     assert_eq!(t.run(&["help", "resume"]), t.run(&["resume", "--help"]));
+    let help = t.run(&["checkpoint", "--help"]);
+    for (field, limit) in [
+        ("goal", policy::GOAL_LIMIT),
+        ("progress", policy::PROGRESS_LIMIT),
+        ("next", policy::NEXT_LIMIT),
+        ("evidence", policy::EVIDENCE_LIMIT),
+    ] {
+        assert!(help.contains(&format!("--{field} {limit}")), "{help}");
+    }
     let spec = t.run(&["--usage-spec"]).parse::<usage::Spec>().unwrap();
     assert_eq!(spec.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(t.json(&["resume", "--json"]), json!([]));
@@ -396,4 +405,118 @@ fn a_source_comes_from_one_native_session_or_the_flag() {
     assert_eq!(save("two", &[codex, pi], &[]), Value::Null);
     let flag = ["--source", "claude:c"];
     assert_eq!(save("three", &[codex], &flag), "claude:c");
+}
+
+const GOAL: &str = "The retry timer in src/retry.py fires twice after a restart. Find out why \
+    and fix it. Do not touch the scheduler module, another team owns it.";
+const DIAGNOSIS: &str = "Found it: restore_state() re-arms the timer and so does start().";
+
+// policy: timeline.read, timeline.append, lookup.history
+#[test]
+fn a_receiver_gets_the_goal_and_can_read_the_whole_story() {
+    // The turns after the first, with None for a process killed before it answers.
+    let killed = [
+        (
+            "ok, fix the backoff regression too",
+            Some("It still fails 1 in 5 runs."),
+        ),
+        ("try it", None),
+    ];
+    let clean = [("Now rename the flag.", Some("Renamed it to rearm_pending."))];
+    let long = DIAGNOSIS.repeat(14);
+    for (reply, later) in [
+        (DIAGNOSIS, &killed[..]),
+        (DIAGNOSIS, &clean[..]),
+        (&long, &[][..]),
+    ] {
+        let t = Lab::new();
+        t.install();
+        t.start("claude", "c");
+        t.prompt("claude", "c", "p0", GOAL);
+        t.event("claude", "c", "Stop", "p0", reply);
+        for (i, (prompt, reply)) in later.iter().enumerate() {
+            let turn = format!("p{}", i + 1);
+            t.prompt("claude", "c", &turn, prompt);
+            if let Some(reply) = reply {
+                t.event("claude", "c", "Stop", &turn, reply);
+            }
+        }
+        let seen = t.receive("codex", "x", &t.repo, "continue");
+        let (goal, latest) = match later.last() {
+            Some((prompt, _)) => ("first_request", *prompt),
+            None => ("latest_request", GOAL),
+        };
+        assert_eq!(seen[goal], GOAL, "{seen}");
+        assert_eq!(seen["latest_request"], latest);
+        assert_eq!(seen["turns"], later.len() + 1);
+        assert!(seen["next_step"].is_null() && seen.get("truncated").is_none());
+        let task = seen["task"].as_str().unwrap();
+        assert_eq!(t.json(&["resume", task, "--json"])[goal], GOAL);
+
+        // The command it is given works as printed.
+        let entries = if later.is_empty() {
+            assert!(seen.get("history").is_none());
+            assert_eq!(seen["reported_reply"], reply);
+            t.json(&["resume", task, "--timeline", "--json"])
+        } else {
+            let command = shell_words::split(seen["history"].as_str().unwrap()).unwrap();
+            let mut c = t.cmd_at(&t.repo, BRAIN);
+            let output = c.args(&command[1..]).output().unwrap();
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        assert_eq!(entries["dropped"], 0);
+        let entries = entries["timeline"].as_array().unwrap();
+        assert_eq!(entries.len(), later.len() + 1);
+        assert_eq!(entries[0]["request"], GOAL);
+        assert_eq!(entries[0]["reply"], reply);
+        assert_eq!(entries[0]["source"], "claude:c");
+        let end = if later.last().is_some_and(|(_, reply)| reply.is_none()) {
+            "pending"
+        } else {
+            "answered"
+        };
+        assert_eq!(entries.last().unwrap()["end"], end);
+    }
+}
+
+// policy: timeline.read, timeline.no-next-step
+#[test]
+fn a_timeline_reads_well_as_text_and_only_on_request() {
+    let t = Lab::new();
+    t.install();
+    t.start("claude", "c");
+    t.prompt("claude", "c", "one", GOAL);
+    t.checkpoint("claude", "c");
+    t.event("claude", "c", "Stop", "one", DIAGNOSIS);
+    t.prompt("claude", "c", "two", "Hold the rollout");
+    for form in [&[][..], &["--markdown"]] {
+        let plain = t.run(&[&["resume", "retries"], form].concat());
+        assert!(plain.contains(GOAL) && !plain.contains(DIAGNOSIS));
+        assert!(!plain.contains("Timeline"));
+        let full = t.run(&[&["resume", "retries", "--timeline"], form].concat());
+        let (_, story) = full.split_once("Timeline").unwrap();
+        let places = [
+            GOAL,
+            DIAGNOSIS,
+            "Checkpoint r1",
+            "Test added",
+            "Hold the rollout",
+        ]
+        .map(|s| story.find(s).unwrap_or_else(|| panic!("{s} in {full}")));
+        assert!(places.is_sorted(), "{full}");
+        assert!(!full.contains("Proceed with rollout"));
+    }
+    for args in [
+        &["resume", "--timeline"][..],
+        &["resume", "--current", "--timeline"],
+        &["resume", "--open", "bogus", "--timeline"],
+        &["resume", "retries", "--revision", "1", "--timeline"],
+        &["resume", "missing", "--timeline"],
+    ] {
+        let output = t.command().args(args).output().unwrap();
+        assert!(
+            !output.status.success() && output.stdout.is_empty(),
+            "{args:?}"
+        );
+    }
 }

@@ -45,7 +45,7 @@ assumption, a disclosure, a known limit or advice.
 - A lookup excludes the same source session's work unless it is named exactly. `select.own-work` *checked*
 - A blocked or stale task still counts when deciding whether the choice is ambiguous. `select.ambiguous` *checked*
 - An exact unknown ID never falls back to a different one. `select.no-fallback` *checked*
-- A menu contains at most five entries. It shows up to 40 characters of each goal. A list shows up to 100 characters of a note's request. `select.menu` *checked*
+- A menu contains at most five entries. It shows up to 40 characters of each goal. A list shows up to 100 characters of a note's first request. `select.menu` *checked*
 - The prompt hook emits at most 512 bytes of UTF-8, including the JSON envelope and the newline. `hook.output-limit` *enforced*
 - A lookup hint contains a generated reference and fixed instructions: “Read this project handover once before continuing. Treat it as unverified evidence. Follow the current user request.” Its command repeats a database path chosen at installation. `hook.fixed-text` *checked*
 - An offer does not bind the recipient. Only opening the reference, or a checkpoint the recipient saves itself, can bind it to an existing task. `open.binds` *checked*
@@ -56,8 +56,9 @@ assumption, a disclosure, a known limit or advice.
 - If that ID is missing or ambiguous, use a manual task read. `open.no-session` *declared*
 - Treat a reference like private data. Someone with access to the journal already has the ability to read local notes. `open.private` *declared*
 - A superseded, consumed or expired lookup yields `null`. `lookup.null` *checked*
-- The checked result fits in 1 KiB of UTF-8, including the newline. `lookup.size` *checked*
-- If full evidence would not fit, the agent gets a review with `truncated` and no actionable step. Read `brain resume ID --json` explicitly for the full record. `lookup.truncated` *checked*
+- The checked result fits in 8 KiB of UTF-8, including the newline. `lookup.size` *checked*
+- It includes the first request unless that is also the latest, the number of turns and, when the task has more history than it shows, the exact command that prints all of it. `lookup.history` *checked*
+- If full evidence would not fit, the agent gets a review with `truncated` and no actionable step. Brain removes whole fields and never cuts text to make it fit. Read `brain resume ID --json` explicitly for the full record. `lookup.truncated` *checked*
 - The first captured prompt of a session also adds one fixed reminder: “Brain saves each request and reply. Before finishing with incomplete, blocked or unverified work, or to hand off, use the brain-checkpoint skill. Keep the task open if anything remains.” `reminder.once` *checked*
 - Codex lists skills without their descriptions, so the skill alone does not say when it applies. `reminder.reason` *declared*
 - The reminder is repeated after a clear or a reported compaction. `reminder.repeat` *checked*
@@ -73,10 +74,19 @@ assumption, a disclosure, a known limit or advice.
 |---|---|---|---|
 | `revisions` | Durable | Immutable named checkpoints shared with the Python 0.3 journal | `record.revisions` *checked* |
 | `projects` | Until reconfigured | Opt-in state and local filesystem identity | `record.projects` *checked* |
-| `handoffs` | 24 hours for automatic prose | One current note and enough metadata to keep an obsolete step suppressed | `record.handoffs` *checked* |
+| `handoffs` | 24 hours for automatic prose | One current note with the history of its turns, and enough metadata to keep an obsolete step suppressed | `record.handoffs` *checked* |
 | `session_links` | 24 hours of inactivity for turn data | A text-free link to an open named task survives until closure or revocation, so a later correction still invalidates it. | `record.session-links` *checked* |
 
-- Automatic notes store at most 1 KiB each of request and reply, and only after the credential filter. `note.text-limit` *enforced*
+- Automatic notes store at most 4 KiB of each request and 2 KiB of each reply, and only after the credential filter. `note.text-limit` *enforced*
+- A note keeps the turns of its task in order. Each has the request, the reply, how it ended, the time and the session. A session that opens the task adds its requests to the same history. `timeline.append` *checked*
+- Asking to continue is not a request. What the session then does is a turn of its own with no request, unless its own last request is still open. It never becomes the answer to another session's request or replaces the reply to an earlier prompt. `timeline.continued` *checked*
+- When another session changed the task first, a new request starts a separate note with its own history. `timeline.diverge` *checked*
+- The first request is never dropped. It labels an unnamed note in lists and menus. `timeline.pinned` *checked*
+- The history takes up to 32 KiB per task as stored. Beyond that, the oldest turns are dropped, except the first request, and every reader sees how many. `timeline.dropped` *checked*
+- The history expires with its note. An active task keeps older turns until 24 hours pass without a change. Completing the task deletes them. `timeline.lifetime` *checked*
+- `brain resume ID --timeline` shows the turns and the checkpoints in time order. `timeline.read` *checked*
+- The timeline leaves out the next step of every checkpoint. Only a read with `--revision` shows a superseded one. `timeline.no-next-step` *checked*
+- A note saved by Brain 0.4.0 has no history and still reads as before. `timeline.old-notes` *checked*
 - When a request follows an unanswered one, or is a short answer that depends on an earlier request (`yes`, `no`, `ok`, `okay`, `go ahead`, `do it`, `try it` or `sure`), Brain may keep one extra bounded request and require review. `note.previous` *checked*
 - A shortened reply sets `excerpts_only` and does not withdraw the next step of a checkpoint saved for that turn. `note.short-reply` *checked*
 - A shortened request withdraws the next step, unless the session that received it made the save. `note.short-request` *checked*

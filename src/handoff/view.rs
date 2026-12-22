@@ -5,7 +5,7 @@ use crate::{
     journal::{self, Checkpoint},
     policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE},
     project::Project,
-    store::digest,
+    store::{Store, digest},
 };
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -71,7 +71,11 @@ impl Candidate {
             return json!({"task":c.task,"revision":c.revision,"status":c.status,"goal":c.goal});
         }
         let note = self.note.as_ref().expect("draft");
-        let label = note.request.as_deref().unwrap_or("Unconfirmed request");
+        // A later "try it" says nothing about the task.
+        let first = note.first_request().map(|(_, r)| r);
+        let label = first
+            .or(note.request.as_ref())
+            .map_or("Unconfirmed request", |r| r);
         json!({"task":self.handle, "status":note.phase, "kind":"draft",
                "goal":label.chars().take(DRAFT_LABEL).collect::<String>(), "source":note.source})
     }
@@ -175,6 +179,17 @@ impl Candidate {
             if n.source.is_some() {
                 out["latest_source"] = json!(n.source);
             }
+            if let Some((_, first)) = n.first_request()
+                && Some(&**first) != n.request.as_deref()
+            {
+                out["first_request"] = json!(first);
+            }
+            if n.turns() > 0 {
+                out["turns"] = json!(n.turns());
+            }
+            if n.dropped > 0 {
+                out["dropped"] = json!(n.dropped);
+            }
             if n.limited || n.partial {
                 out["excerpts_only"] = json!(true);
             }
@@ -204,7 +219,29 @@ impl Candidate {
         Ok(out)
     }
 
-    fn automatic(&self, turn: &str) -> Result<Value> {
+    /// Everything Brain still has about the task, in time order. Superseded next
+    /// steps stay out of it. A reader has to pin a revision to see one.
+    pub fn timeline(&self, revisions: &[Checkpoint]) -> Vec<Value> {
+        let log = self.note.iter().flat_map(|n| &n.log).map(|t| {
+            let mut entry = json!({"type":"turn","at":t.at,"source":t.source,"request":t.request,
+                "reply":t.reply,"end":t.end,"shortened":t.shortened});
+            if t.request.is_none() {
+                // The session was only asked to continue.
+                entry.as_object_mut().unwrap().remove("request");
+            }
+            (t.at, entry)
+        });
+        let saves = revisions.iter().map(|c| {
+            let entry = json!({"type":"checkpoint","at":c.recorded_at,"revision":c.revision,
+                "status":c.status,"progress":c.progress,"evidence":c.evidence,"source":c.source});
+            (c.recorded_at, entry)
+        });
+        let mut all: Vec<_> = log.chain(saves).collect();
+        all.sort_by_key(|(at, _)| *at);
+        all.into_iter().map(|(_, entry)| entry).collect()
+    }
+
+    fn automatic(&self, store: &Store, turn: &str) -> Result<Value> {
         let mut out = self.detail(false)?;
         out["turn"] = json!(turn);
         // No raw file lists, opaque session IDs or historical commands are needed
@@ -222,7 +259,10 @@ impl Candidate {
         if let Some(source) = self.note.as_ref().and_then(|n| n.source.as_ref()) {
             out["source"] = json!(source.split(':').next());
         }
-        compact(out)
+        let history = command(store, &["resume", &self.handle, "--timeline", "--json"]);
+        let earlier = self.note.as_ref().is_some_and(|n| n.turns() > 1)
+            || self.saved.as_ref().is_some_and(|c| c.revision > 1);
+        compact(out, earlier, history)
     }
 }
 
@@ -271,9 +311,9 @@ pub(super) fn stamp(entries: &[Candidate]) -> Result<String> {
     Ok(digest(&serde_json::to_string(&versions)?))
 }
 
-pub(super) fn response(entries: &[Candidate], token: &str) -> Result<Value> {
+pub(super) fn response(store: &Store, entries: &[Candidate], token: &str) -> Result<Value> {
     if let [one] = entries {
-        return one.automatic(token);
+        return one.automatic(store, token);
     }
     ensure!(!entries.is_empty(), "empty selection");
     let mut menu = json!({"kind":"choose","count":entries.len(),"options":[]});
@@ -298,9 +338,30 @@ fn fits(v: &Value) -> Result<bool> {
     Ok(serde_json::to_vec(v)?.len() < LOOKUP_LIMIT)
 }
 
-fn compact(mut out: Value) -> Result<Value> {
+/// A command for the reader to run, unless the database path cannot be shown safely.
+pub(super) fn command(store: &Store, args: &[&str]) -> Option<String> {
+    let mut parts = vec!["brain"];
+    if let Some(db) = &store.explicit {
+        let path = db.to_str()?;
+        if path.contains(char::is_control) || path.contains(char::from(96)) {
+            return None;
+        }
+        parts.extend(["--db", path]);
+    }
+    parts.extend(args);
+    Some(shell_words::join(parts))
+}
+
+/// Names the command for the full history whenever the record leaves some out.
+pub(super) fn compact(mut out: Value, earlier: bool, history: Option<String>) -> Result<Value> {
+    if earlier && let Some(command) = &history {
+        out["history"] = json!(command);
+    }
     if fits(&out)? {
         return Ok(out);
+    }
+    if let Some(command) = history {
+        out["history"] = json!(command);
     }
     // Never cut in the middle of an instruction or silently drop a warning.
     // Suppress actions and send the user to the explicit read for full text.
@@ -311,13 +372,14 @@ fn compact(mut out: Value) -> Result<Value> {
         out["reason"] = json!("open_full_record");
     }
     for field in [
-        "changed_files",
         "reported_reply",
+        "previous_request",
+        "first_request",
+        "changed_files",
         "evidence",
         "unblock_condition",
         "progress",
         "goal",
-        "previous_request",
         "latest_request",
     ] {
         out.as_object_mut().unwrap().remove(field);

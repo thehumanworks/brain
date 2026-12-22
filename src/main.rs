@@ -134,6 +134,7 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
     let current = args.has("current");
     let md = args.has("markdown");
     let json = args.has("json");
+    let timeline = args.has("timeline");
     ensure!(!md || !json, "choose either --json or --markdown");
     ensure!(
         revision.is_none() || task.is_some(),
@@ -142,6 +143,10 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
     ensure!(
         usize::from(task.is_some()) + usize::from(open.is_some()) + usize::from(current) <= 1,
         "choose a task, --current or --open"
+    );
+    ensure!(
+        !timeline || (task.is_some() && revision.is_none()),
+        "--timeline needs a task and no --revision"
     );
     if store.paused(p) {
         eprintln!(
@@ -160,7 +165,11 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
         let id = source().context("cannot identify one active harness session")?;
         handoff::current(store, p, &id)?
     } else if let Some(id) = task {
-        Some(handoff::read(store, p, id, revision)?)
+        Some(if timeline {
+            handoff::timeline(store, p, id)?
+        } else {
+            handoff::read(store, p, id, revision)?
+        })
     } else {
         ensure!(!md, "choose a task to export");
         let rows = handoff::list(store, p)?;
@@ -235,6 +244,9 @@ fn show(v: &Value, md: bool) {
         ("reason", "Review"),
         ("latest_request", "Latest request"),
         ("previous_request", "Previous request"),
+        ("first_request", "First request"),
+        ("turns", "Captured turns"),
+        ("dropped", "Dropped turns"),
         ("status", "Status"),
         ("goal", "Goal"),
         ("progress", "Saved progress"),
@@ -259,6 +271,7 @@ fn show(v: &Value, md: bool) {
                 .collect::<Vec<_>>()
                 .join(", "),
             Value::Bool(b) => b.to_string(),
+            Value::Number(n) if n.as_i64() != Some(0) => n.to_string(),
             _ => continue,
         };
         let val = if key == "reason" {
@@ -272,9 +285,59 @@ fn show(v: &Value, md: bool) {
             println!("  {field:<19} {val}");
         }
     }
-    if !md && let Some(token) = v["turn"].as_str() {
-        println!("  {:<19} {token}", "Turn");
+    for (key, field) in [("history", "Full history"), ("turn", "Turn")] {
+        if !md && let Some(text) = v[key].as_str() {
+            println!("  {field:<19} {text}");
+        }
     }
+    if let Some(entries) = v["timeline"].as_array() {
+        println!("{}", if md { "## Timeline\n" } else { "\nTimeline\n" });
+        for entry in entries {
+            moment(entry, md);
+        }
+        if entries.is_empty() {
+            println!("No turns or checkpoints on record.");
+        }
+    }
+}
+
+/// One turn or checkpoint of a timeline.
+fn moment(v: &Value, md: bool) {
+    let text = |key: &str| v[key].as_str().map(|s| s.replace(char::is_control, " "));
+    let kind = match (v["revision"].as_i64(), v.get("request")) {
+        (Some(n), _) => format!("Checkpoint r{n}"),
+        (None, Some(_)) => "Request".into(),
+        (None, None) => "Continued without a new request".into(),
+    };
+    let mut title = vec![utc(v["at"].as_i64().unwrap_or(0)), kind];
+    title.extend(["status", "end", "source"].into_iter().filter_map(text));
+    if v["shortened"] == true {
+        title.push("shortened".into());
+    }
+    let title = title.join(" · ");
+    println!("{}", if md { format!("### {title}\n") } else { title });
+    for key in ["request", "reply", "progress", "evidence"] {
+        if let Some(value) = text(key) {
+            println!("{}{key:<9} {value}", if md { "    " } else { "  " });
+        }
+    }
+    println!();
+}
+
+/// Days to a calendar date, after Howard Hinnant's civil_from_days.
+fn utc(ms: i64) -> String {
+    let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let (hour, minute, second) = (secs / 3600, secs / 60 % 60, secs % 60);
+    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 fn explain(reason: &str) -> &str {
@@ -298,5 +361,20 @@ fn explain(reason: &str) -> &str {
         }
         "open_full_record" => "Read the full handover by task ID.",
         _ => reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn times_read_as_calendar_dates() {
+        for (secs, text) in [
+            (0, "1970-01-01 00:00:00 UTC"),
+            (951_782_400, "2000-02-29 00:00:00 UTC"),
+            (1_735_689_599, "2024-12-31 23:59:59 UTC"),
+            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
+        ] {
+            assert_eq!(super::utc(secs * 1000), text);
+        }
     }
 }

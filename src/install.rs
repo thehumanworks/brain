@@ -3,19 +3,23 @@ mod hooks;
 mod pi;
 
 use anyhow::{Context, Result, bail, ensure};
+use blake2::{Blake2b, Digest, digest::consts::U32};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 use tempfile::NamedTempFile;
 
-const SKILLS: [(&str, &str); 2] = [
+/// Name, current text and the digest of the text that 0.4.0 installed.
+const SKILLS: [(&str, &str, &str); 2] = [
     (
         "brain-resume",
         include_str!("../skills/brain-resume/SKILL.md"),
+        "b9c2b197db91a9ebb03eb28d4074464ff47cf0df376e46e0df597e0a654d25aa",
     ),
     (
         "brain-checkpoint",
         include_str!("../skills/brain-checkpoint/SKILL.md"),
+        "5e45d348041b59eb3757fcb30b14d1e9d3643c4611a872273b27a7fb6631192a",
     ),
 ];
 
@@ -45,6 +49,11 @@ fn executable() -> Result<PathBuf> {
         return Ok(profile);
     }
     Ok(current)
+}
+
+/// Recognizes a file from an earlier release without shipping its text.
+fn fingerprint(text: &str) -> String {
+    format!("{:x}", Blake2b::<U32>::digest(text.as_bytes()))
 }
 
 fn path_text(path: &Path) -> Result<&str> {
@@ -197,7 +206,7 @@ fn plan(
     // Pi also scans ~/.agents/skills. Keep each copy scoped to its own client
     // to avoid duplicate names and let integrations be removed independently.
     let skills = dir.join("skills");
-    for (name, content) in SKILLS {
+    for (name, content, released) in SKILLS {
         let skill = skills.join(name);
         if skills.is_symlink() || skill.is_symlink() || skill.join("SKILL.md").is_symlink() {
             if action == Action::Uninstall {
@@ -207,11 +216,9 @@ fn plan(
             bail!("leaving linked skill {}", skill.display());
         }
         let mut file = FileEdit::load(skill.join("SKILL.md"))?;
-        file.managed(
-            action,
-            file.before.as_deref() == Some(content),
-            content.to_owned(),
-        )?;
+        let before = file.before.as_deref();
+        let owned = before.is_some_and(|text| text == content || fingerprint(text) == released);
+        file.managed(action, owned, content.to_owned())?;
         edits.push(file);
     }
 

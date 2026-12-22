@@ -2,7 +2,7 @@
 //! typed JSON so an event updates one complete snapshot, never half a turn.
 use super::gate::Excerpt;
 use crate::{
-    policy::{CLEANUP_BATCH, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME},
+    policy::{CLEANUP_BATCH, LOG_LIMIT, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME},
     project::Project,
     store::{digest, nonce, schema_version},
 };
@@ -20,6 +20,20 @@ pub(super) enum Phase {
     Answered,
     Interrupted,
     Uncertain,
+}
+
+/// One request and how it ended. History only, nothing here permits an action.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Turn {
+    pub at: i64,
+    /// The session that received the request, or that carried on without one.
+    pub source: String,
+    /// None when a session was only asked to continue.
+    pub request: Option<Excerpt>,
+    pub reply: Option<Excerpt>,
+    pub end: Phase,
+    /// Some of this turn's text was shortened or omitted.
+    pub shortened: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -45,6 +59,12 @@ pub(super) struct Note {
     pub conflict: bool,
     pub head: Option<String>,
     pub updated: i64,
+    /// The turns of the task, oldest first. A 0.4.0 note has none.
+    #[serde(default)]
+    pub log: Vec<Turn>,
+    /// Older turns removed to stay within the limit.
+    #[serde(default)]
+    pub dropped: usize,
 }
 
 impl Note {
@@ -52,9 +72,64 @@ impl Note {
         self.request = None;
         self.previous_request = None;
         self.answer = None;
+        self.log.clear();
+        self.dropped = 0;
+    }
+
+    /// Record how a turn ended. A reply answers the last request only if the same
+    /// session received that request and it is still open, or if `repeat` says
+    /// that it replaces its own earlier reply. Anything else is a session that
+    /// carried on, and must not look like the answer to someone else's turn.
+    pub fn finish(&mut self, now: i64, source: &str, repeat: bool, shortened: bool) {
+        let (reply, end) = (self.answer.clone(), self.phase);
+        if let Some(turn) = self.log.last_mut()
+            && turn.source == source
+            && (repeat || turn.end == Phase::Pending)
+        {
+            turn.reply = reply;
+            turn.end = end;
+            turn.shortened |= shortened;
+        } else {
+            self.log.push(Turn {
+                at: now,
+                source: source.into(),
+                request: None,
+                reply,
+                end,
+                shortened,
+            });
+        }
+    }
+
+    /// The first request states the goal, so keep it and drop the oldest others.
+    /// The stored size counts, or many one-word turns would escape the limit.
+    fn trim(&mut self) -> Result<()> {
+        let mut sizes = Vec::new();
+        for turn in &self.log {
+            // Each entry comes with a comma or a bracket.
+            sizes.push(serde_json::to_string(turn)?.len() + 1);
+        }
+        while sizes.iter().sum::<usize>() >= LOG_LIMIT && sizes.len() > 2 {
+            let oldest = usize::from(self.first_request().is_some_and(|(i, _)| i == 0));
+            sizes.remove(oldest);
+            self.log.remove(oldest);
+            self.dropped += 1;
+        }
+        Ok(())
+    }
+
+    /// The goal as the user stated it, with its position in the log.
+    pub fn first_request(&self) -> Option<(usize, &Excerpt)> {
+        let mut requests = self.log.iter().map(|t| t.request.as_ref()).enumerate();
+        requests.find_map(|(i, r)| Some((i, r?)))
+    }
+
+    pub fn turns(&self) -> usize {
+        self.log.len() + self.dropped
     }
 
     pub fn save(&mut self, tx: &Transaction, p: &Project, handle: &str, now: i64) -> Result<()> {
+        self.trim()?;
         self.version = nonce()?;
         self.updated = now;
         tx.execute("INSERT INTO handoffs(project,handle,updated,data) VALUES (?1,?2,?3,?4)

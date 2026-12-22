@@ -15,6 +15,7 @@ cmd "resume" help="List open work or check one handover in this checkout" {
     arg "[task]" help="Exact task ID or automatic note ID"
     flag "--open <reference>" help="Recheck and consume a reference offered by a hook"
     flag "--revision <number>" help="Inspect a specific historical checkpoint"
+    flag "--timeline" help="Add every kept turn and checkpoint of the task, in time order"
     flag "--current" help="Show this agent’s bound task and turn token"
     flag "--markdown" help="Export one handover as portable Markdown"
 }
