@@ -55,7 +55,8 @@ task journal.
 | Interrupt a turn or change your mind | Preserves the latest captured request. Withholds a superseded next step. |
 
 The agent still needs to open the lookup. The hook itself sends a fixed hint
-with a generated reference. No saved conversation is inserted as an instruction.
+with a generated reference, and once per session a reminder to checkpoint
+unfinished work. No saved conversation is inserted as an instruction.
 If a lookup is missed, inspect `brain resume` directly.
 
 ## Four commands
@@ -63,7 +64,7 @@ If a lookup is missed, inspect `brain resume` directly.
 | Command | Purpose |
 | --- | --- |
 | `brain` or `brain resume` | List the project's open tasks and recent recovery notes. |
-| `brain checkpoint ID` | Save a milestone, blocker or verified completion. |
+| `brain checkpoint ID` | Save a milestone, blocker or verified completion. A completed task leaves the list. |
 | `brain install` | Set up detected clients. Use `--here` for project enrollment. |
 | `brain uninstall` | Remove owned integrations. Use `--here` to disable a project's capture. |
 

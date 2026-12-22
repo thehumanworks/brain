@@ -8,10 +8,9 @@ fn transfer(from: &str, to: &str) {
     let t = Lab::new();
     t.install();
     t.start(from, "out");
-    assert!(
-        t.prompt(from, "out", "one", "Check the fallback")
-            .is_empty()
-    );
+    let reminder = t.context(from, "out", "one", "Check the fallback");
+    assert!(reminder.contains("use the brain-checkpoint skill."));
+    assert!(!reminder.contains("fallback") && !reminder.contains("--open"));
     t.checkpoint(from, "out");
     assert_eq!(
         t.event(from, "out", "Stop", "one", "Ready for verification")
@@ -60,16 +59,9 @@ fn transfer(from: &str, to: &str) {
         &other,
         json!({"source":"startup"}),
     );
-    assert!(
-        t.hook(
-            to,
-            "foreign",
-            "UserPromptSubmit",
-            &other,
-            json!({"prompt":"Resume task retries"})
-        )
-        .is_empty()
-    );
+    let foreign = json!({"prompt":"Resume task retries"});
+    let hint = t.hook(to, "foreign", "UserPromptSubmit", &other, foreign);
+    assert!(hint.contains("brain-checkpoint") && !hint.contains("--open"));
 
     // 4. The previous process dies after a correction. No Stop, no transcript.
     let correction = "Stop rollout. Reproduce the timeout first.";
@@ -256,4 +248,42 @@ fn inactive_synthetic_and_subagent_events_stay_out() {
         .is_empty()
     );
     assert_eq!(t.json(&["resume", "--json"]), json!([]));
+}
+
+#[test]
+fn a_completed_task_is_named_when_the_list_leaves_it_out() {
+    let t = Lab::new();
+    let run = |args: &[&str]| {
+        let output = t.command().args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let review = [
+        "checkpoint",
+        "review",
+        "--goal",
+        "Review the config",
+        "--progress",
+        "macOS builds, Linux is unverified",
+    ];
+    let open = [&review[..], &["--next", "Build on Linux"]].concat();
+    assert_eq!(run(&open).1, "");
+    assert_eq!(run(&["resume"]).1, "");
+    let close = ["--status", "done", "--evidence", "Built", "--expect", "1"];
+    let (saved, notice) = run(&[&review[..], &close].concat());
+    assert_eq!(saved, "review r2 · done\n");
+    assert!(notice.contains("closed") && notice.contains("new ID"));
+    // JSON output keeps its shape. The notice goes to stderr.
+    for (args, list) in [
+        (&["resume"][..], "No open handovers in this project.\n"),
+        (&["resume", "--json"], "[]\n"),
+    ] {
+        let (stdout, stderr) = run(args);
+        assert_eq!(stdout, list);
+        assert!(stderr.contains("not listed: review."), "{stderr}");
+    }
+    assert!(run(&["resume", "review"]).0.contains("Linux is unverified"));
 }

@@ -33,7 +33,12 @@ impl Fixture {
         }
     }
 
+    /// The lookup offered for an event. The one-time reminder has its own test.
     fn event(&self, id: &str, name: &str, turn: u8, text: &str) -> Option<String> {
+        self.output(id, name, turn, text)
+            .filter(|s| s.contains(" --open "))
+    }
+    fn output(&self, id: &str, name: &str, turn: u8, text: &str) -> Option<String> {
         let e = json!({"hook_event_name":name,"cwd":self.p.cwd,"session_id":id,"source":"startup",
             "turn_id":format!("t{turn}"),"prompt":text,"last_assistant_message":text});
         hook(&self.store, "codex", e.to_string().as_bytes())
@@ -757,5 +762,71 @@ fn changing_directory_keeps_a_session_in_the_project_it_started_in() -> Result<(
     // Without enrollment there is nothing to protect. Use the current directory.
     f.store.enroll(&f.p, false)?;
     assert_eq!(project(&submodule), (submodule.clone(), submodule.clone()));
+    Ok(())
+}
+
+#[test]
+fn each_session_is_reminded_once_to_checkpoint_unfinished_work() -> Result<()> {
+    let context = |output: Option<String>| {
+        let v: Value = serde_json::from_str(&output?).unwrap();
+        let text = v["hookSpecificOutput"]["additionalContext"].as_str();
+        Some(text.unwrap().to_string())
+    };
+    let f = Fixture::new(true);
+    let prompt = |turn, text| context(f.output("s", "UserPromptSubmit", turn, text));
+    let submit = |turn: u8, extra: Value| {
+        let mut e = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"s",
+            "turn_id":format!("t{turn}"),"prompt":"Fix it"});
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        context(hook(&f.store, "codex", e.to_string().as_bytes()))
+    };
+    let start = |source| {
+        let e = json!({"hook_event_name":"SessionStart","cwd":f.p.cwd,"session_id":"s","source":source});
+        assert!(hook(&f.store, "codex", e.to_string().as_bytes()).is_none());
+    };
+    let reminder = Some(events::REMINDER.to_string());
+    // Pi discards what the hook prints for these prompts.
+    assert_eq!(submit(1, json!({"truncated":true})), None);
+    assert_eq!(submit(2, json!({"attachments":[true]})), None);
+    assert_eq!(prompt(3, "Review the patch"), reminder);
+    assert_eq!(prompt(4, "Now the tests"), None);
+    start("resume");
+    assert_eq!(prompt(5, "Now the docs"), None);
+    for (turn, source) in [(6, "compact"), (8, "clear")] {
+        start(source);
+        assert_eq!(prompt(turn, "Carry on with the docs"), reminder, "{source}");
+        assert_eq!(prompt(turn + 1, "Then stop"), None);
+    }
+    // A session recorded by the previous version has no such field.
+    let changed = Connection::open(&f.store.path)?.execute(
+        "UPDATE session_links SET data=json_remove(data,'$.reminded')",
+        [],
+    )?;
+    assert_eq!(changed, 1);
+    assert_eq!(prompt(10, "Check the build"), reminder);
+    f.store.enroll(&f.p, false)?;
+    start("clear");
+    assert_eq!(prompt(11, "Check it again"), None);
+    Ok(())
+}
+
+#[test]
+fn a_lookup_takes_precedence_over_the_reminder() -> Result<()> {
+    // The lookup repeats a database path given to `brain install --db`.
+    for (db, both) in [(None, true), (Some("/d".repeat(50)), false)] {
+        let mut f = Fixture::new(true);
+        f.store.explicit = db.map(Into::into);
+        f.first();
+        f.event("reader", "SessionStart", 0, "");
+        let offer = f
+            .output("reader", "UserPromptSubmit", 1, "continue")
+            .unwrap();
+        assert!(offer.contains(" --open ") && offer.len() < 512);
+        assert_eq!(offer.contains(events::REMINDER), both);
+        let next = f.output("reader", "UserPromptSubmit", 2, "Now fix it");
+        assert_eq!(next.is_some(), !both);
+    }
     Ok(())
 }

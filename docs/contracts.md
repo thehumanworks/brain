@@ -14,7 +14,7 @@ Claude Code sessions stay with the enrolled project they started in after a `cd`
 | [Pi](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) | `session_start`, interactive `input`, `before_agent_start` | Correlate user and assistant messages through `message_end`. Publish at `agent_settled` after retries. |
 
 Delivery is local. A fresh startup arms one implicit lookup. An unrelated first
-prompt consumes that opportunity without adding context. Native resume, clear,
+prompt consumes that opportunity without adding saved context. Native resume, clear,
 fork and compaction do not trigger an implicit lookup. A later explicit
 `Resume task ID` is a deliberate choice.
 
@@ -47,6 +47,14 @@ fork and compaction do not trigger an implicit lookup. A later explicit
    fits in 1,024 UTF-8 bytes including the newline. If full evidence would not
    fit, the agent gets a review with `truncated` and no actionable step. Read
    `brain resume ID --json` explicitly for the full record.
+
+The first captured prompt of a session also adds one fixed sentence asking the
+agent to use the `brain-checkpoint` skill before it leaves unfinished, blocked or
+unverified work, and to keep the task open if anything remains. Codex lists skills without their descriptions, so the skill alone
+does not say when it applies. The sentence is repeated after a clear or a reported
+compaction. It shares the 512-byte limit. If a lookup leaves no room, or the prompt
+is long or has attachments, it waits for a later prompt. It is a request to the
+agent and nothing enforces it.
 
 There is no automatic execution of an old command. A user's current instruction
 takes precedence. A report that a check passed is a claim to verify.
@@ -101,7 +109,8 @@ SQLite is local plaintext. The journal is private by default on Unix.
   request. An unlinked completion cannot discard an unresolved correction.
 - An active or blocked task needs a next step or unblock condition. Completion
   needs evidence and no next step. Only an explicit save can mark work done.
-  Completion is terminal. A revision check protects a record, never the files.
+  Completion is terminal and takes the task off the list. `brain resume` names
+  tasks completed in the last week on stderr, and `brain resume ID` still reads them. A revision check protects a record, never the files.
 - A checkpoint takes up to eight checkout-local file names, each at most 4 MiB.
   Omitting `--file` on an update inherits the previous set. Supplying it replaces
   the set. Missing files are valid observations. Symlinks, nested repositories,

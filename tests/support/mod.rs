@@ -143,6 +143,13 @@ impl Lab {
         self.event(agent, id, "UserPromptSubmit", turn, prompt)
     }
 
+    /// What the client adds to the conversation for the first prompt of a session.
+    pub fn context(&self, agent: &str, id: &str, turn: &str, prompt: &str) -> String {
+        let output: Value = serde_json::from_str(&self.prompt(agent, id, turn, prompt)).unwrap();
+        let text = output["hookSpecificOutput"]["additionalContext"].as_str();
+        text.unwrap().into()
+    }
+
     pub fn receive(&self, agent: &str, id: &str, cwd: &Path, prompt: &str) -> Value {
         let args = self.offer(agent, id, cwd, prompt);
         self.open(agent, id, cwd, &args)
