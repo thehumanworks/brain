@@ -55,7 +55,8 @@ task journal.
 | Interrupt a turn or change your mind | Preserves the latest captured request. Withholds a superseded next step. |
 
 The agent still needs to open the lookup. The hook itself sends a fixed hint
-with a generated reference. No saved conversation is inserted as an instruction.
+with a generated reference, and once per session a reminder to checkpoint
+unfinished work. No saved conversation is inserted as an instruction.
 If a lookup is missed, inspect `brain resume` directly.
 
 ## Four commands

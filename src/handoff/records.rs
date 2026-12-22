@@ -213,6 +213,8 @@ pub(super) struct Offer {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct Session {
     pub armed: bool,
+    #[serde(default)]
+    pub reminded: bool,
     pub link: Option<Binding>,
     pub offer: Option<Offer>,
     pub turn: Option<String>,

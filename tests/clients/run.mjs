@@ -27,6 +27,7 @@ const answer = 'Reproduced the timeout on fixture seven.'
 const correction = 'Stop rollout. Reproduce the timeout first.'
 const confirmed = 'Read the fixture handover.'
 const batch = 'Inspect fixture eight in batch mode.'
+const reminder = 'use the brain-checkpoint skill.'
 const testedBatch = new Set()
 
 async function pair(from, to, crash = false) {
@@ -64,8 +65,13 @@ async function pair(from, to, crash = false) {
       const input = JSON.stringify(body.messages ?? body.input)
       if (agent === from) {
         assert(!input.includes('resume --open h.'))
-        if (input.includes(batch)) return stream(res, agent, body.model, 'Fixture eight inspected.')
+        const reminders = input.split(reminder).length - 1
+        if (input.includes(batch)) {
+          assert.equal(reminders, 0, 'batch sessions are not captured')
+          return stream(res, agent, body.model, 'Fixture eight inspected.')
+        }
         assert(input.includes(request))
+        assert.equal(reminders, 1, 'expected one checkpoint reminder per session')
         if (crash && input.includes(correction)) {
           // Hold the second request in flight until the source is killed.
           awaitingCorrection = true

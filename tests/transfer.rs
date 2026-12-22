@@ -8,10 +8,9 @@ fn transfer(from: &str, to: &str) {
     let t = Lab::new();
     t.install();
     t.start(from, "out");
-    assert!(
-        t.prompt(from, "out", "one", "Check the fallback")
-            .is_empty()
-    );
+    let reminder = t.context(from, "out", "one", "Check the fallback");
+    assert!(reminder.ends_with("use the brain-checkpoint skill."));
+    assert!(!reminder.contains("fallback") && !reminder.contains("--open"));
     t.checkpoint(from, "out");
     assert_eq!(
         t.event(from, "out", "Stop", "one", "Ready for verification")
@@ -60,16 +59,9 @@ fn transfer(from: &str, to: &str) {
         &other,
         json!({"source":"startup"}),
     );
-    assert!(
-        t.hook(
-            to,
-            "foreign",
-            "UserPromptSubmit",
-            &other,
-            json!({"prompt":"Resume task retries"})
-        )
-        .is_empty()
-    );
+    let foreign = json!({"prompt":"Resume task retries"});
+    let hint = t.hook(to, "foreign", "UserPromptSubmit", &other, foreign);
+    assert!(hint.contains("brain-checkpoint") && !hint.contains("--open"));
 
     // 4. The previous process dies after a correction. No Stop, no transcript.
     let correction = "Stop rollout. Reproduce the timeout first.";
