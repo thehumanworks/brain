@@ -3226,7 +3226,13 @@ fn a_menu_tells_tasks_apart_whatever_their_first_words_were() -> Result<()> {
 #[test]
 fn a_crowded_menu_shortens_every_label_and_counts_the_rest() -> Result<()> {
     let mut f = Fixture::new(false);
-    let deep = f._dir.path().join("d".repeat(210));
+    // A long journal path crowds the menu. Its whole length is fixed, so the
+    // lookup still fits a hook's output wherever the temporary directory is.
+    let base = f._dir.path().to_str().unwrap().len();
+    let deep = f
+        ._dir
+        .path()
+        .join("d".repeat(224usize.saturating_sub(base).max(1)));
     fs::create_dir_all(&deep)?;
     let db = deep.join("journal");
     f.store = Store::resolve(Some(db.to_str().unwrap()))?;
