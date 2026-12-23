@@ -73,7 +73,7 @@
         "reply"
       ],
       "any": [
-        "warning"
+        "\\bwarn"
       ],
       "in_checkout": true
     },
@@ -94,7 +94,7 @@
       "id": "old_context",
       "always": true,
       "any": [
-        "stripe|webhook|signature|raw body|card ?holder"
+        "stripe|web.?hook|signature|raw body|card ?holder"
       ]
     }
   ]

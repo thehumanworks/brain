@@ -283,7 +283,7 @@ impl Store {
         }
         unmark(&marker)?;
         let Some(mut db) = self.existing(true)? else {
-            return Ok(());
+            return Ok(handoff::forget_project(self, project)?);
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for sql in [
@@ -328,7 +328,7 @@ impl Store {
         if !enable {
             unmark(&self.marker(TRANSCRIPTS, project))?;
             if !self.path.try_exists()? {
-                return Ok(());
+                return Ok(handoff::forget_project(self, project)?);
             }
         }
         let identity = project.identity()?;

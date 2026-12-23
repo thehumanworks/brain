@@ -31,7 +31,7 @@ cmd "checkpoint" help="Save progress with an expected revision and optional file
         choices "active" "blocked" "done"
     }
     flag "--evidence <text>" help="Reported check and result, required for done"
-    flag "--file <path>" var=#true help="Track a checkout file for drift, repeat up to eight times (default: the files this session edited)"
+    flag "--file <path>" var=#true help="Track a checkout file for drift, repeat up to eight times (default: the files named before). Without any, the next step is handed over for review only"
     flag "--source <agent:session>" help="Identify the originating session"
     flag "--turn <token>" help="Bind this save to a turn from resume --current or --open"
 }

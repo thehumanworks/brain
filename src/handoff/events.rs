@@ -167,6 +167,9 @@ fn capture(
         return Ok(None);
     }
     let time = now();
+    // First, or a prompt on an expired note would renew it before anyone sees
+    // that the tool calls of its previous life have to go.
+    let gone = records::cleanup(&tx, time)?;
     let previous = Session::get(&tx, p, source, time)?;
     let known = previous.is_some();
     let mut s = previous.unwrap_or_default();
@@ -335,6 +338,7 @@ fn capture(
                 }
                 n.finish(time, source, repeat, shortened);
                 n.source = Some(source.into());
+                n.sessions.insert(source.into());
                 n.save(&tx, p, &handle, time)?;
                 s.bind(&handle, &n);
             }
@@ -347,9 +351,10 @@ fn capture(
         .transpose()?
         .flatten();
     // Ask again under the lock, after which turning it off erases every path.
-    s.transcript = transcript.filter(|_| store.transcripts(p));
+    // A session that is done with its task has nothing to put a path on.
+    let working = s.link.is_some() || s.offer.is_some();
+    s.transcript = transcript.filter(|_| working && store.transcripts(p));
     s.point(&tx, p, time)?;
-    let gone = records::cleanup(&tx, time)?;
     trail::tidy(store, &gone, time);
     if name == "UserPromptSubmit" {
         let note = match &s.link {
@@ -381,6 +386,7 @@ fn submit(
             fresh.log = previous.log;
             fresh.dropped = previous.dropped;
             fresh.transcripts = previous.transcripts;
+            fresh.sessions = previous.sessions;
             fresh.trail = previous.trail.take();
             fresh.traced = previous.traced.take();
             let depends_on_prior = fresh.request.as_deref().is_some_and(|r| {
@@ -405,6 +411,7 @@ fn submit(
             fresh.conflict = true;
         }
     }
+    fresh.sessions.extend(fresh.source.clone());
     fresh.partial = fresh.limited;
     fresh.save(tx, p, &handle, time)?;
     s.bind(&handle, &fresh);

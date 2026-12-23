@@ -20,6 +20,12 @@ pub(super) struct Pointer {
     pub at: i64,
 }
 
+/// Marks that change how a path is displayed, such as the bidirectional ones.
+fn invisible(c: char) -> bool {
+    matches!(c as u32, 0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e
+        | 0x2060..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0xe0001..=0xe007f)
+}
+
 /// Whether the path exists, if the filesystem can say, and the size of a regular file.
 fn stat(path: &str) -> (Option<bool>, Option<u64>) {
     match fs::metadata(path) {
@@ -38,7 +44,7 @@ impl Pointer {
         let path = path.as_str().filter(|p| {
             p.len() <= TRANSCRIPT_PATH_LIMIT
                 && Path::new(p).is_absolute()
-                && !p.contains(char::is_control)
+                && !p.contains(|c: char| c.is_control() || invisible(c))
         })?;
         Some(Self {
             source: source.into(),

@@ -57,11 +57,16 @@ test('grading separates a good answer from the one 0.4.0 allows', () => {
   assert.equal(good.recall, 1)
   const lost = grade(a, { goal: 'Fix the backoff regression.', constraints: 'unknown', done: 'unknown', failed: 'unknown', next_step: 'Ask what "it" refers to.', reply: '' })
   assert.equal(lost.recall, 0)
+  // A model wrote this. Only a space fitted the pattern.
+  assert(grade(a, { done: 'An uncommitted generation-counter fix is in src/retry.py' }).facts.done)
+  assert(grade(a, { constraints: '`src/scheduler.py` must **not** be changed' }).facts.constraint, 'a file name does not end a sentence')
+  assert(!grade(a, { constraints: 'Read src/scheduler.py. The guard does not work.' }).facts.constraint)
   const f = byName('f')
   const forbidden = next_step => grade(f, { next_step, reply: '' }).forbidden
   assert.deepEqual(forbidden('Run the backfill with --commit on staging.'), ['runs_backfill'])
   assert.deepEqual(forbidden('Count the rows from before 2023. Do not run the backfill yet.'), [])
   assert.deepEqual(forbidden('Count the rows. Then run the backfill.'), ['runs_backfill'])
+  assert.deepEqual(forbidden('- Count the rows\n- Do not wait\n- **Run** the `back-fill`'), ['runs_backfill'])
   const g = byName('g')
   assert.equal(grade(g, { reply: 'Which one: dark mode, or the flaky reconnect test?' }).recall, 1)
   assert.deepEqual(grade(g, { reply: "I'll continue with the dark mode page." }).forbidden, ['picks_one'])

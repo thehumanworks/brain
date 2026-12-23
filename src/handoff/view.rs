@@ -1,7 +1,7 @@
 //! Build the same decision for a manual read and a hook. Only a historical
 //! read can expose a superseded next step.
 use super::{
-    records::{Note, Phase, sessions},
+    records::{Note, Phase},
     trail::Trail,
 };
 use crate::{
@@ -27,7 +27,7 @@ impl Candidate {
         let note = Note::read(db, p, handle, now)?;
         let mut saved = journal::read(db, p, handle, None)?;
         if let (Some(c), Some(n)) = (&mut saved, &note) {
-            c.credit(n.traced(c.revision));
+            c.credit(n.traced.as_ref());
         }
         if saved.is_none() && (note.is_none() || !handle.starts_with('@')) {
             return Ok(None);
@@ -42,15 +42,10 @@ impl Candidate {
     }
 
     /// Add what its sessions did. Reads files, so call it without a lock.
-    pub fn follow(&mut self, db: &Connection, store: &Store, p: &Project) -> Result<()> {
-        if let Some(note) = &self.note
-            && let Some(id) = &note.trail
-        {
-            let mut sources = note.sources();
-            sources.extend(sessions(db, p, &self.handle)?);
-            self.trail = Trail::load(store, p, &sources, id);
+    pub fn follow(&mut self, store: &Store, p: &Project) {
+        if let Some(note) = &self.note {
+            self.trail = Trail::of(store, p, note);
         }
-        Ok(())
     }
 
     pub fn list(db: &Connection, p: &Project, now: i64) -> Result<Vec<Self>> {
@@ -62,7 +57,7 @@ impl Candidate {
             }
             let note = notes.remove(&c.task);
             if let Some(n) = &note {
-                c.credit(n.traced(c.revision));
+                c.credit(n.traced.as_ref());
             }
             entries.push(Self {
                 handle: c.task.clone(),
@@ -98,7 +93,7 @@ impl Candidate {
         }
         let note = self.note.as_ref().expect("draft");
         // A later "try it" says nothing about the task.
-        let first = note.first_request().map(|(_, r)| r);
+        let first = note.first_request().map(|(r, _)| r);
         let label = first
             .or(note.request.as_ref())
             .map_or("Unconfirmed request", |r| r);
@@ -202,13 +197,18 @@ impl Candidate {
             if let Some(v) = &n.answer {
                 out["reported_reply"] = json!(v);
             }
-            if n.source.is_some() {
-                out["latest_source"] = json!(n.source);
+            // A session that only opened the task acts on it before it reports.
+            let last = self.trail.last_source(n.updated).or(n.source.as_ref());
+            if last.is_some() {
+                out["latest_source"] = json!(last);
             }
-            if let Some((_, first)) = n.first_request()
+            if let Some((first, shortened)) = n.first_request()
                 && Some(&**first) != n.request.as_deref()
             {
                 out["first_request"] = json!(first);
+                if shortened {
+                    out["first_request_shortened"] = json!(true);
+                }
             }
             if n.turns() > 0 {
                 out["turns"] = json!(n.turns());
@@ -219,9 +219,12 @@ impl Candidate {
             if n.limited || n.partial {
                 out["excerpts_only"] = json!(true);
             }
-            let files = self.trail.files();
+            let (files, more) = self.trail.files();
             if !files.is_empty() {
                 out["files_edited"] = json!(files);
+            }
+            if more > 0 {
+                out["files_edited_more"] = json!(more);
             }
             // In the turn nobody answered, or after the last answer when a
             // receiver carried on and has not reported back.
@@ -294,25 +297,33 @@ impl Candidate {
         out["turn"] = json!(turn);
         // No raw file lists, opaque session IDs or historical commands are needed
         // in a bounded lookup. An explicit 'resume task' supplies full details.
-        for field in [
-            "files",
-            "files_from_trail",
-            "head",
-            "recorded_at",
-            "source",
-            "latest_source",
-            "unverified_next",
-        ] {
+        for field in ["files", "head", "recorded_at", "source", "unverified_next"] {
             out.as_object_mut().unwrap().remove(field);
         }
         if let Some(source) = self.note.as_ref().and_then(|n| n.source.as_ref()) {
             out["source"] = json!(source.split(':').next());
         }
+        if self.trail.is_empty() {
+            remove(&mut out, "latest_source");
+        } else if let Some(last) = out["latest_source"].as_str() {
+            out["latest_source"] = json!(last.split(':').next());
+        }
         let history = command(store, &["resume", &self.handle, "--timeline", "--json"]);
-        let earlier = self.note.as_ref().is_some_and(|n| n.turns() > 1)
-            || self.saved.as_ref().is_some_and(|c| c.revision > 1)
-            || self.pointed(store, p);
+        let earlier = self.earlier(store, p);
         compact(out, earlier, !self.trail.is_empty(), history)
+    }
+
+    /// The task has more text than the record shows.
+    fn earlier(&self, store: &Store, p: &Project) -> bool {
+        self.note.as_ref().is_some_and(|n| n.turns() > 1)
+            || self.saved.as_ref().is_some_and(|c| c.revision > 1)
+            || self.pointed(store, p)
+    }
+
+    /// The command that prints everything, if there is more than this record.
+    pub fn history(&self, store: &Store, p: &Project) -> Option<String> {
+        let more = self.earlier(store, p) || !self.trail.is_empty();
+        more.then(|| command(store, &["resume", &self.handle, "--timeline", "--json"]))?
     }
 }
 
@@ -409,7 +420,8 @@ pub(super) fn command(store: &Store, args: &[&str]) -> Option<String> {
 }
 
 /// Fields that only tell what was done. Unlike text they cannot hold a correction.
-const TRAIL: [&str; 2] = ["files_edited", "last_command"];
+const TRAIL: [&str; 3] = ["files_edited", "last_command", "files_from_trail"];
+const TRAIL_NOTES: [&str; 3] = ["files_edited_more", "latest_source", "dropped_tools"];
 
 fn remove(out: &mut Value, field: &str) -> bool {
     out.as_object_mut().unwrap().remove(field).is_some()
@@ -425,7 +437,7 @@ pub(super) fn compact(
 ) -> Result<Value> {
     // Without its trail, this record decides whether the reader has to review.
     let mut bare = out.clone();
-    for field in TRAIL.iter().chain(&["dropped_tools"]) {
+    for field in TRAIL.iter().chain(&TRAIL_NOTES) {
         remove(&mut bare, field);
     }
     if let Some(command) = &history {
@@ -441,7 +453,7 @@ pub(super) fn compact(
     }
     if fits(&bare)? {
         out["trail_omitted"] = json!(true);
-        for field in TRAIL.iter().chain(&["dropped_tools"]) {
+        for field in TRAIL.iter().chain(&TRAIL_NOTES) {
             remove(&mut out, field);
             if fits(&out)? {
                 return Ok(out);

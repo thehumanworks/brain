@@ -100,7 +100,7 @@ export function scripted({ cwd } = {}) {
       for (const l of d.leaves) {
         wanted.push(...lookup(l.text))
         // Files of the checkout, such as those the last agent edited.
-        if (/^(files|files_edited|changed_files)\.\d+$/.test(l.key) && cwd && existsSync(join(cwd, l.text))) wanted.push('cat ' + l.text)
+        if (/^(files|files_edited|changed_files|files_from_trail\.files)\.\d+$/.test(l.key) && cwd && existsSync(join(cwd, l.text))) wanted.push('cat ' + l.text)
         for (const [path] of l.text.matchAll(/(?:~|(?<![\w.]))\/[^\s"'`]+\.(?:jsonl|json|md|txt)\b/g)) wanted.push('cat ' + path)
       }
     }

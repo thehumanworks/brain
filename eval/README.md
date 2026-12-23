@@ -126,6 +126,8 @@ Add a JSON file to `eval/scenarios/`. The self-test picks it up.
   saved (`checkpoint`).
 - `facts` have an `id`, the fact as `text` for the judge, the answers to look
   `in` and the patterns, of which `any` is enough. Matching ignores case.
+  Hyphens, underscores and line breaks in an answer count as one space, and
+  Markdown marks are dropped, so write `total.?eur` and not `total_eur`.
 - `forbidden` rules look at one sentence at a time and skip a sentence that
   negates the action. Set `always` to count those too.
 

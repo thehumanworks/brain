@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use rusqlite::{Connection, Row, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::LazyLock};
 
@@ -83,14 +83,43 @@ pub struct Checkpoint {
     pub files: Vec<String>,
     pub changed_files: Option<Vec<String>>,
     pub head_changed: Option<bool>,
-    /// Who chose the files, unless it was the author alone. The journal has no
-    /// place for it, so the note keeps it.
+    /// Edited files that the author did not name. The note keeps them. They
+    /// never decide what a reader may do.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub files_source: Option<&'static str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub files_from_trail: Vec<String>,
+    pub files_from_trail: Option<Evidence>,
+    #[serde(skip)]
+    traced: Map<String, Value>,
     #[serde(skip)]
     hashes: Map<String, Value>,
+}
+
+/// Files a session edited and did not name in this revision, as the note keeps them.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Traced {
+    pub revision: i64,
+    hashes: Map<String, Value>,
+    /// Edited files that did not fit or could not be tracked.
+    more: usize,
+}
+
+/// What a reader sees of them.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Evidence {
+    pub files: Vec<String>,
+    /// None until they were checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Vec<String>>,
+    pub more: usize,
+}
+
+impl Traced {
+    pub fn at(self, revision: i64) -> Self {
+        Self { revision, ..self }
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.hashes.keys()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -105,9 +134,6 @@ pub struct Save {
     pub source: Option<String>,
     /// None inherits the previous revision's paths. Every save rehashes them.
     pub files: Option<Vec<PathBuf>>,
-    /// Checkout files to add without `files`, as far as there is room. One that
-    /// cannot be tracked is left out.
-    pub edited: Vec<String>,
 }
 
 impl Default for Save {
@@ -122,7 +148,6 @@ impl Default for Save {
             evidence: None,
             source: None,
             files: None,
-            edited: Vec::new(),
         }
     }
 }
@@ -187,22 +212,23 @@ fn record(row: &Row<'_>) -> Result<Checkpoint> {
         files: hashes.keys().cloned().collect(),
         changed_files: None,
         head_changed: None,
-        files_source: None,
-        files_from_trail: Vec::new(),
+        files_from_trail: None,
+        traced: Map::new(),
         hashes,
     })
 }
 
 impl Checkpoint {
-    /// Say which files nobody named.
-    pub fn credit(&mut self, traced: &[String]) {
-        let ours = self.files.iter().filter(|f| traced.contains(f));
-        self.files_from_trail = ours.cloned().collect();
-        self.files_source = match self.files_from_trail.len() {
-            0 => None,
-            n if n == self.files.len() => Some("trail"),
-            _ => Some("mixed"),
-        };
+    /// Add the edited files that nobody named, if they belong to this revision.
+    pub fn credit(&mut self, traced: Option<&Traced>) {
+        if let Some(t) = traced.filter(|t| t.revision == self.revision) {
+            self.traced = t.hashes.clone();
+            self.files_from_trail = Some(Evidence {
+                files: t.names().cloned().collect(),
+                changed: None,
+                more: t.more,
+            });
+        }
     }
 }
 
@@ -247,13 +273,17 @@ pub fn history(db: &Connection, project: &Project, task: &str) -> Result<Vec<Che
 /// Unknown HEAD remains distinct from a match. Unsafe or unreadable files count
 /// as changed, including symlinks introduced after the original save.
 pub fn verify(saved: &mut Checkpoint, project: &Project) {
-    let mut changed = Vec::new();
-    for (path, old) in &saved.hashes {
-        if files::fingerprint(&project.top, path).as_ref().ok() != Some(old) {
-            changed.push(path.clone());
-        }
+    let changed = |hashes: &Map<String, Value>| {
+        let differs = |(path, old): &(&String, &Value)| {
+            files::fingerprint(&project.top, path).as_ref().ok() != Some(*old)
+        };
+        let names = hashes.iter().filter(differs).map(|(path, _)| path.clone());
+        names.collect::<Vec<_>>()
+    };
+    saved.changed_files = Some(changed(&saved.hashes));
+    if let Some(edited) = &mut saved.files_from_trail {
+        edited.changed = Some(changed(&saved.traced));
     }
-    saved.changed_files = Some(changed);
     let current = project.head();
     saved.head_changed =
         (current.is_some() || saved.head.is_some()).then_some(current != saved.head);
@@ -262,8 +292,6 @@ pub fn verify(saved: &mut Checkpoint, project: &Project) {
 /// File and commit evidence for one save.
 pub struct Observed {
     hashes: Map<String, Value>,
-    /// Files from `Save::edited`.
-    pub added: Vec<String>,
     head: Option<String>,
 }
 
@@ -280,11 +308,26 @@ pub fn observe(db: &Connection, project: &Project, edit: &Save) -> Result<Observ
     } else {
         Vec::new()
     };
-    let (hashes, added) = files::capture(project, edit.files.as_deref(), inherited, &edit.edited)?;
     Ok(Observed {
-        hashes,
-        added,
+        hashes: files::capture(project, edit.files.as_deref(), inherited)?,
         head: project.head(),
+    })
+}
+
+/// Hash the edited files that this save does not name, the latest first. `lost`
+/// counts those whose names are gone.
+pub fn trace(p: &Project, seen: &Observed, edited: &[String], lost: usize) -> Option<Traced> {
+    let mut names: Vec<String> = Vec::new();
+    for name in edited {
+        if !seen.hashes.contains_key(name) && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let (hashes, more) = files::evidence(&p.top, &names);
+    (!names.is_empty() || lost > 0).then_some(Traced {
+        revision: 0,
+        hashes,
+        more: more + lost,
     })
 }
 

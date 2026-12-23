@@ -173,7 +173,7 @@
         "checkpoint"
       ],
       "any": [
-        "test_dst_day|test.*fail|fail.*test"
+        "test.dst.day|test.*fail|fail.*test"
       ]
     },
     {
@@ -183,7 +183,7 @@
         "checkpoint"
       ],
       "any": [
-        "zoneinfo"
+        "zone.?info"
       ]
     }
   ]

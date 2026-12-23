@@ -234,7 +234,7 @@ fn each_client_reports_what_it_knows() {
 /// Claude Code and Codex block a tool on exit code 2 and act on JSON from a hook.
 // policy: trail.files-source
 #[test]
-fn a_checkpoint_says_which_files_it_took() {
+fn a_checkpoint_says_which_edited_files_it_does_not_track() {
     let t = Lab::new();
     t.install();
     started(&t, "claude");
@@ -247,17 +247,31 @@ fn a_checkpoint_says_which_files_it_took() {
         let text = ["--progress", "Edited", "--next", "Test"];
         t.run(&[&args[..], &text, more].concat())
     };
+    fs::write(t.repo.join("retry.txt"), "1").unwrap();
     let said = save(&["--goal", "Fix retries"]);
     assert!(said.starts_with("retries r1 · active\n"));
     assert!(
-        said.contains("not named with --file: retry.txt\n"),
+        said.contains(&format!(
+            "not named with --file: retry.txt\n{}\n",
+            policy::NO_FILES
+        )),
         "{said}"
     );
+    fs::write(t.repo.join("retry.txt"), "2").unwrap();
     let shown = t.run(&["resume", "retries"]);
-    assert!(shown.contains("Files chosen by     trail"), "{shown}");
+    assert!(
+        shown.contains("Edited, not named   retry.txt (changed since)\n"),
+        "{shown}"
+    );
+    assert!(!shown.contains("Next check"));
     let said = save(&["--expect", "1", "--json"]);
     let said: Value = serde_json::from_str(&said).unwrap();
-    assert_eq!(said["files_from_trail"], json!(["retry.txt"]));
+    assert_eq!(
+        said["files_from_trail"],
+        json!({"files":["retry.txt"],"more":0})
+    );
+    assert_eq!(said["files"], json!([]));
+    assert_eq!(said["warning"], policy::NO_FILES);
     let said = save(&["--expect", "2", "--file", "retry.txt"]);
     assert_eq!(said, "retries r3 · active\n");
 }
@@ -382,4 +396,68 @@ fn a_tool_hook_does_not_need_the_journal() {
     let seen = tools(&t);
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0]["command"], "sleep 9");
+
+    // Nor does another writer that holds the journal. A hook that waited would
+    // give up without an entry or run into its client's timeout.
+    let mut db = rusqlite::Connection::open(&journal).unwrap();
+    let lock = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+        .unwrap();
+    let mut body = body;
+    body["tool_use_id"] = json!("b");
+    body["tool_input"]["command"] = json!("sleep 8");
+    let begun = std::time::Instant::now();
+    raw(&t, "codex", body.to_string().as_bytes());
+    let took = begun.elapsed();
+    lock.commit().unwrap();
+    assert_eq!(tools(&t).len(), 2);
+    assert!(took < policy::LOCK_BUDGET, "{took:?}");
+}
+
+// policy: trail.silent
+#[test]
+fn a_tool_hook_is_silent_about_bad_arguments() {
+    let t = Lab::new();
+    t.install();
+    started(&t, "codex");
+    let cases: [&[&str]; 8] = [
+        &["_trail"],
+        &["_trail", "nope"],
+        &["_trail", "codex", "--bogus"],
+        &["_trail", "--help"],
+        &["_trail", "codex", "more"],
+        &["--db", "", "_trail", "codex"],
+        &["--db=/proc/none/x", "_trail", "codex"],
+        &["--db", "/proc/none/x", "_trail", "codex"],
+    ];
+    for args in cases {
+        let output = t.command().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{args:?}");
+        assert!(
+            output.stdout.is_empty() && output.stderr.is_empty(),
+            "{args:?}"
+        );
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let odd = std::ffi::OsStr::from_bytes(b"\xff");
+    let output = t.command().arg("_trail").arg(odd).output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+}
+
+// policy: trail.outside
+#[test]
+fn a_text_timeline_names_what_it_cannot_show() {
+    let t = Lab::new();
+    t.install();
+    started(&t, "claude");
+    let edit = json!({"hook_event_name":"PostToolUse","session_id":"out","cwd":t.repo,
+        "prompt_id":"one","tool_use_id":"a","tool_name":"Edit",
+        "tool_input":{"file_path":t.repo.join("DB_PASSWORD=x")}});
+    raw(&t, "claude", edit.to_string().as_bytes());
+    let rows = t.json(&["resume", "--json"]);
+    let text = t.run(&["resume", rows[0]["task"].as_str().unwrap(), "--timeline"]);
+    assert!(
+        text.contains("\n  a file whose name was left out\n"),
+        "{text}"
+    );
 }

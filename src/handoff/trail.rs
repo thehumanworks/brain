@@ -6,13 +6,13 @@
 use super::{
     events::skip,
     gate::{Excerpt, Kept},
-    records::{Gone, Session},
+    records::{Gone, Note, Session},
 };
 use crate::{
     journal::valid_source,
     policy::{
-        CLEANUP_BATCH, MAX_FILES, NOTE_LIFETIME, TOOL_EVENT_LIMIT, TRAIL_LIMIT, TRAIL_LINE_LIMIT,
-        TURN_ID_LIMIT, tool_hooks,
+        CLEANUP_BATCH, EDITED_FILES, MAX_FILES, NOTE_LIFETIME, TOOL_EVENT_LIMIT, TRAIL_HEAD_LIMIT,
+        TRAIL_LIMIT, TRAIL_LINE_LIMIT, TURN_ID_LIMIT, tool_hooks,
     },
     project::Project,
     store::{Store, digest, now, suffix},
@@ -55,6 +55,9 @@ struct Event {
     exit: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<Excerpt>,
+    /// Files of this checkout whose names are not here.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    unnamed: usize,
     /// The checkout the files are relative to. Worktrees share a project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkout: Option<String>,
@@ -67,6 +70,70 @@ struct Event {
     omitted: bool,
 }
 
+/// One distinct file and when it was last edited.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Edit {
+    name: Excerpt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkout: Option<String>,
+    at: i64,
+}
+
+/// The files a note's sessions edited, the latest first. It outlives the entries
+/// they come from, or a long run of commands would hide what was changed.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Edits {
+    files: Vec<Edit>,
+    /// Files whose names are gone. One that is edited again counts again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    more: usize,
+}
+
+impl Edits {
+    fn add(&mut self, edit: Edit) {
+        let same = |e: &&mut Edit| e.name == edit.name && e.checkout == edit.checkout;
+        match self.files.iter_mut().find(same) {
+            Some(known) => known.at = known.at.max(edit.at),
+            None => self.files.push(edit),
+        }
+    }
+
+    /// `marks` say what was edited before the entries in `calls`.
+    fn of<'a>(note: &str, marks: impl Iterator<Item = &'a Line>, calls: &[Event]) -> Self {
+        let mut all = Self::default();
+        for event in calls.iter().rev().filter(|e| e.phase == Step::Ok) {
+            for name in event.files.iter().rev() {
+                all.add(Edit {
+                    name: name.clone(),
+                    checkout: event.checkout.clone(),
+                    at: event.at,
+                });
+            }
+        }
+        // Each file starts with what all files before it knew.
+        let known = marks.filter_map(|line| match line {
+            Line::Mark(m) => m.edited.get(note),
+            Line::Event(_) => None,
+        });
+        if let Some(known) = known.last() {
+            known.files.iter().cloned().for_each(|e| all.add(e));
+            all.more = known.more;
+        }
+        all.more += calls.iter().map(|e| e.unnamed).sum::<usize>();
+        all.files.sort_by_key(|e| std::cmp::Reverse(e.at));
+        all
+    }
+
+    fn drop_last(&mut self) {
+        self.files.pop();
+        self.more += 1;
+    }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Later events of the turn belong to this note, or to none if it is empty.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Mark {
@@ -77,6 +144,9 @@ struct Mark {
     /// Events lost before this file began, per note.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dropped: BTreeMap<String, usize>,
+    /// What those events edited, per note.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    edited: BTreeMap<String, Edits>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -228,15 +298,23 @@ fn rotate(path: &Path, file: &fs::File) -> Option<()> {
             }
         })
         .collect();
-    let notes: BTreeSet<_> = old
-        .iter()
-        .filter_map(|line| match line {
-            Line::Mark(m) if !m.note.is_empty() => Some(&m.note),
-            _ => None,
-        })
-        .collect();
+    let mut notes = BTreeSet::new();
+    for line in old.iter().chain(&new) {
+        if let Line::Mark(m) = line {
+            notes.extend(m.edited.keys().chain([&m.note]).filter(|n| !n.is_empty()));
+        }
+    }
+    let mut edited = BTreeMap::new();
     for note in notes {
-        let lost = calls(&old, note)
+        let calls = calls(&old, note);
+        let mut edits = Edits::of(note, old.iter().chain(&new), &calls);
+        while edits.files.len() > EDITED_FILES {
+            edits.drop_last();
+        }
+        if !edits.files.is_empty() || edits.more > 0 {
+            edited.insert(note.clone(), edits);
+        }
+        let lost = calls
             .iter()
             .filter(|e| e.id.as_ref().is_none_or(|id| !kept.contains(id)))
             .count();
@@ -244,16 +322,29 @@ fn rotate(path: &Path, file: &fs::File) -> Option<()> {
             *dropped.entry(note.clone()).or_insert(0) += lost;
         }
     }
-    let head = Line::Mark(Mark {
+    let mut head = Mark {
         dropped,
+        edited,
         ..head?.clone()
-    });
+    };
+    while serde_json::to_string(&head).ok()?.len() > TRAIL_HEAD_LIMIT {
+        let edits = head.edited.values_mut();
+        let oldest = edits.filter(|e| !e.files.is_empty());
+        oldest
+            .min_by_key(|e| e.files.last().map(|f| f.at))?
+            .drop_last();
+    }
     // Rename over both names. There is always a file to append to, and a hook
     // that still holds the full one writes where a reader looks.
-    let next = draft(path, &[head])?;
+    let next = draft(path, &[Line::Mark(head)])?;
     let link = suffix(path, &format!(".{}", std::process::id()));
-    fs::hard_link(path, &link).ok()?;
-    fs::rename(&link, older(path)).ok()?;
+    let linked = fs::hard_link(path, &link).and_then(|()| fs::rename(&link, older(path)));
+    // A rename does nothing if both names already lead to the same file.
+    let _ = fs::remove_file(&link);
+    if linked.is_err() {
+        // Not every filesystem has hard links.
+        fs::rename(path, older(path)).ok()?;
+    }
     next.persist(path).ok()?;
     Some(())
 }
@@ -278,9 +369,20 @@ fn full(file: &fs::File) -> bool {
         .is_ok_and(|m| m.len() >= TRAIL_LIMIT as u64 / 2)
 }
 
+/// The other files of this trail, such as the older half and what a rotation
+/// left behind.
+fn remove_rest(path: &Path, keep: &[PathBuf]) {
+    let all = path.parent().and_then(|dir| beside(dir, path).ok());
+    for file in all.into_iter().flatten() {
+        if file != path && !keep.contains(&file) {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 fn remove(path: &Path) {
     let _ = fs::remove_file(path);
-    let _ = fs::remove_file(older(path));
+    remove_rest(path, &[]);
 }
 
 /// The session's tool calls belong to this note from here on. Call it under the
@@ -302,6 +404,7 @@ pub(super) fn mark(
             at: time,
             turn,
             dropped: BTreeMap::new(),
+            edited: BTreeMap::new(),
         })
     };
     // The previous turn may have been on a task whose trail is already gone.
@@ -378,6 +481,7 @@ fn try_record(store: &Store, harness: &str, data: &Value) -> Option<()> {
         command: None,
         exit,
         files: Vec::new(),
+        unnamed: 0,
         checkout: None,
         outside: false,
         shortened: false,
@@ -385,7 +489,8 @@ fn try_record(store: &Store, harness: &str, data: &Value) -> Option<()> {
     };
     let input = &data["tool_input"];
     if shell {
-        let (text, kept) = Excerpt::command(input["command"].as_str()?)?;
+        let (text, kept) =
+            Excerpt::command(input["command"].as_str()?, data["transcript_path"].as_str())?;
         event.command = Some(text);
         event.shortened = kept == Kept::Shortened;
         event.omitted = kept == Kept::Program;
@@ -401,15 +506,17 @@ fn try_record(store: &Store, harness: &str, data: &Value) -> Option<()> {
             match inside(&p, cwd, path) {
                 Place::Inside(name) if event.files.contains(&name) => (),
                 Place::Inside(name) if event.files.len() < MAX_FILES => event.files.push(name),
-                Place::Inside(_) | Place::Unnamed => event.shortened = true,
+                Place::Inside(_) | Place::Unnamed => event.unnamed += 1,
                 Place::Outside => event.outside = true,
             }
         }
     }
+    event.shortened |= event.unnamed > 0;
     let mut line = Line::Event(event);
     while serde_json::to_string(&line).ok()?.len() > TRAIL_LINE_LIMIT {
         let Line::Event(event) = &mut line else { break };
         event.files.pop()?;
+        event.unnamed += 1;
         event.shortened = true;
     }
     write(&file, &line).ok()?;
@@ -529,11 +636,20 @@ fn inside(p: &Project, cwd: &Path, raw: &str) -> Place {
 #[derive(Default)]
 pub(super) struct Trail {
     calls: Vec<(String, Event)>,
+    edits: Edits,
     pub dropped: usize,
 }
 
 impl Trail {
-    pub fn load(store: &Store, p: &Project, sources: &BTreeSet<String>, note: &str) -> Self {
+    /// The trail of a note, from every session that was on it.
+    pub fn of(store: &Store, p: &Project, n: &Note) -> Self {
+        let Some(id) = &n.trail else {
+            return Self::default();
+        };
+        Self::load(store, p, &n.sources(), id)
+    }
+
+    fn load(store: &Store, p: &Project, sources: &BTreeSet<String>, note: &str) -> Self {
         let mut trail = Self::default();
         for source in sources {
             let (mut all, new) = both(&store.trail(p, source));
@@ -545,41 +661,48 @@ impl Trail {
             });
             trail.dropped += dropped.max().unwrap_or(&0);
             let calls = calls(&all, note);
+            let edits = Edits::of(note, all.iter(), &calls);
+            edits.files.into_iter().for_each(|e| trail.edits.add(e));
+            trail.edits.more += edits.more;
             trail
                 .calls
                 .extend(calls.into_iter().map(|e| (source.clone(), e)));
         }
         trail.calls.sort_by_key(|(_, e)| e.at);
+        let edits = &mut trail.edits.files;
+        edits.sort_by_key(|e| std::cmp::Reverse(e.at));
         trail
     }
 
     pub fn is_empty(&self) -> bool {
-        self.calls.is_empty() && self.dropped == 0
+        self.calls.is_empty() && self.dropped == 0 && self.edits.files.is_empty()
     }
 
-    /// Distinct files, last edited first.
-    pub fn files(&self) -> Vec<&str> {
-        self.edited(|_| true)
-    }
-
-    /// Only those edited in this checkout, not in another worktree.
-    pub fn files_in(&self, p: &Project) -> Vec<&str> {
-        let here = checkout(p);
-        self.edited(|e| e.checkout == here)
-    }
-
-    fn edited(&self, wanted: impl Fn(&Event) -> bool) -> Vec<&str> {
+    /// Distinct files, last edited first, and how many more there were.
+    pub fn files(&self) -> (Vec<&str>, usize) {
         let mut files: Vec<&str> = Vec::new();
-        for (_, event) in self.calls.iter().rev() {
-            if event.phase == Step::Ok && wanted(event) {
-                for name in event.files.iter().rev() {
-                    if files.len() < MAX_FILES && !files.contains(&&**name) {
-                        files.push(name);
-                    }
-                }
+        for edit in &self.edits.files {
+            if !files.contains(&&*edit.name) {
+                files.push(&edit.name);
             }
         }
-        files
+        let more = files.len().saturating_sub(MAX_FILES) + self.edits.more;
+        files.truncate(MAX_FILES);
+        (files, more)
+    }
+
+    /// All files edited in this checkout, not in another worktree. Of those
+    /// whose names are gone only the number is known.
+    pub fn files_in(&self, p: &Project) -> (Vec<String>, usize) {
+        let here = checkout(p);
+        let files = self.edits.files.iter().filter(|e| e.checkout == here);
+        (files.map(|e| e.name.to_string()).collect(), self.edits.more)
+    }
+
+    /// The session behind the latest entry since then.
+    pub fn last_source(&self, since: i64) -> Option<&String> {
+        let last = self.calls.last().filter(|(_, e)| e.at >= since);
+        last.map(|(source, _)| source)
     }
 
     /// The last shell command since then. "started" means nothing reported its end.
@@ -640,9 +763,14 @@ pub(super) fn tidy(store: &Store, gone: &[Gone], now: i64) {
 pub(super) fn forget(store: &Store, gone: &Gone) {
     for source in &gone.sources {
         let path = store.trail_of(&gone.project, source);
+        remove_rest(&path, &[older(&path)]);
         let (old, new) = both(&path);
         let all: Vec<_> = old.iter().chain(&new).cloned().collect();
-        let ours = |line: &Line| matches!(line, Line::Mark(m) if m.note == gone.note || m.dropped.contains_key(&gone.note));
+        let ours = |line: &Line| {
+            matches!(line, Line::Mark(m) if m.note == gone.note
+                || m.dropped.contains_key(&gone.note)
+                || m.edited.contains_key(&gone.note))
+        };
         if !all.iter().any(ours) {
             continue;
         }
@@ -654,6 +782,7 @@ pub(super) fn forget(store: &Store, gone: &Gone) {
             Line::Mark(m) => {
                 let mut m = m.clone();
                 m.dropped.remove(&gone.note);
+                m.edited.remove(&gone.note);
                 if m.note == gone.note {
                     m.note.clear();
                 }
@@ -665,7 +794,7 @@ pub(super) fn forget(store: &Store, gone: &Gone) {
         if !kept.iter().any(named) {
             remove(&path);
         } else if draft(&path, &kept).is_some_and(|d| d.persist(&path).is_ok()) {
-            let _ = fs::remove_file(older(&path));
+            remove_rest(&path, &[]);
         } else {
             // Better no history than one that outlives its note.
             remove(&path);
@@ -675,20 +804,32 @@ pub(super) fn forget(store: &Store, gone: &Gone) {
 
 /// Every trail of a project, deleted together with its notes.
 pub fn forget_project(store: &Store, p: &Project) -> io::Result<()> {
-    for path in beside(store, &store.trail_prefix(p.key()))? {
-        fs::remove_file(path)?;
+    let Some(dir) = store.path.parent() else {
+        return Ok(());
+    };
+    for path in beside(dir, &store.trail_prefix(p.key()))? {
+        // A rotation or another cleanup can be faster.
+        gone(fs::remove_file(path))?;
     }
     Ok(())
 }
 
+fn gone(result: io::Result<()>) -> io::Result<()> {
+    result.or_else(|e| match e.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    })
+}
+
 /// Files of the journal that start like this.
-fn beside(store: &Store, prefix: &Path) -> io::Result<Vec<PathBuf>> {
-    let (Some(dir), Some(prefix)) = (store.path.parent(), prefix.file_name()) else {
-        return Ok(Vec::new());
-    };
-    let prefix = prefix.as_encoded_bytes();
+fn beside(dir: &Path, prefix: &Path) -> io::Result<Vec<PathBuf>> {
+    let prefix = prefix.file_name().unwrap_or_default().as_encoded_bytes();
     let mut found = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    let entries = match fs::read_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+        entries => entries?,
+    };
+    for entry in entries {
         let entry = entry?;
         if entry.file_name().as_encoded_bytes().starts_with(prefix) {
             found.push(entry.path());
@@ -700,7 +841,8 @@ fn beside(store: &Store, prefix: &Path) -> io::Result<Vec<PathBuf>> {
 /// Trails of sessions that did nothing for as long as a note lives. This also
 /// finds what no note leads to any more.
 fn sweep(store: &Store, now: i64) {
-    let Ok(files) = beside(store, &suffix(&store.path, ".trail-")) else {
+    let dir = store.path.parent();
+    let Some(files) = dir.and_then(|d| beside(d, &suffix(&store.path, ".trail-")).ok()) else {
         return;
     };
     let idle = |path: &Path| {

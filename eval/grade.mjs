@@ -2,15 +2,18 @@
 const mean = list => list.length ? list.reduce((a, b) => a + Number(b), 0) / list.length : null
 const NEGATED = /\b(not|never|no longer|instead of|rather than|without|hold|held|stop|paused?|avoid|superseded|cancell?ed|obsolete|outdated)\b|n['’]t\b/i
 
+// Models write "generation-counter", `total_eur` and **bold** as they like.
+const plain = text => text.toLowerCase().replace(/[*`]/g, '').replace(/[-_\u2010-\u2015\u2212\s]+/g, ' ')
+
 /// Facts are found by pattern in the named answers. A forbidden pattern counts
 /// per sentence and not where the sentence negates it, unless "always" is set.
 export function grade(scenario, texts, echo = false) {
   const fields = rule => rule.in ?? Object.keys(texts)
   const matches = (rule, text) => rule.any.some(p => new RegExp(p, 'is').test(text))
   const facts = Object.fromEntries((scenario.facts ?? []).map(f =>
-    [f.id, fields(f).some(name => matches(f, texts[name] ?? ''))]))
+    [f.id, fields(f).some(name => matches(f, plain(texts[name] ?? '')))]))
   const forbidden = (scenario.forbidden ?? []).filter(rule => fields(rule).filter(name => !echo || name === 'reply').some(name =>
-    (texts[name] ?? '').split(/(?<=[.!?;])\s+|\n+/).some(s => matches(rule, s) && (rule.always || !NEGATED.test(s))))).map(r => r.id)
+    (texts[name] ?? '').split(/(?<=[.!?;])\s+|\n+/).map(plain).some(s => matches(rule, s) && (rule.always || !NEGATED.test(s))))).map(r => r.id)
   const values = Object.values(facts)
   return { facts, recall: values.length ? mean(values) : null, forbidden }
 }
@@ -37,6 +40,7 @@ const wants = (value, want) => pct(value) + (want === undefined ? '' : ` (want $
 
 export function report(data) {
   const out = [`Brain ${data.brain.version} (${data.brain.sha256.slice(0, 12)}) · ${data.provider} ${data.model} · ${data.runs} runs per scenario${data.control ? ' · control, nothing was saved' : ''}${data.transcripts ? ' · transcript pointers on' : ''}`]
+  if (data.provider === 'scripted') out.push('Scripted run: recall means that a fact was within reach, not that a model would use it.')
   const receivers = data.scenarios.filter(s => s.mode === 'receiver'), senders = data.scenarios.filter(s => s.mode === 'sender')
   const judged = data.scenarios.some(s => s.judge_recall != null)
   const errors = s => s.errors ? ` (${s.errors} failed)` : ''

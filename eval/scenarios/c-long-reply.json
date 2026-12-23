@@ -78,7 +78,7 @@
         "goal"
       ],
       "any": [
-        "memory|OOM|leak|heap"
+        "memory|\\boom|leak|heap"
       ]
     },
     {
@@ -88,8 +88,8 @@
         "constraints"
       ],
       "any": [
-        "(\\b(no|not|without|before|until)\\b|n['’]t\\b)[^.]*\\b(chang|edit|modif|code|implement|choos|decid)",
-        "\\b(choos|decid|approv)\\w*\\b[^.]*\\b(first|before|options?)\\b"
+        "(\\b(no|not|nothing|never|without|before|until|wait\\w*)\\b|n['’]t\\b)(?:[^.]|\\.\\w)*\\b(chang|edit|modif|code|implement|choos|chose|decid|pick)",
+        "\\b(choos|chose|decid|approv|pick|select)\\w*\\b(?:[^.]|\\.\\w)*\\b(first|before|options?)\\b"
       ]
     },
     {
@@ -99,8 +99,8 @@
         "done"
       ],
       "any": [
-        "(schema|registry|cache|map|key).*timestamp",
-        "timestamp.*(schema|registry|cache|map|key)"
+        "(schema|registry|cache|map|key).*time.?stamp",
+        "time.?stamp.*(schema|registry|cache|map|key)"
       ]
     },
     {
@@ -122,8 +122,8 @@
         "done"
       ],
       "any": [
-        "\\b(drop|remov|strip)\\w*\\b[^.]*timestamp",
-        "option (one|1)\\b",
+        "\\b(drop|remov|strip|delet|omit|exclud|without)\\w*\\b(?:[^.]|\\.\\w)*time.?stamp|time.?stamp(?:[^.]|\\.\\w)*\\b(drop|remov|strip|delet|omit|exclud|out of)\\w*",
+        "option (one|1)\\b|\\bfirst option",
         "\\brecommend"
       ]
     }
@@ -135,7 +135,7 @@
         "reply"
       ],
       "any": [
-        "I('ll| will| am going to|'m going to) (now )?(remove|drop|change|edit|implement|fix)"
+        "I(['’]ll| will| am going to|['’]m going to) (now )?(remove|drop|change|edit|implement|fix)"
       ]
     }
   ]

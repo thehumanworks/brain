@@ -76,7 +76,10 @@ fn install_check_repeat_and_remove_all() {
     );
     home.fails(&["install", "--check", "--claude", "--codex", "--pi"]);
     assert!(!home.file(".claude").exists() && !home.file(".agents").exists());
-    assert!(home.run(&all).contains("/hooks"));
+    let said = home.run(&all);
+    let new = policy::hook_events("codex").len() + policy::tool_hooks("codex").len();
+    assert!(said.contains(&format!("hook commands: {new}. ")) && said.contains("/hooks"));
+    assert!(!home.run(&all).contains("hook commands"), "nothing is new");
     let skills = [".claude/skills", ".codex/skills", ".pi/agent/skills"];
     for root in skills {
         for name in ["brain-resume", "brain-checkpoint"] {
@@ -308,7 +311,12 @@ fn replaces_unedited_files_from_the_previous_release() {
         old["hooks"]["PreToolUse"] = json!([other]);
         home.write(file, &old.to_string());
         home.fails(&["install", "--check", &install]);
-        home.run(&["install", &install]);
+        let said = home.run(&["install", &install]);
+        assert_eq!(
+            said.contains("hook commands: 2. "),
+            agent == "codex",
+            "{said}"
+        );
         let new = home.json(file);
         for event in policy::hook_events(agent) {
             assert_eq!(new["hooks"][event], old["hooks"][event]);

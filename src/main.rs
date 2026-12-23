@@ -4,13 +4,18 @@ use brain::{
     handoff,
     install::{self, Action},
     journal::{self, Save},
+    policy,
     project::Project,
     store::Store,
 };
-use serde_json::Value;
-use std::{env, io, path::Path, process::ExitCode};
+use serde_json::{Value, json};
+use std::{env, ffi::OsString, io, path::Path, process::ExitCode};
 
 fn main() -> ExitCode {
+    let argv: Vec<_> = env::args_os().skip(1).collect();
+    if trail(&argv) {
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -33,6 +38,33 @@ fn source() -> Option<String> {
     ids.next().is_none().then_some(only)
 }
 
+/// The tool hook, as the installer writes it. Its client can block a tool or
+/// show an error for anything but silence, so not even bad arguments may fail.
+fn trail(argv: &[OsString]) -> bool {
+    let mut args = argv.iter();
+    let mut db = None;
+    let verb = loop {
+        match args.next().map(|arg| (arg, arg.to_str())) {
+            Some((_, Some("--db"))) => db = args.next().map(|db| db.to_str()),
+            Some((_, Some(arg))) if arg.starts_with("--db=") => db = Some(arg.get(5..)),
+            Some((verb, _)) => break verb,
+            None => return false,
+        }
+    };
+    if verb != "_trail" {
+        return false;
+    }
+    // A path that cannot be read as text must not lead to the default journal.
+    if let [harness] = args.as_slice()
+        && let Some(harness) = harness.to_str()
+        && db != Some(None)
+        && let Ok(store) = Store::resolve(db.flatten())
+    {
+        handoff::record(&store, harness, io::stdin().lock());
+    }
+    true
+}
+
 fn run() -> Result<()> {
     let argv = env::args_os()
         .map(|s| {
@@ -49,12 +81,6 @@ fn run() -> Result<()> {
             && let Some(line) = handoff::hook(&store, args.required("harness")?, io::stdin().lock())
         {
             println!("{line}");
-        }
-        return Ok(());
-    }
-    if args.command() == "_trail" {
-        if let Ok(store) = Store::resolve(db) {
-            handoff::record(&store, args.required("harness")?, io::stdin().lock());
         }
         return Ok(());
     }
@@ -76,18 +102,24 @@ fn run() -> Result<()> {
                 status: args.text("status").unwrap_or("active").into(),
                 source: args.text("source").map(String::from).or_else(source),
                 files: args.files(),
-                edited: Vec::new(),
             };
             let saved = handoff::checkpoint(&store, &p, edit, args.text("turn"))?;
+            let warning =
+                (saved.status == "active" && saved.files.is_empty()).then_some(policy::NO_FILES);
             if args.has("json") {
-                println!("{}", serde_json::to_string(&saved)?);
+                let mut out = serde_json::to_value(&saved)?;
+                if let Some(text) = warning {
+                    out["warning"] = json!(text);
+                }
+                println!("{out}");
             } else {
                 println!("{} r{} · {}", saved.task, saved.revision, saved.status);
-                if !saved.files_from_trail.is_empty() {
-                    println!(
-                        "Tracked because they were edited here, not named with --file: {}",
-                        saved.files_from_trail.join(", ")
-                    );
+                if let Some(edited) = &saved.files_from_trail {
+                    let edited = files_seen(&serde_json::to_value(edited)?);
+                    println!("Edited and not named with --file: {edited}");
+                }
+                if let Some(text) = warning {
+                    println!("{text}");
                 }
             }
             if saved.status == "done" {
@@ -303,9 +335,11 @@ fn show(v: &Value, md: bool) {
         ("latest_request", "Latest request"),
         ("previous_request", "Previous request"),
         ("first_request", "First request"),
+        ("first_request_shortened", "First one shortened"),
         ("turns", "Captured turns"),
         ("dropped", "Dropped turns"),
         ("files_edited", "Files edited"),
+        ("files_edited_more", "More files edited"),
         ("last_command", "Last command"),
         ("dropped_tools", "Dropped tool calls"),
         ("trail_omitted", "Tool calls left out"),
@@ -322,9 +356,8 @@ fn show(v: &Value, md: bool) {
         ("latest_source", "Last session"),
         ("head", "Recorded HEAD"),
         ("files", "Tracked files"),
-        ("files_source", "Files chosen by"),
-        ("files_from_trail", "Files from edits"),
         ("changed_files", "Changed files"),
+        ("files_from_trail", "Edited, not named"),
         ("head_changed", "HEAD changed"),
     ] {
         let val = match &v[key] {
@@ -336,6 +369,7 @@ fn show(v: &Value, md: bool) {
                 .join(", "),
             Value::Bool(b) => b.to_string(),
             Value::Number(n) if n.as_i64() != Some(0) => n.to_string(),
+            edited @ Value::Object(_) if key == "files_from_trail" => files_seen(edited),
             call @ Value::Object(_) => format!(
                 "{} ({})",
                 call["command"].as_str().unwrap_or_default(),
@@ -372,6 +406,26 @@ fn show(v: &Value, md: bool) {
             println!("No turns or checkpoints on record.");
         }
     }
+}
+
+/// The edited files that a checkpoint did not name, with what became of them.
+fn files_seen(v: &Value) -> String {
+    let changed = v["changed"].as_array();
+    let names = v["files"].as_array().into_iter().flatten();
+    let mut all: Vec<_> = names
+        .filter_map(|name| {
+            let differs = changed.is_some_and(|c| c.contains(name));
+            Some(format!(
+                "{}{}",
+                name.as_str()?,
+                if differs { " (changed since)" } else { "" }
+            ))
+        })
+        .collect();
+    if let Some(more) = v["more"].as_u64().filter(|n| *n > 0) {
+        all.push(format!("{more} more"));
+    }
+    all.join(", ")
 }
 
 /// Where the clients keep their own files, with what a stat says about each now.
@@ -422,6 +476,9 @@ fn moment(v: &Value, md: bool) {
         what.extend(files.filter_map(Value::as_str).map(String::from));
         if v["outside"] == true {
             what.push("a file outside the checkout".into());
+        }
+        if what.is_empty() {
+            what.push("a file whose name was left out".into());
         }
         let what = what.join(", ").replace(char::is_control, " ");
         let time = utc(v["at"].as_i64().unwrap_or(0));

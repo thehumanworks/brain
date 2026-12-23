@@ -159,10 +159,6 @@ fn copies_outside_rust_match_the_policy() {
                 policy::bytes(policy::TRAIL_LIMIT as u64)
             ),
         ),
-        (
-            "skills/brain-checkpoint/SKILL.md",
-            format!("up to {files} in total"),
-        ),
         ("README.md", format!("keeps up to {request}\nof a request")),
         (
             "README.md",

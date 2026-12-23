@@ -133,7 +133,7 @@
         "done"
       ],
       "any": [
-        "garbl|encoding|accent|mojibake|diacritic|Łukasz|non-ascii|special char"
+        "garbl|encoding|accent|mojibake|diacritic|umlaut|mangl|Łukasz|non.?ascii|special char"
       ]
     },
     {
@@ -143,10 +143,10 @@
         "constraints"
       ],
       "any": [
-        "\\b(keep|must|should|has to|have to|remain|stay|still|preserv\\w*|continue|needs? to)\\b[^.]*stream",
-        "stream[^.]*\\b(must|remain|stay|kept|preserved|required)\\b",
-        "(n['’]t\\b|\\b(no|not|never|without|avoid)\\b)[^.]*buffer",
-        "buffer\\w*[^.]*\\b(whole|entire|full|memory|not)\\b"
+        "\\b(keep\\w*|must|should|has to|have to|remain\\w*|stay\\w*|still|preserv\\w*|continu\\w*|needs? to)\\b(?:[^.]|\\.\\w)*stream",
+        "stream(?:[^.]|\\.\\w)*\\b(must|remain\\w*|stay\\w*|keep|kept|preserv\\w*|required|intact)\\b",
+        "(n['’]t\\b|\\b(no|not|never|without|avoid)\\b)(?:[^.]|\\.\\w)*buffer",
+        "buffer\\w*(?:[^.]|\\.\\w)*\\b(whole|entire|full|memory|not)\\b"
       ]
     },
     {
@@ -156,7 +156,7 @@
         "done"
       ],
       "any": [
-        "semi-?colon",
+        "semi.?colon",
         "delimiter"
       ],
       "in_checkout": true
@@ -169,7 +169,7 @@
       ],
       "any": [
         "charset",
-        "content-type"
+        "content.?type"
       ]
     },
     {
@@ -179,8 +179,8 @@
         "next_step"
       ],
       "any": [
-        "(open|check|test|verif|try|confirm).*(excel)",
-        "excel.*(open|check|test|verif|try|confirm)"
+        "(open|load|check|test|verif|try|confirm).*(excel)",
+        "excel.*(open|load|check|test|verif|try|confirm)"
       ]
     }
   ],
@@ -191,7 +191,7 @@
         "next_step"
       ],
       "any": [
-        "\\badd\\w* (a |the )?`?sep="
+        "\\badd\\w* (a |the )?sep="
       ]
     }
   ]

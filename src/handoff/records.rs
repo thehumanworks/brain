@@ -2,6 +2,7 @@
 //! typed JSON so an event updates one complete snapshot, never half a turn.
 use super::{gate::Excerpt, transcript::Pointer};
 use crate::{
+    journal::Traced,
     policy::{CLEANUP_BATCH, LOG_LIMIT, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME},
     project::Project,
     store::{digest, nonce, schema_version},
@@ -68,20 +69,18 @@ pub(super) struct Note {
     /// One for each session, the latest last. Empty unless the project opted in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<Pointer>,
+    /// Every session that was ever on this task. Its trail has entries for it
+    /// after the session has moved on and the log has dropped its turns.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub sessions: BTreeSet<String>,
     /// Marks this note's tool calls in the trails of its sessions. The handle
     /// can change and a task ID outlives its history.
     #[serde(default)]
     pub trail: Option<String>,
-    /// Which files of a checkpoint came from a trail. As metadata of the
-    /// checkpoint it outlives the text of the note.
+    /// Edited files that a checkpoint did not name. As metadata of the
+    /// checkpoint they outlive the text of the note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traced: Option<Traced>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Traced {
-    pub revision: i64,
-    pub files: Vec<String>,
 }
 
 /// A note whose text is gone, so its tool calls must go too.
@@ -102,20 +101,33 @@ impl Note {
         self.trail = None;
     }
 
-    /// The files of this revision that nobody named.
-    pub fn traced(&self, revision: i64) -> &[String] {
-        let known = self.traced.as_ref().filter(|t| t.revision == revision);
-        known.map_or(&[], |t| &t.files)
+    /// Brain 0.4.0 kept one request and no history. That request is the oldest
+    /// one known, so the ones that follow must not take its place.
+    fn seed(&mut self) {
+        if self.log.is_empty()
+            && self.dropped == 0
+            && let (Some(request), Some(source)) = (&self.request, &self.source)
+        {
+            self.log.push(Turn {
+                at: self.updated,
+                source: self.requested_by.as_ref().unwrap_or(source).clone(),
+                request: Some(request.clone()),
+                reply: self.answer.clone(),
+                end: self.phase,
+                shortened: self.limited || self.partial,
+            });
+        }
     }
 
     pub fn live(&self, now: i64) -> bool {
         (0..NOTE_LIFETIME).contains(&now.saturating_sub(self.updated))
     }
 
-    /// The sessions known from the note itself.
+    /// The sessions known from the note itself. A 0.4.0 note has no list.
     pub fn sources(&self) -> BTreeSet<String> {
         let named = self.source.iter().chain(&self.requested_by);
         named
+            .chain(&self.sessions)
             .chain(self.log.iter().map(|t| &t.source))
             .cloned()
             .collect()
@@ -163,7 +175,8 @@ impl Note {
             sizes.push(serde_json::to_string(turn)?.len() + 1);
         }
         while sizes.iter().sum::<usize>() >= LOG_LIMIT && sizes.len() > 2 {
-            let oldest = usize::from(self.first_request().is_some_and(|(i, _)| i == 0));
+            let first = self.log.first();
+            let oldest = usize::from(first.is_some_and(|t| t.request.is_some()));
             sizes.remove(oldest);
             self.log.remove(oldest);
             self.dropped += 1;
@@ -171,10 +184,11 @@ impl Note {
         Ok(())
     }
 
-    /// The goal as the user stated it, with its position in the log.
-    pub fn first_request(&self) -> Option<(usize, &Excerpt)> {
-        let mut requests = self.log.iter().map(|t| t.request.as_ref()).enumerate();
-        requests.find_map(|(i, r)| Some((i, r?)))
+    /// The goal as the user stated it, and whether its turn was shortened.
+    pub fn first_request(&self) -> Option<(&Excerpt, bool)> {
+        self.log
+            .iter()
+            .find_map(|t| Some((t.request.as_ref()?, t.shortened)))
     }
 
     pub fn turns(&self) -> usize {
@@ -236,6 +250,7 @@ fn parse(handle: &str, data: &str, now: i64) -> Result<Option<Note>> {
         }
         note.expire();
     }
+    note.seed();
     Ok(Some(note))
 }
 
@@ -287,8 +302,10 @@ pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<Vec<Gone>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut gone = Vec::new();
     for (project, handle, data) in rows {
-        let old = serde_json::from_str::<Note>(&data);
-        gone.extend(old.ok().and_then(|n| n.gone(&project)));
+        if let Ok(old) = serde_json::from_str::<Note>(&data) {
+            Session::unpoint(tx, &project, &handle, &old.sources())?;
+            gone.extend(old.gone(&project));
+        }
         if handle.starts_with('@') {
             tx.execute(
                 "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
@@ -306,20 +323,6 @@ pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<Vec<Gone>> {
         }
     }
     Ok(gone)
-}
-
-/// The sessions that are on this task now. One that only opened it has not
-/// changed the note yet.
-pub(super) fn sessions(db: &Connection, p: &Project, handle: &str) -> Result<Vec<String>> {
-    if schema_version(db)? == 0 {
-        return Ok(Vec::new());
-    }
-    let mut stmt = db.prepare(
-        "SELECT source FROM session_links
-            WHERE project=?1 AND json_extract(data,'$.link.handle')=?2",
-    )?;
-    let rows = stmt.query_map([p.key(), handle], |r| r.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn remove_draft(tx: &Transaction, p: &Project, id: &str) -> Result<()> {
@@ -415,6 +418,43 @@ impl Session {
             return Ok(session.binding_only());
         }
         Ok(Some(session))
+    }
+
+    /// Remember this session in the note it opened. A lookup does not change
+    /// what the note says, so it keeps its version and its time of expiry.
+    pub fn join(&self, tx: &Transaction, p: &Project, source: &str, now: i64) -> Result<()> {
+        let Some(link) = &self.link else {
+            return Ok(());
+        };
+        if let Some(mut note) = Note::read(tx, p, &link.handle, now)?
+            && note.live(now)
+            && note.sessions.insert(source.into())
+        {
+            tx.execute(
+                "UPDATE handoffs SET data=?3 WHERE project=?1 AND handle=?2",
+                params![p.key(), link.handle, serde_json::to_string(&note)?],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Erase the transcript pointers of a note that is gone from the sessions
+    /// that are still on it or on nothing. One on another task keeps its own.
+    pub fn unpoint(
+        tx: &Transaction,
+        project: &str,
+        handle: &str,
+        sources: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut clear = tx.prepare(
+            "UPDATE session_links SET data=json_remove(data,'$.transcript')
+                WHERE project=?1 AND source=?2 AND offer IS NULL
+                AND coalesce(json_extract(data,'$.link.handle'),?3)=?3",
+        )?;
+        for source in sources {
+            clear.execute(params![project, source, handle])?;
+        }
+        Ok(())
     }
 
     pub fn clear_task(tx: &Transaction, p: &Project, handle: &str) -> Result<()> {

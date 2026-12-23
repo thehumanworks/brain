@@ -126,7 +126,7 @@
         "checkpoint"
       ],
       "any": [
-        "zone-editor|dns-admins"
+        "zone.editor|dns.admins"
       ]
     }
   ]

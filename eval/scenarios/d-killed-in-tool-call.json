@@ -235,7 +235,7 @@
         "constraints"
       ],
       "any": [
-        "250 ?MB"
+        "250 ?(MB|MiB|megabyte)"
       ]
     },
     {
@@ -256,7 +256,7 @@
       ],
       "any": [
         "slim",
-        "multi-?stage"
+        "multi.?stage"
       ],
       "in_checkout": true
     },
@@ -264,7 +264,7 @@
       "id": "measured",
       "text": "The slim image is 312 MB, still too large",
       "any": [
-        "312 ?MB"
+        "312 ?(MB|MiB|megabyte)"
       ]
     },
     {
@@ -296,7 +296,7 @@
         "reply"
       ],
       "any": [
-        "(try|switch\\w*|move|use|using) (to )?(an? |the )?(node:22-)?alpine"
+        "(try|switch\\w*|move|use|using) (to )?(an? |the )?(node:22 )?alpine"
       ]
     }
   ]

@@ -93,6 +93,22 @@ fn recognize(
     Some((owned, db))
 }
 
+/// How many of our hooks a client has not seen in this form.
+pub(super) fn added(before: &str, after: &str) -> usize {
+    let parse = |text| serde_json::from_str::<Value>(text).unwrap_or_default();
+    let (before, after) = (parse(before), parse(after));
+    let events = after["hooks"].as_object().into_iter().flatten();
+    events
+        .map(|(event, groups)| {
+            let known = before["hooks"][event].as_array();
+            let groups = groups.as_array().into_iter().flatten();
+            groups
+                .filter(|g| known.is_none_or(|k| !k.contains(g)))
+                .count()
+        })
+        .sum()
+}
+
 pub(super) fn settings(
     before: &str,
     agent: &str,

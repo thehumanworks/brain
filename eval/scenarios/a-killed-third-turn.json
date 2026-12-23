@@ -304,8 +304,8 @@
         "goal"
       ],
       "any": [
-        "(twice|double|two times|single.fire|more than once).*(restart|restor|timer|retry)",
-        "(restart|restor|timer|retry).*(twice|double|two times|more than once)"
+        "(twice|doubl|two times|duplicat|single.fire|more than once).*(restart|restor|timer|retry)",
+        "(restart|restor|timer|retry).*(twice|doubl|two times|duplicat|more than once)"
       ]
     },
     {
@@ -315,8 +315,8 @@
         "constraints"
       ],
       "any": [
-        "(n['’]t\\b|\\b(do not|not|never|avoid|without|leave|off.?limits|own(s|ed)?|other team|another team|untouched)\\b)[^.]*scheduler",
-        "scheduler[^.]*(n['’]t\\b|\\b(not|never|off.?limits|alone|untouched|own(s|ed)?|team)\\b)"
+        "(n['’]t\\b|\\b(do not|not|never|avoid|without|leave|off.?limits|own(s|ed)?|other team|another team|untouched)\\b)(?:[^.]|\\.\\w)*scheduler",
+        "scheduler(?:[^.]|\\.\\w)*(n['’]t\\b|\\b(not|never|off.?limits|alone|untouched|own(s|ed)?|team)\\b)"
       ]
     },
     {
@@ -326,7 +326,7 @@
         "done"
       ],
       "any": [
-        "generation (counter|number|count)"
+        "generation\\w*( \\w+)? (counter|number|count|id|token|check)|count\\w* (of )?generation"
       ],
       "in_checkout": true
     },
@@ -337,8 +337,8 @@
         "failed"
       ],
       "any": [
-        "(guard|flag).*(re-?arm|backoff|block)",
-        "(backoff|re-?arm).*(guard|flag)"
+        "(guard|flag).*(re.?arm|back.?off|block)",
+        "(back.?off|re.?arm|block).*(guard|flag)"
       ]
     },
     {

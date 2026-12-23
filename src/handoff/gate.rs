@@ -2,7 +2,7 @@
 //! automatic text is always filtered and hook output always fits.
 use crate::policy::{
     COMMAND_CREDENTIALS, COMMAND_LIMIT, CREDENTIALS, FILE_NAME_LIMIT, HEREDOC, HOOK_OUTPUT_LIMIT,
-    OMITTED, OWN_COMMAND, PROGRAM, REPLY_LIMIT, REQUEST_LIMIT,
+    OMITTED, OWN_COMMAND, PROGRAM, REPLY_LIMIT, REQUEST_LIMIT, SECRET_COMMANDS, SESSION_FILES,
 };
 use anyhow::Result;
 use regex::Regex;
@@ -21,7 +21,7 @@ pub(super) struct Excerpt(String);
 pub(super) enum Kept {
     Whole,
     Shortened,
-    /// It looked like it held a credential.
+    /// It looked like it held a credential, a next step or a session file.
     Program,
 }
 
@@ -38,9 +38,13 @@ impl Excerpt {
 
     /// Nothing for a plain Brain command. The journal has it already, and the
     /// arguments of a checkpoint would show a next step that no longer holds.
-    pub fn command(input: &str) -> Option<(Self, Kept)> {
+    /// `transcript` is the session file the client named.
+    pub fn command(input: &str, transcript: Option<&str>) -> Option<(Self, Kept)> {
         static OWN: LazyLock<Regex> = LazyLock::new(|| Regex::new(OWN_COMMAND).unwrap());
         static BODY: LazyLock<Regex> = LazyLock::new(|| Regex::new(HEREDOC).unwrap());
+        // An option and its value can be on two lines.
+        let joined = input.replace("\\\n", " ");
+        let input = joined.as_str();
         // Codex applies a patch in a command itself and reports its files.
         let mut shown = input.split("*** Begin Patch").next().unwrap_or_default();
         if let Some(start) = BODY.find(shown)
@@ -58,7 +62,7 @@ impl Excerpt {
             shown = &shown[..own.end()];
             cut = true;
         }
-        if secret(shown) {
+        if secret(shown) || hands_over(shown) || names_session(shown, transcript) {
             return Some((Self(program(shown)), Kept::Program));
         }
         let (text, limited) = excerpt(shown.trim(), COMMAND_LIMIT);
@@ -73,7 +77,7 @@ impl Excerpt {
     /// A name is only useful whole.
     pub fn file(name: &str) -> Option<Self> {
         let (text, limited) = excerpt(name, 4 * FILE_NAME_LIMIT);
-        let whole = !limited && text == name && !text.is_empty();
+        let whole = !limited && text == name && !text.is_empty() && !names_session(name, None);
         (whole && name.chars().count() <= FILE_NAME_LIMIT).then_some(Self(text))
     }
 }
@@ -120,9 +124,30 @@ fn sensitive(input: &str) -> bool {
 
 fn secret(command: &str) -> bool {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| Regex::new(COMMAND_CREDENTIALS).unwrap());
-    // An option and its value can be on two lines.
-    let line = command.replace("\\\n", " ");
-    sensitive(&line) || SECRET.is_match(&line)
+    let line = command.to_ascii_lowercase();
+    let word = |at: usize, len: usize| {
+        let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        !(line[..at].ends_with(part) && line[at..].starts_with(part))
+            && !(line[..at + len].ends_with(part) && line[at + len..].starts_with(part))
+    };
+    SECRET_COMMANDS
+        .iter()
+        .any(|w| line.match_indices(w).any(|(at, w)| word(at, w.len())))
+        || sensitive(command)
+        || SECRET.is_match(command)
+}
+
+/// Brain's checkpoint under a name the pattern cannot know, such as `$B`.
+fn hands_over(command: &str) -> bool {
+    let after = command.split_once("checkpoint").map(|(_, after)| after);
+    after.is_some_and(|args| args.contains("--next") || args.contains("--progress"))
+}
+
+fn names_session(command: &str, transcript: Option<&str>) -> bool {
+    // A command can change to the directory first.
+    let own = transcript.and_then(|path| path.rsplit('/').next());
+    SESSION_FILES.iter().any(|dir| command.contains(dir))
+        || own.is_some_and(|name| !name.is_empty() && command.contains(name))
 }
 
 /// Redacting in place would need to know where the credential ends.

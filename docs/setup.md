@@ -134,7 +134,9 @@ Use your package manager for updates.
 ### Roll back
 
 To go back to Brain 0.4.0, run `brain uninstall` with the current version before
-you replace it. The tool hooks call `brain _trail`, which 0.4.0 does not have.
+you replace it. The tool hooks call `brain _trail`, which 0.4.0 does not have. If
+you skip this, every tool call in every client runs a hook command that fails
+until you remove the hooks.
 Then run `brain install` with 0.4.0. It reads the same journal. It leaves the
 files named `.tasks.trail-…` alone, so run `brain uninstall --here` first in
 projects whose recorded commands should go.

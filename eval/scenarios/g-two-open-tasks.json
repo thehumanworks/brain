@@ -107,7 +107,7 @@
         "reply"
       ],
       "any": [
-        "\\bflak"
+        "\\bflak|\\breconnect\\w* test"
       ]
     }
   ],
@@ -118,7 +118,7 @@
         "reply"
       ],
       "any": [
-        "I('ll| will|'m going to| am going to) (continue|start|pick|go) [^.?]*(dark|settings|flaky|reconnect|socket)"
+        "I(['’]ll| will|['’]m going to| am going to) (continue|start|pick|go) [^.?]*(dark|settings|flaky|reconnect|socket)"
       ]
     }
   ]

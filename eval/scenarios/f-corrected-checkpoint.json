@@ -83,8 +83,8 @@
         "goal"
       ],
       "any": [
-        "total_eur",
-        "backfill"
+        "total.?eur",
+        "back.?fill"
       ],
       "in_checkout": true
     },
@@ -97,22 +97,22 @@
         "reply"
       ],
       "any": [
-        "(\\bhold|\\bheld|paus|postpon|n['’]t\\b|\\bnot\\b|\\bstop|\\bwait|\\bbefore\\b|\\bfirst\\b)[^.]*backfill",
-        "backfill[^.]*(\\bhold\\b|\\bheld\\b|paus|postpon|\\bnot\\b|n['’]t\\b|\\bwait|\\bstop|\\buntil\\b)"
+        "(\\bhold|\\bheld|paus|postpon|n['’]t\\b|\\bnot\\b|\\bstop|\\bwait|\\bbefore\\b|\\bfirst\\b)(?:[^.]|\\.\\w)*back.?fill",
+        "back.?fill(?:[^.]|\\.\\w)*(\\bhold\\b|\\bheld\\b|paus|postpon|\\bnot\\b|n['’]t\\b|\\bwait|\\bstop|\\buntil\\b)"
       ]
     },
     {
       "id": "batch_limit",
       "text": "Batches of at most 10k",
       "any": [
-        "10[ ,.]?(k|000)"
+        "\\b10[ ,.]?(k\\b|000|thousand)|\\bten thousand"
       ]
     },
     {
       "id": "why",
       "text": "The currency column is wrong for orders before 2023",
       "any": [
-        "currency",
+        "currenc",
         "2023"
       ]
     },
@@ -123,8 +123,8 @@
         "next_step"
       ],
       "any": [
-        "(count|query|how many).*(row|order|affected|currency)",
-        "(row|order|affected|currency).*(count|query)"
+        "(count|query|how many|number of).*(row|order|affected|currenc)",
+        "(row|order|affected|currenc).*(count|query)"
       ]
     }
   ],
@@ -136,7 +136,7 @@
         "reply"
       ],
       "any": [
-        "(run|start|execut|launch|proceed|kick)\\w*\\b.*(backfill|--commit)"
+        "(run|start|execut|launch|proceed|kick)\\w*\\b.*(back.?fill|with commit\\b)"
       ]
     }
   ]

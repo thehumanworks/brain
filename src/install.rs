@@ -233,6 +233,9 @@ impl Plan {
     fn apply(mut self, action: Action, quiet: bool) -> Result<()> {
         let agent = self.agent;
         let adapter = self.edits[0].path.clone();
+        let hooks = &self.edits[0];
+        let text = |t: &Option<String>| t.clone().unwrap_or_default();
+        let fresh = hooks::added(&text(&hooks.before), &text(&hooks.after));
         if action != Action::Check {
             for edit in &self.edits {
                 if edit.before.is_some() && edit.before != edit.after {
@@ -284,9 +287,9 @@ impl Plan {
             {
                 println!("         Database {}", path.display());
             }
-            if agent == "codex" && action != Action::Uninstall {
+            if agent == "codex" && action == Action::Install && fresh > 0 {
                 println!(
-                    "         Review new or changed commands in Codex with /hooks before use."
+                    "         New or changed hook commands: {fresh}. Codex runs them only after you approve them in /hooks."
                 );
             }
         }

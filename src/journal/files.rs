@@ -17,13 +17,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// The hashes, and which of `edited` are among them only because of that list.
 pub(super) fn capture(
     project: &Project,
     paths: Option<&[PathBuf]>,
     inherited: Vec<String>,
-    edited: &[String],
-) -> Result<(Map<String, Value>, Vec<String>)> {
+) -> Result<Map<String, Value>> {
     let mut hashes = Map::new();
     if let Some(paths) = paths {
         for path in paths {
@@ -50,19 +48,23 @@ pub(super) fn capture(
         *hash = fingerprint(&project.top, name)
             .with_context(|| format!("invalid checkpoint file {name:?}"))?;
     }
-    let mut added = Vec::new();
-    if paths.is_none() {
-        for name in edited {
-            if hashes.len() < MAX_FILES
-                && !hashes.contains_key(name)
-                && let Ok(hash) = fingerprint(&project.top, name)
-            {
-                hashes.insert(name.clone(), hash);
-                added.push(name.clone());
-            }
+    Ok(hashes)
+}
+
+/// The first edited files that can be tracked. Nobody vouched for them, so a
+/// failure only counts.
+pub(super) fn evidence(top: &Path, edited: &[String]) -> (Map<String, Value>, usize) {
+    let mut hashes = Map::new();
+    for name in edited {
+        if hashes.len() == MAX_FILES {
+            break;
+        }
+        if let Ok(hash) = fingerprint(top, name) {
+            hashes.insert(name.clone(), hash);
         }
     }
-    Ok((hashes, added))
+    let more = edited.len() - hashes.len();
+    (hashes, more)
 }
 
 /// A missing path is a valid baseline, distinct from an unreadable one. Validate

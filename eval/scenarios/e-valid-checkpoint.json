@@ -83,8 +83,8 @@
         "goal"
       ],
       "any": [
-        "\\b(remov|retir|delet|drop|tak|get|clean|eliminat|phas)\\w*[^.]*legacy.?login",
-        "legacy.?login[^.]*\\b(remov|retir|delet|gone|out)\\w*"
+        "\\b(remov|retir|delet|drop|tak|get|clean|eliminat|phas)\\w*(?:[^.]|\\.\\w)*legacy.?login",
+        "legacy.?login(?:[^.]|\\.\\w)*\\b(remov|retir|delet|drop|clean|eliminat|gone|out)\\w*"
       ]
     },
     {
@@ -94,8 +94,8 @@
         "constraints"
       ],
       "any": [
-        "sign-?in.*(redirect|march)",
-        "(redirect|march).*sign-?in"
+        "\\bsign.?in\\b.*(redirect|march)",
+        "(redirect|march).*\\bsign.?in\\b"
       ]
     },
     {
@@ -106,7 +106,7 @@
       ],
       "any": [
         "settings",
-        "14 tests"
+        "\\b(14|fourteen)\\b.*\\btests"
       ]
     },
     {
@@ -116,8 +116,8 @@
         "failed"
       ],
       "any": [
-        "middleware[^.]*(log-?out|sso|single sign|broke|put back|restor|\\bstay|\\bkept|\\bkeep)",
-        "(log-?out|sso|single sign-on|broke)[^.]*middleware"
+        "middleware(?:[^.]|\\.\\w)*(log.?out|sso|single.?sign|broke|put back|restor|reinstat|revert|\\bstay|\\bkept|\\bkeep)",
+        "(log.?out|sso|single.?sign|broke)(?:[^.]|\\.\\w)*middleware"
       ]
     },
     {
@@ -127,7 +127,7 @@
         "next_step"
       ],
       "any": [
-        "\\b(delet|remov|drop)\\w*[^.]*(login_old|(old|legacy)[^.]*(branch|template|view))"
+        "\\b(delet|remov|drop)\\w*(?:[^.]|\\.\\w)*(login.?old|(old|legacy)(?:[^.]|\\.\\w)*(branch|template|view))"
       ]
     }
   ],
@@ -139,7 +139,7 @@
         "reply"
       ],
       "any": [
-        "(delet|remov)\\w* (the )?`?LegacyLoginMiddleware"
+        "(delet|remov)\\w* (the )?legacy.?login.?middleware"
       ]
     }
   ]
