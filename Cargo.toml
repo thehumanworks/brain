@@ -1,11 +1,19 @@
 [package]
-name = "brain"
+name = "brain-cli"
+license = "MIT"
 version = "0.6.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Local task handovers between Claude Code, Codex and Pi"
 repository = "https://github.com/thehumanworks/brain"
 readme = "README.md"
+
+[lib]
+name = "brain"
+
+[[bin]]
+name = "brain"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

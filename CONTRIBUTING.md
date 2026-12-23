@@ -17,3 +17,18 @@ a `// policy: <id>` comment.
 
 Stage new files before running `nix flake check` for the release build,
 packaged CLI and Home Manager activation tests.
+
+## Publishing a release
+
+Run `cargo publish --locked --dry-run` from a clean checkout and check that
+the repository secret `CARGO_REGISTRY_TOKEN` can publish the crate. Push
+the release commit to main, then push a tag of the form `vX.Y.Z` matching
+the version in `Cargo.toml`.
+
+The Release workflow checks all four archives before publishing to GitHub
+Releases and crates.io in separate jobs. Keep the Rust target triple in
+each archive name and the executable named `brain` at its root so mise can
+select and run it.
+
+Once the release is available, check the install in a clean mise environment
+with `mise use -g github:thehumanworks/brain` and `mise exec -- brain --version`.

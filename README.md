@@ -20,13 +20,17 @@ a harness shares its contents with that agent and potentially its model provider
 
 ## Get started
 
-From a checkout of this branch, install with Rust 1.91+ and a C compiler, or
-use [Nix](docs/setup.md#nix). Install Git for commit and worktree checks.
+With [mise](https://mise.jdx.dev/) active in your shell, install the
+prebuilt binary on Linux or macOS (x86-64 or ARM64).
 
 ```sh
-cargo install --locked --path .
+mise use -g github:thehumanworks/brain
 brain --version
 ```
+
+You can also run `cargo install --locked brain-cli`,
+[build from source](docs/setup.md#install) or use
+[Nix](docs/setup.md#nix). Install Git for commit and worktree checks.
 
 In a project you trust, select the clients you actually use.
 

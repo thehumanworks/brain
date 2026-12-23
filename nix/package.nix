@@ -7,7 +7,7 @@ let
   project = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package;
 in
 rustPlatform.buildRustPackage {
-  pname = project.name;
+  pname = "brain";
   inherit (project) version;
   cargoLock.lockFile = ../Cargo.lock;
 
@@ -55,7 +55,8 @@ rustPlatform.buildRustPackage {
   meta = {
     inherit (project) description;
     homepage = project.repository;
-    mainProgram = project.name;
+    mainProgram = "brain";
+    license = lib.licenses.mit;
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 }

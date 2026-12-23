@@ -7,9 +7,21 @@ needed by Brain.
 
 ## Install
 
-Use `cargo install --locked --path .` from this checkout with Rust 1.91+ and
-a C compiler. Keep the installed binary in a stable location on PATH.
-Reinstall the integrations after moving the binary.
+With [mise](https://mise.jdx.dev/) active in your shell, install Brain
+globally from GitHub Releases on x86-64 or ARM64.
+
+```sh
+mise use -g github:thehumanworks/brain
+brain --version
+```
+
+With Rust 1.91+ and a C compiler, run `cargo install --locked brain-cli`
+from crates.io or `cargo install --locked --path .` from this checkout.
+Both install the `brain` executable.
+
+Client hooks record the path to the executable. After upgrading Brain with
+mise or moving the binary, rerun `brain install` with the same client flags
+and restart those clients before removing the old version.
 
 | Goal | Command |
 |---|---|
