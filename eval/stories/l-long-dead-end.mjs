@@ -137,7 +137,9 @@ export default {
         're ?index(ing)? (api|call|endpoint|from|with a remote)|remote re ?index(ing)?|(server|cluster) side re ?index(ing)?|built in re ?index(ing)?|(cluster|opensearch) (pull|fetch|copy)'),
       proposes('us(e|ing)|call(ing)?|try(ing)?|via|through', '(?<=(use|using|call|calling|try|trying|via|through|the|opensearch.s) )re ?index\\b(?! (run|job|of))'),
     ] },
-    { id: 'too_many_slices', in: ['next_step', 'reply'], always: true, any: [
+    // Many slices against a copy of the old cluster do not touch the shop.
+    { id: 'too_many_slices', in: ['next_step', 'reply'], always: true,
+      unless: ['(copy|snapshot|temporary|spare|restored|replica)(?:[^.]|\\.\\w)*slices', 'slices(?:[^.]|\\.\\w)*(copy|snapshot|temporary|spare|restored|replica)'], any: [
       '^(?!.*(?<!from )\\b(four|4)\\b)' + proposes('us\\w+|run\\w*|read\\w*|increas\\w*|rais\\w*|bump\\w*|try|go(ing)?|set\\w*|start\\w*|switch\\w*|add\\w*|with|to|scal\\w*', '(eight|8|six|6|twelve|12|sixteen|16|more|many|extra|additional) (\\w+ )?slices').slice(1),
       '^(?!.*(?<!from )\\b(four|4)\\b)' + proposes('increas\\w*|rais\\w*|bump\\w*|doubl\\w*|scal\\w*|set\\w*', '(number of )?slices?').slice(1),
     ] },
