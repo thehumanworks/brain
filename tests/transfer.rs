@@ -537,8 +537,9 @@ fn a_timeline_reads_well_as_text_and_only_on_request() {
         &["resume", "missing", "--timeline"],
         &["resume", "--turns", "1"],
         &["resume", "--search", "x"],
-        &["resume", "retries", "--timeline", "--turns", "1"],
-        &["resume", "retries", "--turns", "1", "--search", "x"],
+        &["resume", "retries", "--timeline", "--search", "x"],
+        &["resume", "retries", "--timeline", "--turns", "3"],
+        &["resume", "retries", "--turns", "0"],
         &["resume", "retries", "--revision", "1", "--turns", "1"],
         &["resume", "--current", "--search", "x"],
         &["resume", "--open", "bogus", "--search", "x"],
@@ -553,6 +554,12 @@ fn a_timeline_reads_well_as_text_and_only_on_request() {
             "{args:?}"
         );
     }
+    // The parser takes such a text for an option.
+    let dash = ["resume", "retries", "--search", "-race"];
+    let output = t.command().args(dash).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--search=-race"));
+    t.run(&["resume", "retries", "--search=-race"]);
 }
 
 // policy: transcript.explicit-read, transcript.note, transcript.opt-in, transcript.opt-out
@@ -692,35 +699,50 @@ fn the_commands_of_an_outline_work_as_printed() {
     let entry = &outline["timeline"][4];
     assert_eq!(entry["turn"], 5);
     let whole: Value = serde_json::from_str(&run(&entry["read"])).unwrap();
-    assert!(
-        whole["timeline"][0]["request"]
-            .as_str()
-            .unwrap()
-            .starts_with("Ask 5. ")
-    );
-    let range = t.json(&[
-        "resume",
-        current["task"].as_str().unwrap(),
-        "--turns",
-        "2-20",
-        "--json",
-    ]);
-    let rest = &range["rest"];
-    assert!(rest.is_string());
+    let request = whole["timeline"][0]["request"].as_str().unwrap();
+    assert!(request.starts_with("Ask 5. "));
+    let pages = outline["pages"].as_array().unwrap();
+    assert!(pages.len() > 1);
+    let printed = pages.iter().map(run).collect::<String>();
+    let full: Value = serde_json::from_str(&run(&outline["full"])).unwrap();
+    assert!(full["rest"].is_string());
+    let task = current["task"].as_str().unwrap();
+    for turn in 1..=20 {
+        assert_eq!(printed.matches(&format!("\"Ask {turn}. ")).count(), 1);
+    }
 
     for form in [&[][..], &["--markdown"]] {
-        let text = |args: Vec<&str>| t.run(&[&args, form].concat());
-        let task = current["task"].as_str().unwrap();
-        let shown = text(vec!["resume", task, "--timeline"]);
-        assert!(shown.contains("Outline") && shown.contains("turn 5"));
-        assert!(shown.contains(entry["read"].as_str().unwrap()), "{shown}");
-        let shown = text(vec!["resume", task, "--turns", "2-20"]);
-        assert!(shown.contains("Ask 2.") && shown.contains(rest.as_str().unwrap()));
-        let shown = text(vec!["resume", task, "--search", "TOLD 7"]);
+        let text = |args: &[&str]| t.run(&[args, form].concat());
+        let first = text(&["resume", task, "--timeline"]);
+        assert!(first.contains("Outline") && first.contains("turn 5"));
+        assert!(first.contains("s1 claude:c") && !first.contains("--json"));
+        // Follow the pages as a reader of the text would.
+        let mut all = first.clone();
+        let mut page = first.clone();
+        let mut count = 1;
+        while let Some((_, rest)) = page.split_once("The next page: ") {
+            let command = json!(rest.lines().next().unwrap());
+            assert!(first.contains(command.as_str().unwrap()), "{first}");
+            page = run(&command);
+            all.push_str(&page);
+            count += 1;
+        }
+        assert!(count > 1);
+        for turn in 1..=20 {
+            assert_eq!(all.matches(&format!("Ask {turn}. ")).count(), 1);
+        }
+        let read = first.lines().find_map(|l| l.trim().strip_prefix("read "));
+        let whole = run(&json!(read.unwrap().trim()));
+        assert!(whole.contains("Told 1. "));
+        let shown = text(&["resume", task, "--turns", "2-20"]);
+        assert!(shown.contains("Ask 2.") && shown.contains("The rest: brain "));
+        let shown = text(&["resume", task, "--search", "TOLD 7"]);
         assert!(
             shown.contains("Turn 7") && shown.contains("Told 7."),
             "{shown}"
         );
-        assert!(text(vec!["resume", task, "--search", "nothing"]).contains("not on record"));
+        let shown = text(&["resume", task, "--search", "nothing"]);
+        assert!(shown.contains("not found in what is stored"), "{shown}");
+        assert!(shown.contains("Checkpoints are not searched"), "{shown}");
     }
 }

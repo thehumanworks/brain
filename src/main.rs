@@ -6,9 +6,10 @@ use brain::{
     journal::{self, Save},
     policy,
     project::Project,
-    store::{Store, now},
+    render::{self, Form},
+    store::Store,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{env, ffi::OsString, io, path::Path, process::ExitCode};
 
 fn main() -> ExitCode {
@@ -115,7 +116,7 @@ fn run() -> Result<()> {
             } else {
                 println!("{} r{} · {}", saved.task, saved.revision, saved.status);
                 if let Some(edited) = &saved.files_from_trail {
-                    let edited = files_seen(&serde_json::to_value(edited)?);
+                    let edited = render::files_seen(&serde_json::to_value(edited)?);
                     println!("Edited and not named with --file: {edited}");
                 }
                 if let Some(text) = warning {
@@ -212,6 +213,11 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
     let json = args.has("json");
     let timeline = args.has("timeline");
     ensure!(!md || !json, "choose either --json or --markdown");
+    let form = match (json, md) {
+        (true, _) => Form::Json,
+        (_, true) => Form::Markdown,
+        _ => Form::Text,
+    };
     ensure!(
         revision.is_none() || task.is_some(),
         "--revision needs a task"
@@ -224,10 +230,10 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
     let search = args.text("search");
     let past = match (timeline, turns, search) {
         (false, None, None) => None,
-        (true, None, None) => Some(Past::Timeline),
+        (true, range, None) => Some(Past::Timeline(range)),
         (false, Some(range), None) => Some(Past::Turns(range)),
-        (false, None, Some(text)) => Some(Past::Search(text)),
-        _ => bail!("choose one of --timeline, --turns and --search"),
+        (false, range, Some(text)) => Some(Past::Search(text, range)),
+        (true, _, Some(_)) => bail!("choose --timeline or --search"),
     };
     ensure!(
         past.is_none() || (task.is_some() && revision.is_none()),
@@ -258,7 +264,7 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
         Some(if transcript {
             handoff::transcripts(store, p, id)?
         } else if let Some(past) = &past {
-            handoff::past(store, p, id, past)?
+            handoff::past(store, p, id, past, form)?
         } else {
             handoff::read(store, p, id, revision)?
         })
@@ -271,7 +277,9 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
             println!("No open handovers in this project.");
         } else {
             for row in rows {
-                summary(&row);
+                let mut line = String::new();
+                render::summary(&mut line, &row);
+                print!("{line}");
             }
         }
         let done = handoff::completed(store, p)?;
@@ -283,436 +291,12 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
         }
         return Ok(());
     };
-    if json {
-        println!("{}", serde_json::to_string(&entry)?);
-    } else if let Some(value) = entry {
-        show(&value, md);
+    if let Some(value) = entry {
+        print!("{}", form.print(&value));
+    } else if json {
+        println!("null");
     } else {
         println!("No current handover. Run brain resume to inspect open tasks.");
     }
     Ok(())
-}
-
-fn label(v: &Value) -> String {
-    let id = v["task"].as_str().unwrap_or("handover");
-    let rev = v["revision"]
-        .as_i64()
-        .map(|n| format!(" r{n}"))
-        .unwrap_or_default();
-    format!("{id}{rev}")
-}
-
-fn summary(v: &Value) {
-    let status = v["status"]
-        .as_str()
-        .map(|s| format!(" · {s}"))
-        .unwrap_or_default();
-    // A request can have several lines, and a list one for each task.
-    let line = |key: &str| {
-        let words = v[key].as_str()?.split_whitespace();
-        Some(words.collect::<Vec<_>>().join(" "))
-    };
-    let goal = line("goal").unwrap_or_default();
-    println!("{}{status} · {goal}", label(v));
-    let age = v["updated_at"].as_i64().map(|at| policy::age(now() - at));
-    let turn = v["last_turn"].as_str().filter(|t| v["status"] != *t);
-    let facts = [
-        v["age"].as_str().map(String::from).or(age),
-        v["client"].as_str().map(String::from),
-        turn.map(|t| format!("last turn {t}")),
-    ];
-    let facts: Vec<_> = facts.into_iter().flatten().collect();
-    println!("    {}", facts.join(" · "));
-    for (key, name) in [("first_request", "first"), ("latest_request", "latest")] {
-        if let Some(text) = line(key).filter(|t| *t != goal) {
-            println!("    {name}: {text}");
-        }
-    }
-}
-
-// Indented Markdown blocks keep prior agent text literal, including code fences.
-fn show(v: &Value, md: bool) {
-    if let Some(choices) = v["options"].as_array() {
-        println!("Choose a task and run the command below it.");
-        for c in choices {
-            summary(c);
-            println!("    {}", c["open"].as_str().unwrap_or_default());
-        }
-        if let (Some(more), Some(list)) = (v["more"].as_u64(), v["list"].as_str()) {
-            println!("{more} more: {list}");
-        }
-        return;
-    }
-    if let Some(files) = v["transcripts"].as_array() {
-        return pointers(v, files);
-    }
-    let title = label(v);
-    let kind = v["kind"].as_str().unwrap_or("handover");
-    let about = v["about"]
-        .as_str()
-        .unwrap_or("Verify the current request and checkout before acting.");
-    if md {
-        println!("# Handover · {title}\n\n{kind} · {about}\n");
-    } else {
-        println!("{title} · {kind}");
-    }
-    for (key, field) in [
-        ("reason", "Review"),
-        ("latest_request", "Latest request"),
-        ("previous_request", "Previous request"),
-        ("first_request", "First request"),
-        ("first_request_shortened", "First one shortened"),
-        ("turns", "Captured turns"),
-        ("dropped", "Dropped turns"),
-        ("files_edited", "Files edited"),
-        ("files_edited_more", "More files edited"),
-        ("last_command", "Last command"),
-        ("dropped_tools", "Dropped tool calls"),
-        ("trail_omitted", "Tool calls left out"),
-        ("status", "Status"),
-        ("goal", "Goal"),
-        ("progress", "Saved progress"),
-        ("reported_reply", "Reported reply"),
-        ("excerpts_only", "Shortened text"),
-        ("evidence", "Reported evidence"),
-        ("next_step", "Next check"),
-        ("unverified_next", "Unverified plan"),
-        ("unblock_condition", "Unblock when"),
-        ("source", "Source"),
-        ("latest_source", "Last session"),
-        ("head", "Recorded HEAD"),
-        ("files", "Tracked files"),
-        ("changed_files", "Changed files"),
-        ("files_from_trail", "Edited, not named"),
-        ("head_changed", "HEAD changed"),
-    ] {
-        let val = match &v[key] {
-            Value::String(s) => s.clone(),
-            Value::Array(a) if !a.is_empty() => a
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", "),
-            Value::Bool(b) => b.to_string(),
-            Value::Number(n) if n.as_i64() != Some(0) => n.to_string(),
-            edited @ Value::Object(_) if key == "files_from_trail" => files_seen(edited),
-            call @ Value::Object(_) => format!(
-                "{} ({})",
-                call["command"].as_str().unwrap_or_default(),
-                outcome(call)
-            ),
-            _ => continue,
-        };
-        let val = if key == "reason" {
-            explain(&val).to_owned()
-        } else {
-            val.replace(char::is_control, " ")
-        };
-        if md {
-            println!("## {field}\n\n    {val}\n");
-        } else {
-            println!("  {field:<19} {val}");
-        }
-    }
-    for (key, field) in [
-        ("history", "Full history"),
-        ("turn", "Turn"),
-        ("transcript", "Client transcripts"),
-    ] {
-        if !md && let Some(text) = v[key].as_str() {
-            println!("  {field:<19} {text}");
-        }
-    }
-    let hits = v["hits"].as_array();
-    if let Some(entries) = v["timeline"].as_array().or(hits) {
-        let name = match hits {
-            Some(_) => "Found",
-            None if v["outline"] == true => "Outline",
-            None => "Timeline",
-        };
-        println!(
-            "{}",
-            if md {
-                format!("## {name}\n")
-            } else {
-                format!("\n{name}\n")
-            }
-        );
-        for entry in entries {
-            moment(entry, md);
-        }
-        if entries.is_empty() {
-            let what = if hits.is_some() {
-                "This text is not"
-            } else {
-                "No turns or checkpoints"
-            };
-            println!("{what} on record.");
-        }
-    }
-    if let Some(more) = v["more"].as_u64().filter(|n| *n > 0) {
-        println!("{more} more hits");
-    }
-    if let Some(rest) = v["rest"].as_str() {
-        println!("The rest: {rest}");
-    }
-}
-
-/// The edited files that a checkpoint did not name, with what became of them.
-fn files_seen(v: &Value) -> String {
-    let changed = v["changed"].as_array();
-    let names = v["files"].as_array().into_iter().flatten();
-    let mut all: Vec<_> = names
-        .filter_map(|name| {
-            let differs = changed.is_some_and(|c| c.contains(name));
-            Some(format!(
-                "{}{}",
-                name.as_str()?,
-                if differs { " (changed since)" } else { "" }
-            ))
-        })
-        .collect();
-    if let Some(more) = v["more"].as_u64().filter(|n| *n > 0) {
-        all.push(format!("{more} more"));
-    }
-    all.join(", ")
-}
-
-/// Where the clients keep their own files, with what a stat says about each now.
-fn pointers(v: &Value, files: &[Value]) {
-    println!("{} · transcripts", label(v));
-    println!("  {}", v["about"].as_str().unwrap_or_default());
-    for f in files {
-        let size = |key: &str| match f[key].as_u64() {
-            Some(n) => format!("{n} bytes"),
-            None => "no file".into(),
-        };
-        let now = match f["exists"].as_bool() {
-            Some(true) => size("size"),
-            Some(false) => "missing".into(),
-            None => "cannot tell".into(),
-        };
-        let at = utc(f["recorded_at"].as_i64().unwrap_or(0));
-        println!("\n{}", f["source"].as_str().unwrap_or_default());
-        println!("  Path      {}", f["path"].as_str().unwrap_or_default());
-        println!("  Recorded  {} at {at}", size("recorded_size"));
-        println!("  Now       {now}");
-    }
-    if files.is_empty() {
-        println!("\nNo client named a session file for this task.");
-    }
-}
-
-/// How a tool call went, as far as the client said.
-fn outcome(call: &Value) -> String {
-    let phase = call["phase"].as_str().unwrap_or("unknown");
-    let mut text = match &call["exit"] {
-        Value::Null => phase.into(),
-        Value::Number(code) => format!("{phase}, exit {code}"),
-        _ => format!("{phase}, exit unknown"),
-    };
-    if call["omitted"] == true {
-        text += ", arguments omitted";
-    }
-    text
-}
-
-/// What was done in a turn, in short.
-fn digest(did: &Value) -> Vec<String> {
-    let number = |key: &str| did[key].as_u64().filter(|n| *n > 0);
-    let mut all = Vec::new();
-    if let Some(n) = number("commands") {
-        let failed = number("failed").map(|n| format!(", {n} failed"));
-        all.push(format!("{n} commands{}", failed.unwrap_or_default()));
-    }
-    let names = did["files"].as_array().into_iter().flatten();
-    let mut files: Vec<_> = names.filter_map(Value::as_str).map(String::from).collect();
-    files.extend(number("files_more").map(|n| format!("{n} more")));
-    if !files.is_empty() {
-        all.push(format!("edited {}", files.join(", ")));
-    }
-    if let Some(n) = number("checkpoints") {
-        all.push(format!("{n} checkpoints"));
-    }
-    if let Some(n) = number("between") {
-        all.push(format!("{n} calls between turns"));
-    }
-    if !did["incomplete"].is_null() {
-        all.push("some calls are gone".into());
-    }
-    all
-}
-
-/// Entries that stand for several others, and hits of a search.
-fn other(v: &Value) -> Option<(Vec<String>, Vec<String>)> {
-    let time = |key: &str| utc(v[key].as_i64().unwrap_or(0));
-    let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
-    let count = v["count"].as_u64().unwrap_or(0);
-    let source = v["source"].as_str().map(String::from);
-    if v["in"].is_string() {
-        let mut title = vec![time("at"), format!("Turn {}", v["turn"]), text("in")];
-        title.extend(source);
-        return Some((title, vec![text("text")]));
-    }
-    Some(match v["type"].as_str()? {
-        "range" => {
-            let turns = format!("Turns {}", text("turns"));
-            (
-                vec![format!("{} to {}", time("from"), time("to")), turns],
-                digest(v),
-            )
-        }
-        "dropped" => {
-            let turns = format!("Turns {}", text("turns"));
-            (vec![turns, format!("{count} dropped")], vec![])
-        }
-        "checkpoints" => {
-            let title = format!("Checkpoints r{}", text("revisions"));
-            (vec![time("at"), title, format!("{count} in all")], vec![])
-        }
-        "tools" => {
-            let mut title = vec![format!("After turn {}, in no turn on record", v["after"])];
-            title.extend(source);
-            (title, vec![])
-        }
-        _ => return None,
-    })
-}
-
-/// One entry of a timeline, an outline or a search.
-fn moment(v: &Value, md: bool) {
-    let text = |key: &str| v[key].as_str().map(|s| s.replace(char::is_control, " "));
-    // What an outline adds to an entry: what was done, and how to read it all.
-    let close = || {
-        let indent = if md { "    " } else { "  " };
-        let did = if v["did"].is_object() { &v["did"] } else { v };
-        let mut lines = Vec::new();
-        if v["type"] == "turn" || v["did"].is_object() {
-            lines.extend(
-                digest(did)
-                    .into_iter()
-                    .map(|line| format!("did       {line}")),
-            );
-        }
-        for ran in did["ran"].as_array().into_iter().flatten() {
-            let command = ran["command"].as_str().unwrap_or_default();
-            lines.push(format!("ran       {command} ({})", outcome(ran)));
-        }
-        if did["shortened"] == true && v["did"].is_object() {
-            lines.push("ran       more than is listed here".into());
-        }
-        lines.extend(text("read").map(|command| format!("read      {command}")));
-        for line in lines {
-            println!("{indent}{}", line.replace(char::is_control, " "));
-        }
-        println!();
-    };
-    if let Some((title, lines)) = other(v) {
-        let title = title.join(" · ");
-        println!("{}", if md { format!("### {title}\n") } else { title });
-        for line in lines {
-            let line = line.replace(char::is_control, " ");
-            println!("{}{line}", if md { "    " } else { "  " });
-        }
-        return close();
-    }
-    if v["type"] == "tool" {
-        let mut what: Vec<_> = text("command").into_iter().collect();
-        let files = v["files"].as_array().into_iter().flatten();
-        what.extend(files.filter_map(Value::as_str).map(String::from));
-        if v["outside"] == true {
-            what.push("a file outside the checkout".into());
-        }
-        if what.is_empty() {
-            what.push("a file whose name was left out".into());
-        }
-        let what = what.join(", ").replace(char::is_control, " ");
-        let time = utc(v["at"].as_i64().unwrap_or(0));
-        let mut title = vec![time, text("tool").unwrap_or_default(), outcome(v)];
-        title.extend(text("source"));
-        if v["shortened"] == true {
-            title.push("shortened".into());
-        }
-        let title = title.join(" · ");
-        if md {
-            println!("### {title}\n\n    {what}\n");
-        } else {
-            println!("{title}\n  {what}\n");
-        }
-        return;
-    }
-    let kind = match (v["revision"].as_i64(), v.get("request")) {
-        (Some(n), _) => format!("Checkpoint r{n}"),
-        (None, Some(_)) => "Request".into(),
-        (None, None) => "Continued without a new request".into(),
-    };
-    let mut title = vec![utc(v["at"].as_i64().unwrap_or(0)), kind];
-    title.extend(v["turn"].as_u64().map(|n| format!("turn {n}")));
-    title.extend(["status", "end", "source"].into_iter().filter_map(text));
-    if v["shortened"] == true {
-        title.push("shortened".into());
-    }
-    let title = title.join(" · ");
-    println!("{}", if md { format!("### {title}\n") } else { title });
-    for key in ["request", "reply", "progress", "evidence"] {
-        if let Some(value) = text(key) {
-            println!("{}{key:<9} {value}", if md { "    " } else { "  " });
-        }
-    }
-    close();
-}
-
-/// Days to a calendar date, after Howard Hinnant's civil_from_days.
-fn utc(ms: i64) -> String {
-    let (days, secs) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000) / 1000);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let (hour, minute, second) = (secs / 3600, secs / 60 % 60, secs % 60);
-    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
-}
-
-fn explain(reason: &str) -> &str {
-    match reason {
-        "blocked" => "The task is blocked.",
-        "completed" => "This task is already complete.",
-        "files_changed" => "Named files changed or are unreadable. Inspect the diff.",
-        "head_changed" => "The recorded Git commit differs from this checkout.",
-        "head_unknown" => "Git HEAD could not be verified.",
-        "no_files_tracked" => "The writer did not name files to check.",
-        "unverified_checkpoint" => "This revision has no current turn information.",
-        "newer_request" => "A later request supersedes the recorded next step.",
-        "newer_unanswered_request" => "The newer request has no confirmed answer.",
-        "interrupted" => "The previous agent was interrupted.",
-        "unanswered_request" => "The latest request has no confirmed answer.",
-        "unconfirmed_turn" => "The answer could not be matched to a user turn.",
-        "incomplete_capture" => "Some context is missing or was deliberately omitted.",
-        "concurrent_work" => "Two sessions diverged. Review both handovers.",
-        "missed_event" => {
-            "A hook failed to record work. Check the source session, then run brain install --here."
-        }
-        "open_full_record" => "Read the full handover by task ID.",
-        _ => reason,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn times_read_as_calendar_dates() {
-        for (secs, text) in [
-            (0, "1970-01-01 00:00:00 UTC"),
-            (951_782_400, "2000-02-29 00:00:00 UTC"),
-            (1_735_689_599, "2024-12-31 23:59:59 UTC"),
-            (4_107_542_400, "2100-03-01 00:00:00 UTC"),
-        ] {
-            assert_eq!(super::utc(secs * 1000), text);
-        }
-    }
 }

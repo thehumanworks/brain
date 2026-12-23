@@ -561,7 +561,7 @@ pub(super) struct Did {
     #[serde(skip_serializing_if = "is_zero")]
     pub commands: usize,
     #[serde(skip_serializing_if = "is_zero")]
-    pub failed: usize,
+    pub failures: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub edits: usize,
     /// Edited files, the latest first.
@@ -569,9 +569,12 @@ pub(super) struct Did {
     pub files: Vec<Excerpt>,
     #[serde(skip_serializing_if = "is_zero")]
     pub files_more: usize,
-    /// Failed commands first, then the others, each the latest first.
+    /// The last commands that failed, in the order in which they ran.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub ran: Vec<Ran>,
+    pub failed: Vec<Ran>,
+    /// The last of the others, in the same order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last: Vec<Ran>,
     /// Entries were gone before this was written, so it counts too few.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
@@ -608,7 +611,7 @@ impl Did {
         };
         let mut did = Self {
             commands: shell().count(),
-            failed: failed().count(),
+            failures: failed().count(),
             edits: edits().count(),
             files_more: edits().map(|e| e.unnamed).sum(),
             incomplete,
@@ -640,7 +643,12 @@ impl Did {
                 omitted: event.omitted,
             };
             // The same command with the same end says nothing new.
-            if did.ran.contains(&ran) {
+            let same = if event.phase == Step::Failed {
+                &mut did.failed
+            } else {
+                &mut did.last
+            };
+            if same.contains(&ran) {
                 continue;
             }
             if size(&ran) > room {
@@ -648,13 +656,11 @@ impl Did {
                 break;
             }
             room -= size(&ran);
-            did.ran.push(ran);
+            same.push(ran);
         }
+        did.failed.reverse();
+        did.last.reverse();
         did
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.commands + self.edits + self.files.len() + self.files_more == 0 && !self.incomplete
     }
 
     pub fn calls(&self) -> usize {

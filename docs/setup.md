@@ -92,9 +92,8 @@ approval. Until you approve the new ones, everything else works as before.
 The version after 0.5.0 adds no hook, so there is nothing new to approve. Run
 `brain install` to update the two skills. It reads journals of 0.4.0 and 0.5.0
 as they are, and those versions can still use a journal it has written. They do not
-know the history files, and 0.4.0 drops the turns of a task that it changes. If you
-go back to one of them, a task that it completes leaves its file behind. Run `brain uninstall --here` with the newer version first,
-or delete the files named `index.db.tasks.history-…`.
+know the history files, and 0.4.0 drops the turns of a task that it changes.
+To go back to one of them, see [Roll back](#roll-back).
 
 A one-use lookup rechecks the saved reference and writes its consumption
 to SQLite. The default workspace-write sandbox can read a home-directory
@@ -144,6 +143,14 @@ browser, service commands and self-update are absent from the Rust build.
 Use your package manager for updates.
 
 ### Roll back
+
+To go back to Brain 0.5.0, run `brain uninstall --claude --codex --pi` with the current version before
+you replace it, and `brain install` with 0.5.0 afterwards. 0.5.0 does not know the
+newer skills and the newer Pi extension. It refuses to replace them, and its own
+`brain uninstall` leaves them where they are. The journal stays. A task that 0.5.0
+completes leaves its history file behind, so run `brain uninstall --here` first in
+projects whose history should go, or delete the files named
+`index.db.tasks.history-…`.
 
 To go back to Brain 0.4.0, run `brain uninstall` with the current version before
 you replace it. The tool hooks call `brain _trail`, which 0.4.0 does not have. If

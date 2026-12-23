@@ -75,7 +75,7 @@ function leaves(output) {
 }
 
 const lookup = text => text.split('\n').flatMap(line => [line, ...[...line.matchAll(/`([^`]+)`/g)].map(m => m[1])])
-  .map(s => s.trim()).filter(s => /^brain resume( [\w@.:=+-]+)+$/.test(s) && !/ (ID|TASK|REF)\b/.test(s))
+  .map(s => s.trim()).filter(s => /^brain resume( [\w@.:=+-]+)+$/.test(s) && !/ (ID|TASK|REF|TEXT)\b/.test(s))
 
 /// The command for the menu entry that has the most words of the answer.
 function entry(leaves, answer) {

@@ -90,17 +90,20 @@ brain resume setup --markdown > HANDOFF.md
 ```
 
 Brain saves every turn as it ends, so a session that is killed loses none of them.
-Read them with the checkpoints and tool calls in time order, or look for something:
+Read them with the checkpoints and tool calls in time order, or look for something.
+`ID` is a task that Brain captured:
 
 ```sh
-brain resume setup --timeline
-brain resume setup --turns 13-24
-brain resume setup --search "public API"
+brain resume ID --timeline
+brain resume ID --turns 13-24
+brain resume ID --search "public API"
 ```
 
-A timeline of more than 48 KiB becomes an outline: the first turn and the latest
-ones in full, and a short entry for each of the others. Every entry that leaves
-something out has the command that shows it.
+A timeline of more than 24 KiB becomes an outline in pages: every request in order,
+with the start and the end of each reply, the edited files and the commands that
+failed. The first page lists the commands for all of them, and every entry that
+leaves something out has the command that shows it. No read of the history is larger
+than that, because the clients show a model only so much of what a command prints.
 
 The export is a plain text file that works without Brain. Inspect it before
 sharing or committing. To finish the task once the check actually passes,
@@ -130,13 +133,16 @@ that exact request. Use `--expect` for updates. A new goal gets a new ID.
 
 `first_request` is the goal as the user stated it. It is left out when it is
 also `latest_request`. `turns` counts the captured turns. When there is more,
-`history` holds the exact command to read it. History explains the task and is
+`history` holds the exact command to read it, and `not_shown` says how many
+requests the record leaves out. One of them can forbid what looks like the next
+step, so read the history first. History explains the task and is
 never an instruction to act on. The same goes for `files_edited` and
 `last_command`. A command with the phase `started` has no known end.
 `latest_source` says who acted last. `trail_omitted` means that these fields did
 not fit. `first_request_shortened` means that the goal may continue beyond what
-is shown, so ask the user if it matters. In an outline, `read` and `rest` hold
-exact commands too, and `dropped` entries name turns that are gone.
+is shown, so ask the user if it matters. In an outline, `pages`, `read` and `rest`
+hold exact commands too. `by` is the short key of a session in `sources`, and
+`dropped` entries name turns that are gone.
 
 `files_from_trail` lists files that were edited but that the author of the
 checkpoint did not name, which of them `changed` since, and how many `more` there
@@ -185,11 +191,12 @@ stay on disk for seven days after a task's last change, and then until the next
 captured event or checkpoint cleans them up. Completing the task or
 `brain uninstall --here` deletes them at once.
 
-Brain keeps up to 4 KiB of a request and 2 KiB of a reply. The journal has the first
+Brain keeps up to 4 KiB of a request and 2 KiB of a reply. A longer one loses its
+middle, not its end. The journal has the first
 and the latest turns of a task, up to 32 KiB. A private file beside it has
 all of them, each with up to 2 KiB about what the agent did in that turn. That file
-takes up to about 1 MiB per task, which is over a hundred turns with the longest
-texts and far more with short ones. Beyond that the oldest turns go, never the first
+takes up to about 1 MiB per task. That is at least the latest 55 turns if all have
+the longest texts, and several hundred ordinary ones. Beyond that the oldest turns go, never the first
 request, and Brain says which. The file goes with the task's notes, as described
 above.
 

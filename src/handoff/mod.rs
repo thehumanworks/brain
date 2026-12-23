@@ -15,6 +15,7 @@ use crate::{
     journal::{self, Checkpoint, Save},
     policy::{COMPLETED_NAMES, COMPLETED_WINDOW, TRANSCRIPT_NOTE},
     project::Project,
+    render::Form,
     store::{self, Store, now},
 };
 use anyhow::{Context, Result, ensure};
@@ -94,21 +95,21 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
     found.verify(p);
     found.follow(store, p);
     let mut out = found.detail(store.gap(p))?;
-    if let Some(command) = found.history(store, p) {
-        out["history"] = json!(command);
-    }
+    found.point(store, p, &mut out);
     Ok(out)
 }
 
 /// A read of the history of a task.
 pub enum Past<'a> {
     /// The full read plus every turn, checkpoint and tool call, or an outline.
-    Timeline,
+    /// With a range always the outline of these turns.
+    Timeline(Option<Range>),
     Turns(Range),
-    Search(&'a str),
+    Search(&'a str, Option<Range>),
 }
 
-pub fn past(store: &Store, p: &Project, handle: &str, wanted: &Past) -> Result<Value> {
+/// `form` is how the caller prints it, because a read has a size limit.
+pub fn past(store: &Store, p: &Project, handle: &str, wanted: &Past, form: Form) -> Result<Value> {
     let db = store
         .existing(false)?
         .context("no handovers in this project")?;
@@ -119,21 +120,22 @@ pub fn past(store: &Store, p: &Project, handle: &str, wanted: &Past) -> Result<V
     let saves = journal::history(&tx, p, handle)?;
     drop(tx);
     found.follow(store, p);
-    if matches!(wanted, Past::Timeline) {
+    if matches!(wanted, Past::Timeline(_)) {
         found.verify(p);
     }
-    let reader = found.reader(store, p, &saves);
-    match wanted {
+    let reader = found.reader(store, p, &saves, form);
+    let range = match wanted {
         Past::Turns(range) => return reader.turns(*range),
-        Past::Search(text) => return reader.search(text),
-        Past::Timeline => (),
-    }
+        Past::Search(text, range) => return reader.search(text, *range),
+        Past::Timeline(range) => *range,
+    };
     let pointed = found.pointed(store, p);
     let transcript = pointed.then(|| {
         let args = ["resume", handle, "--transcript", "--json"];
-        view::command(store, &args)
+        let shown = if form == Form::Json { 4 } else { 3 };
+        view::command(store, &args[..shown])
     });
-    reader.timeline(found.detail(store.gap(p))?, transcript.flatten())
+    reader.timeline(found.detail(store.gap(p))?, transcript.flatten(), range)
 }
 
 /// The only read that shows where the clients keep their own session files.
@@ -183,9 +185,7 @@ pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>
     entry.verify(p);
     entry.follow(store, p);
     let mut out = entry.detail(false)?;
-    if let Some(command) = entry.history(store, p) {
-        out["history"] = json!(command);
-    }
+    entry.point(store, p, &mut out);
     out["turn"] = json!(turn);
     Ok(Some(out))
 }
