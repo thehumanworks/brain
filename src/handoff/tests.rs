@@ -3927,22 +3927,22 @@ fn a_very_long_task_keeps_every_request() -> Result<()> {
     assert_eq!(entries(&some), all[99..103]);
     assert!(some["pages"].is_null() && some["rest"].is_string());
 
-    // In between, only the end of the replies has to go.
-    let middle = |turns: usize| {
-        let f = Fixture::new(false);
-        for turn in 0..turns {
-            f.submit((turn % 200) as u8, &format!("{turn} {}", &filler[..900]));
-            f.event("sender", "Stop", (turn % 200) as u8, &filler);
+    // As a task grows, the end of the replies goes first.
+    let f = Fixture::new(false);
+    let mut seen = Vec::new();
+    for turn in 1..=200 {
+        f.submit(turn, &format!("{turn} {}", &filler[..900]));
+        f.event("sender", "Stop", turn, &filler);
+        if turn >= 80 && turn % 4 == 0 {
+            let page = entries(&f.past(&f.draft(), Past::Timeline(None)));
+            let any = |key: &str, mark: &str| {
+                page.iter().any(|t| t[key].as_str().unwrap().contains(mark))
+            };
+            seen.push((any("reply", " …] "), any("request", " [… ")));
         }
-        let pages = f.outline(&f.draft(), Form::Json);
-        let all: Vec<_> = pages.iter().flat_map(entries).collect();
-        let whole = |t: &Value| !t["request"].as_str().unwrap().contains(" [… ");
-        let tail = |t: &Value| t["reply"].as_str().unwrap().contains(" …] ");
-        (all.iter().all(whole), all.iter().any(tail))
-    };
-    assert_eq!(middle(120), (true, true));
-    assert_eq!(middle(140), (true, false));
-    assert_eq!(middle(160), (false, false));
+    }
+    seen.dedup();
+    assert_eq!(seen, [(true, false), (false, false), (false, true)]);
 
     // With fewer turns there is room for more of each.
     let f = Fixture::new(false);
