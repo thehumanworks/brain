@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { networkInterfaces } from 'node:os'
 import { dirname } from 'node:path'
@@ -250,6 +250,17 @@ trust_level = "trusted"
     const seen = JSON.parse(story).timeline.filter(e => e.type === 'tool')
     assert.deepEqual(seen.map(e => [e.tool, e.command ?? e.files.join(), e.phase, e.exit].filter(v => v != null).join(' ')).slice(0, 3), did[from])
     assert(!story.includes(secret))
+    // Without the trail, only what the end of the first turn saved is left.
+    const trails = readdirSync(dirname(db)).filter(name => name.includes('.trail-')).map(name => `${dirname(db)}/${name}`)
+    assert(trails.length)
+    for (const path of trails) renameSync(path, path.replace('.trail-', '.aside-'))
+    const [first] = JSON.parse(brain('resume', task, '--turns', '1', '--json')).timeline
+    for (const path of trails) renameSync(path.replace('.trail-', '.aside-'), path)
+    assert.equal(first.reply, answer)
+    assert.deepEqual(first.did.files, ['made.txt'])
+    assert.equal(first.did.commands, did[from].filter(line => /bash/i.test(line)).length)
+    assert(did[from].some(line => line.includes(first.did.last[0].command)), JSON.stringify(first.did))
+    if (!testedBatch.has(from)) console.log(`PASS ${from}  saved what it did with its turn`)
     // Run batch mode only after trusting this client's hooks interactively.
     if (!testedBatch.has(from)) {
       const before = brain('resume', '--json')
@@ -285,7 +296,7 @@ trust_level = "trusted"
     server.close()
     server.closeAllConnections()
     // A fresh Codex home can contain hundreds of MB of local runtime files.
-    rmSync(home, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true, maxRetries: 9 })
   }
 }
 

@@ -7,26 +7,25 @@ use super::{
     events::skip,
     gate::{Excerpt, Kept},
     records::{Gone, Note, Session},
+    sidecar::{self, append, draft, older, remove, remove_rest, same_file, swap, write},
 };
 use crate::{
     journal::valid_source,
     policy::{
-        CLEANUP_BATCH, EDITED_FILES, MAX_FILES, NOTE_LIFETIME, TOOL_EVENT_LIMIT, TRAIL_HEAD_LIMIT,
-        TRAIL_LIMIT, TRAIL_LINE_LIMIT, TURN_ID_LIMIT, tool_hooks,
+        EDITED_FILES, MAX_FILES, TOOL_EVENT_LIMIT, TRAIL_HEAD_LIMIT, TRAIL_LIMIT, TRAIL_LINE_LIMIT,
+        TURN_DIGEST_LIMIT, TURN_ID_LIMIT, tool_hooks,
     },
     project::Project,
-    store::{Store, digest, now, suffix},
+    store::{Store, digest, now},
 };
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
-    io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -169,56 +168,13 @@ fn checkout(p: &Project) -> Option<String> {
     Some(short(&digest(p.top.to_str()?)))
 }
 
-/// The older half. Together the two files hold at most `TRAIL_LIMIT`.
-fn older(path: &Path) -> PathBuf {
-    suffix(path, ".old")
-}
-
-fn append(path: &Path, create: bool) -> io::Result<fs::File> {
-    let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    flags |= OFlags::NONBLOCK;
-    if create {
-        flags |= OFlags::CREATE;
-    }
-    let file = fs::File::from(open(path, flags, Mode::RUSR | Mode::WUSR)?);
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(file)
-}
-
-/// One write per line. It starts on a new line, so a torn one before it is
-/// the only one lost.
-fn write(mut file: &fs::File, line: &Line) -> io::Result<()> {
-    file.write_all(format!("\n{}\n", serde_json::to_string(line)?).as_bytes())
-}
-
-fn lines(path: &Path) -> Vec<Line> {
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut bytes = Vec::new();
-    if let Ok(fd) = open(path, flags, Mode::empty()) {
-        // Concurrent hooks can push a file a little over its share.
-        let _ = fs::File::from(fd)
-            .take(2 * TRAIL_LIMIT as u64)
-            .read_to_end(&mut bytes);
-    }
-    bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
-        .collect()
-}
-
-fn same_file(file: &fs::File, path: &Path) -> bool {
-    let id = |m: fs::Metadata| (m.dev(), m.ino());
-    file.metadata().map(id).ok() == fs::symlink_metadata(path).map(id).ok()
-}
-
 /// Both files, oldest line first.
 fn both(path: &Path) -> (Vec<Line>, Vec<Line>) {
-    // An interrupted rotation leaves two names for one file.
-    let twin = fs::File::open(path).is_ok_and(|f| same_file(&f, &older(path)));
-    let old = if twin { vec![] } else { lines(&older(path)) };
-    (old, lines(path))
+    sidecar::both(path, TRAIL_LIMIT)
+}
+
+fn full(file: &fs::File) -> bool {
+    sidecar::full(file, TRAIL_LIMIT)
 }
 
 /// The mark that covers each event. The turn decides, because a hook can still
@@ -334,55 +290,7 @@ fn rotate(path: &Path, file: &fs::File) -> Option<()> {
             .min_by_key(|e| e.files.last().map(|f| f.at))?
             .drop_last();
     }
-    // Rename over both names. There is always a file to append to, and a hook
-    // that still holds the full one writes where a reader looks.
-    let next = draft(path, &[Line::Mark(head)])?;
-    let link = suffix(path, &format!(".{}", std::process::id()));
-    let linked = fs::hard_link(path, &link).and_then(|()| fs::rename(&link, older(path)));
-    // A rename does nothing if both names already lead to the same file.
-    let _ = fs::remove_file(&link);
-    if linked.is_err() {
-        // Not every filesystem has hard links.
-        fs::rename(path, older(path)).ok()?;
-    }
-    next.persist(path).ok()?;
-    Some(())
-}
-
-/// Named like the trail, so that cleanup also finds one a crash left behind.
-fn draft(path: &Path, lines: &[Line]) -> Option<tempfile::NamedTempFile> {
-    let mut prefix = path.file_name()?.to_owned();
-    prefix.push(".");
-    let file = tempfile::Builder::new()
-        .prefix(&prefix)
-        .tempfile_in(path.parent()?)
-        .ok()?;
-    lines
-        .iter()
-        .try_for_each(|line| write(file.as_file(), line))
-        .ok()?;
-    Some(file)
-}
-
-fn full(file: &fs::File) -> bool {
-    file.metadata()
-        .is_ok_and(|m| m.len() >= TRAIL_LIMIT as u64 / 2)
-}
-
-/// The other files of this trail, such as the older half and what a rotation
-/// left behind.
-fn remove_rest(path: &Path, keep: &[PathBuf]) {
-    let all = path.parent().and_then(|dir| beside(dir, path).ok());
-    for file in all.into_iter().flatten() {
-        if file != path && !keep.contains(&file) {
-            let _ = fs::remove_file(file);
-        }
-    }
-}
-
-fn remove(path: &Path) {
-    let _ = fs::remove_file(path);
-    remove_rest(path, &[]);
+    swap(path, draft(path, &[Line::Mark(head)])?)
 }
 
 /// The session's tool calls belong to this note from here on. Call it under the
@@ -422,7 +330,7 @@ pub(super) fn mark(
             let file = append(&path, create)?;
             let known = file.metadata()?.len() > 0;
             for line in marks.iter().skip(known.into()).flatten() {
-                write(&file, line)?;
+                write(&file, std::slice::from_ref(line))?;
             }
             if same_file(&file, &path) {
                 if full(&file) {
@@ -519,7 +427,7 @@ fn try_record(store: &Store, harness: &str, data: &Value) -> Option<()> {
         event.unnamed += 1;
         event.shortened = true;
     }
-    write(&file, &line).ok()?;
+    write(&file, &[line]).ok()?;
     if full(&file) {
         rotate(&path, &file);
     }
@@ -637,7 +545,146 @@ fn inside(p: &Project, cwd: &Path, raw: &str) -> Place {
 pub(super) struct Trail {
     calls: Vec<(String, Event)>,
     edits: Edits,
+    /// The same edits with the session that made each.
+    edited: Vec<(String, Edit)>,
+    /// Sessions that lost entries, and up to which moment.
+    gone: BTreeMap<String, i64>,
     pub dropped: usize,
+}
+
+/// What the agent did in one turn. It stays when the entries it sums up go.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Did {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub commands: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failures: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub edits: usize,
+    /// Edited files, the latest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Excerpt>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_more: usize,
+    /// The last commands that failed, in the order in which they ran.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<Ran>,
+    /// The last of the others, in the same order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last: Vec<Ran>,
+    /// Entries were gone before this was written, so it counts too few.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// There were more commands or files than fit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shortened: bool,
+    /// A file outside the checkout was edited. Its name is not stored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Ran {
+    pub command: Excerpt,
+    phase: Step,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shortened: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    omitted: bool,
+}
+
+fn size(value: &impl Serialize) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |s| s.len() + 1)
+}
+
+impl Did {
+    /// `calls` are those of one turn, oldest first. `edited` are the files whose
+    /// entries may be gone already, the latest first.
+    fn of(calls: &[&Event], edited: &[&Excerpt], incomplete: bool) -> Self {
+        let shell = || calls.iter().rev().filter(|e| e.command.is_some());
+        let failed = || shell().filter(|e| e.phase == Step::Failed);
+        let edits = || {
+            let all = calls.iter().rev().filter(|e| e.command.is_none());
+            all.filter(|e| e.phase == Step::Ok)
+        };
+        let mut did = Self {
+            commands: shell().count(),
+            failures: failed().count(),
+            edits: edits().count(),
+            files_more: edits().map(|e| e.unnamed).sum(),
+            incomplete,
+            outside: edits().any(|e| e.outside),
+            ..Self::default()
+        };
+        // Names get half of the room, so that a wide edit cannot hide a failure.
+        let mut room = (TURN_DIGEST_LIMIT / 2).saturating_sub(size(&did));
+        let mut seen = HashSet::new();
+        let names = edits().flat_map(|e| e.files.iter().rev());
+        for name in names.chain(edited.iter().copied()) {
+            if !seen.insert(&**name) {
+                continue;
+            }
+            if size(name) <= room {
+                room -= size(name);
+                did.files.push(name.clone());
+            } else {
+                did.files_more += 1;
+                did.shortened = true;
+            }
+        }
+        room += TURN_DIGEST_LIMIT / 2;
+        for event in failed().chain(shell().filter(|e| e.phase != Step::Failed)) {
+            let ran = Ran {
+                command: event.command.clone().expect("a shell command"),
+                phase: event.phase,
+                exit: event.exit,
+                shortened: event.shortened,
+                omitted: event.omitted,
+            };
+            // The same command with the same end says nothing new.
+            let same = if event.phase == Step::Failed {
+                &mut did.failed
+            } else {
+                &mut did.last
+            };
+            if same.contains(&ran) {
+                continue;
+            }
+            if size(&ran) > room {
+                did.shortened = true;
+                break;
+            }
+            room -= size(&ran);
+            same.push(ran);
+        }
+        did.failed.reverse();
+        did.last.reverse();
+        // The names of the fields and the marks take room as well.
+        while size(&did) > TURN_DIGEST_LIMIT {
+            did.shortened = true;
+            if !did.last.is_empty() {
+                did.last.remove(0);
+            } else if did.files.pop().is_some() {
+                did.files_more += 1;
+            } else {
+                break;
+            }
+        }
+        did
+    }
+
+    pub fn calls(&self) -> usize {
+        self.commands + self.edits
+    }
+
+    /// Some text of a command or some name of a file is not here.
+    pub fn partial(&self) -> bool {
+        let mut ran = self.failed.iter().chain(&self.last);
+        self.outside || self.files_more > 0 || ran.any(|r| r.shortened || r.omitted)
+    }
 }
 
 impl Trail {
@@ -649,7 +696,7 @@ impl Trail {
         Self::load(store, p, &n.sources(), id)
     }
 
-    fn load(store: &Store, p: &Project, sources: &BTreeSet<String>, note: &str) -> Self {
+    pub fn load(store: &Store, p: &Project, sources: &BTreeSet<String>, note: &str) -> Self {
         let mut trail = Self::default();
         for source in sources {
             let (mut all, new) = both(&store.trail(p, source));
@@ -659,10 +706,18 @@ impl Trail {
                 Line::Mark(m) => m.dropped.get(note),
                 Line::Event(_) => None,
             });
-            trail.dropped += dropped.max().unwrap_or(&0);
+            let dropped = *dropped.max().unwrap_or(&0);
+            trail.dropped += dropped;
+            // The oldest file begins with the mark that held when it did.
+            if let Some(Line::Mark(first)) = all.first().filter(|_| dropped > 0) {
+                trail.gone.insert(source.clone(), first.at);
+            }
             let calls = calls(&all, note);
             let edits = Edits::of(note, all.iter(), &calls);
-            edits.files.into_iter().for_each(|e| trail.edits.add(e));
+            for edit in edits.files {
+                trail.edited.push((source.clone(), edit.clone()));
+                trail.edits.add(edit);
+            }
             trail.edits.more += edits.more;
             trail
                 .calls
@@ -671,7 +726,45 @@ impl Trail {
         trail.calls.sort_by_key(|(_, e)| e.at);
         let edits = &mut trail.edits.files;
         edits.sort_by_key(|e| std::cmp::Reverse(e.at));
+        trail.edited.sort_by_key(|(_, e)| std::cmp::Reverse(e.at));
         trail
+    }
+
+    pub fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    /// The session and the time of one entry.
+    pub fn when(&self, call: usize) -> (&str, i64) {
+        let (source, event) = &self.calls[call];
+        (source, event.at)
+    }
+
+    /// The session and the time of every edited file.
+    pub fn edited(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.edited.iter().map(|(source, e)| (&**source, e.at))
+    }
+
+    /// Sum up the entries and the edited files of one turn, given by their place.
+    /// `since` is when it began.
+    pub fn digest(&self, calls: &[usize], edited: &[usize], source: &str, since: i64) -> Did {
+        let calls: Vec<_> = calls.iter().map(|i| &self.calls[*i].1).collect();
+        let edited: Vec<_> = edited.iter().map(|i| &self.edited[*i].1.name).collect();
+        let incomplete = self.gone.get(source).is_some_and(|gone| *gone >= since);
+        Did::of(&calls, &edited, incomplete)
+    }
+
+    /// The text a search looks at, for one entry.
+    pub fn text(&self, call: usize) -> impl Iterator<Item = (&'static str, &Excerpt)> {
+        let event = &self.calls[call].1;
+        let command = event.command.iter().map(|c| ("command", c));
+        command.chain(event.files.iter().map(|f| ("file", f)))
+    }
+
+    /// That text is not all there was.
+    pub fn partial(&self, call: usize) -> bool {
+        let event = &self.calls[call].1;
+        event.shortened || event.omitted || event.outside
     }
 
     pub fn is_empty(&self) -> bool {
@@ -714,16 +807,16 @@ impl Trail {
         Some(event.shown())
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = (i64, Value)> {
-        self.calls.iter().map(|(source, event)| {
-            let mut entry = json!({"type":"tool","at":event.at,"source":source,"tool":event.tool});
-            let shown = event.shown();
-            entry
-                .as_object_mut()
-                .unwrap()
-                .extend(shown.as_object().unwrap().clone());
-            (event.at, entry)
-        })
+    /// One entry as a reader sees it.
+    pub fn entry(&self, call: usize) -> (i64, Value) {
+        let (source, event) = &self.calls[call];
+        let mut entry = json!({"type":"tool","at":event.at,"source":source,"tool":event.tool});
+        let shown = event.shown();
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(shown.as_object().unwrap().clone());
+        (event.at, entry)
     }
 }
 
@@ -753,16 +846,15 @@ impl Event {
     }
 }
 
-/// Follow the journal's own cleanup, under its lock.
-pub(super) fn tidy(store: &Store, gone: &[Gone], now: i64) {
-    gone.iter().for_each(|note| forget(store, note));
-    sweep(store, now);
-}
-
-/// Delete one note's events. Call it under the journal lock.
+/// Delete one note's events, or give them to the note that took it over. Call it
+/// under the journal lock.
 pub(super) fn forget(store: &Store, gone: &Gone) {
     for source in &gone.sources {
         let path = store.trail_of(&gone.project, source);
+        if let Some(to) = &gone.into {
+            rename(&path, &gone.note, to);
+            continue;
+        }
         remove_rest(&path, &[older(&path)]);
         let (old, new) = both(&path);
         let all: Vec<_> = old.iter().chain(&new).cloned().collect();
@@ -808,11 +900,9 @@ fn replace(path: &Path, lines: &[Line]) {
     }
 }
 
-/// What this session did for one note now belongs to another. Call it under the
-/// journal lock.
-pub(super) fn rename(store: &Store, p: &Project, source: &str, from: &str, to: &str) {
-    let path = store.trail(p, source);
-    let (old, new) = both(&path);
+/// What this session did for one note now belongs to another.
+fn rename(path: &Path, from: &str, to: &str) {
+    let (old, new) = both(path);
     let mut all: Vec<_> = old.into_iter().chain(new).collect();
     let mut found = false;
     for line in &mut all {
@@ -834,66 +924,11 @@ pub(super) fn rename(store: &Store, p: &Project, source: &str, from: &str, to: &
         }
     }
     if found {
-        replace(&path, &all);
+        replace(path, &all);
     }
 }
 
-/// Every trail of a project, deleted together with its notes.
-pub fn forget_project(store: &Store, p: &Project) -> io::Result<()> {
-    let Some(dir) = store.path.parent() else {
-        return Ok(());
-    };
-    for path in beside(dir, &store.trail_prefix(p.key()))? {
-        // A rotation or another cleanup can be faster.
-        gone(fs::remove_file(path))?;
-    }
-    Ok(())
-}
-
-fn gone(result: io::Result<()>) -> io::Result<()> {
-    result.or_else(|e| match e.kind() {
-        io::ErrorKind::NotFound => Ok(()),
-        _ => Err(e),
-    })
-}
-
-/// Files of the journal that start like this.
-fn beside(dir: &Path, prefix: &Path) -> io::Result<Vec<PathBuf>> {
-    let prefix = prefix.file_name().unwrap_or_default().as_encoded_bytes();
-    let mut found = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
-        entries => entries?,
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().as_encoded_bytes().starts_with(prefix) {
-            found.push(entry.path());
-        }
-    }
-    Ok(found)
-}
-
-/// Trails of sessions that did nothing for as long as a note lives. This also
-/// finds what no note leads to any more.
-fn sweep(store: &Store, now: i64) {
-    let dir = store.path.parent();
-    let Some(files) = dir.and_then(|d| beside(d, &suffix(&store.path, ".trail-")).ok()) else {
-        return;
-    };
-    let idle = |path: &Path| {
-        // The older half lives as long as the newer one.
-        let name = path.to_str().and_then(|s| s.strip_suffix(".old"));
-        let meta = name
-            .and_then(|current| fs::symlink_metadata(current).ok())
-            .or_else(|| fs::symlink_metadata(path).ok());
-        let changed = meta.and_then(|m| m.modified().ok()?.duration_since(UNIX_EPOCH).ok());
-        changed.is_some_and(|t| now - t.as_millis() as i64 >= NOTE_LIFETIME)
-    };
-    // The older half first, or it would outlive the file that dates it.
-    let mut idle: Vec<_> = files.into_iter().filter(|path| idle(path)).collect();
-    idle.sort_by_key(|path| !path.to_string_lossy().ends_with(".old"));
-    for path in idle.iter().take(CLEANUP_BATCH as usize) {
-        let _ = fs::remove_file(path);
-    }
+/// Every trail of a project. The notes stay.
+pub(super) fn forget_all(store: &Store, project: &str) -> io::Result<()> {
+    sidecar::remove_all(&store.trail_prefix(project))
 }

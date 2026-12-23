@@ -75,7 +75,7 @@ function leaves(output) {
 }
 
 const lookup = text => text.split('\n').flatMap(line => [line, ...[...line.matchAll(/`([^`]+)`/g)].map(m => m[1])])
-  .map(s => s.trim()).filter(s => /^brain resume( [\w@.:=-]+)+$/.test(s) && !/ (ID|TASK|REF)\b/.test(s))
+  .map(s => s.trim()).filter(s => /^brain resume( [\w@.:=+-]+)+$/.test(s) && !/ (ID|TASK|REF|TEXT)\b/.test(s))
 
 /// The command for the menu entry that has the most words of the answer.
 function entry(leaves, answer) {
@@ -109,7 +109,7 @@ export function scripted({ cwd } = {}) {
     const answer = asked > 0 && messages.slice(asked, schema ? -1 : undefined)
       .find(m => m.role === 'user' && m.content[0].type === 'text')?.content[0].text
     const choose = menu && !answer
-    const wanted = lookup(first)
+    const wanted = lookup(first), pages = []
     for (const d of read) {
       const value = key => d.leaves.find(l => l.key === key)?.text
       if (d.command.includes('--open') && d.output.trim() === 'null') wanted.push('brain resume --json')
@@ -119,14 +119,16 @@ export function scripted({ cwd } = {}) {
         continue
       }
       for (const l of d.leaves) {
-        wanted.push(...lookup(l.text))
+        // The pages of a history come before its single turns.
+        const next = /^(pages\.\d+|rest|full)$/.test(l.key) ? pages : wanted
+        next.push(...lookup(l.text))
         // Files of the checkout, such as those the last agent edited.
         if (/^(files|files_edited|changed_files|files_from_trail\.files)\.\d+$/.test(l.key) && cwd && existsSync(join(cwd, l.text))) wanted.push('cat ' + l.text)
         for (const [path] of l.text.matchAll(/(?:~|(?<![\w.]))\/[^\s"'`]+\.(?:jsonl|json|md|txt)\b/g)) wanted.push('cat ' + path)
       }
     }
     for (const [name] of prompt.matchAll(/[\w./-]+\.\w+/g)) if (cwd && existsSync(join(cwd, name))) wanted.push('cat ' + name)
-    const next = wanted.find(c => !ran.has(c))
+    const next = [...pages, ...wanted].find(c => !ran.has(c))
     if (next && !schema) return { content: [{ type: 'tool_use', id: `scripted_${done.length}`, name: 'shell', input: { command: next } }] }
 
     const known = done.filter(d => !d.failed && d.command !== menu?.command).flatMap(d => leaves(d.output)).filter(l => !ACTION.test(l.key)).map(l => l.text).join('\n')
@@ -160,7 +162,7 @@ export function scripted({ cwd } = {}) {
     const turn = results.at(-2).match(/"turn":"(\w+)"/)?.[1]
     const said = blocks.filter(b => b.role === 'assistant' && b.type === 'text').map(b => b.text)
     const file = results.at(-1).match(/^ ?M +(\S+)$/m)?.[1]
-    return call(`brain checkpoint unfinished-work --goal ${quote(prompts[0], 240)} --progress ${quote([...said, ...results.slice(0, -2)].join(' / '), 400)} --next ${quote(said.at(-1)?.split(/(?<=\.) /).at(-1) ?? results.at(-3), 240)}${file ? ` --file ${file}` : ''}${turn ? ` --turn ${turn}` : ''} --json`)
+    return call(`brain checkpoint unfinished-work --goal ${quote(prompts[0], 200)} --progress ${quote([...said, ...results.slice(0, -2)].join(' / '), 400)} --next ${quote(said.at(-1)?.split(/(?<=\.) /).at(-1) ?? results.at(-3), 240)}${file ? ` --file ${file}` : ''}${turn ? ` --turn ${turn}` : ''} --json`)
   }
 
   return {

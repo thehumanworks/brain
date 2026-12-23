@@ -261,21 +261,26 @@ fn replaces_unedited_files_from_the_previous_release() {
             include_str!("fixtures/install/brain-checkpoint-v0.4.txt"),
         ),
     ];
-    let extension = |args: Value| {
+    let extension = |text: &str, args: Value| {
         let marker = "const BRAIN = \"brain\";\nconst ARGS = [\"_hook\", \"pi\"];";
-        let text = include_str!("fixtures/install/pi-v0.4.txt");
         assert!(text.contains(marker));
         text.replace(
             marker,
             &format!("const BRAIN = \"/old/bin/brain\";\nconst ARGS = {args};"),
         )
     };
-    let plain = extension(json!(["_hook", "pi"]));
+    let v04 = include_str!("fixtures/install/pi-v0.4.txt");
+    let v05 = include_str!("fixtures/install/pi-v0.5.txt");
+    let plain = extension(v04, json!(["_hook", "pi"]));
     for (pi, args) in [
         (&plain, json!(["_hook", "pi"])),
         (
-            &extension(json!(["--db", "/my db", "_hook", "pi"])),
+            &extension(v04, json!(["--db", "/my db", "_hook", "pi"])),
             json!(["--db", "/my db", "_hook", "pi"]),
+        ),
+        (
+            &extension(v05, json!(["_hook", "pi"])),
+            json!(["_hook", "pi"]),
         ),
     ] {
         let home = Home::new();
@@ -290,7 +295,7 @@ fn replaces_unedited_files_from_the_previous_release() {
         home.run(&["install", "--pi"]);
         let now = home.read(PI);
         assert!(now.contains(&format!("const ARGS = {args};")) && !now.contains("/old/bin"));
-        assert!(now.contains("slice(0, 8192)"));
+        assert!(now.contains("const HALF = 65536;"));
         for (path, text) in old {
             assert_ne!(home.read(path), text);
         }
@@ -341,6 +346,57 @@ fn replaces_unedited_files_from_the_previous_release() {
     home.write(PI, &plain);
     home.run(&["uninstall", "--pi"]);
     assert!(!home.file(PI).exists());
+    // Only the skills changed since 0.5.0, so nobody has to approve a hook again.
+    for agent in ["claude", "codex", "pi"] {
+        let home = Home::new();
+        let install = format!("--{agent}");
+        home.run(&["install", &install]);
+        let dir = if agent == "pi" {
+            ".pi/agent".into()
+        } else {
+            format!(".{agent}")
+        };
+        let hooks = match agent {
+            "claude" => CLAUDE,
+            "codex" => CODEX,
+            _ => PI,
+        };
+        let before = home.read(hooks);
+        if agent == "pi" {
+            // 0.5.0 sent only the start of a long text.
+            let old = before.replace("const HALF = 65536;", "const HALF = 4096;");
+            assert_ne!(old, before);
+        }
+        let skill = |name: &str| format!("{dir}/skills/{name}/SKILL.md");
+        let released = [
+            (
+                skill("brain-resume"),
+                include_str!("fixtures/install/brain-resume-v0.5.txt"),
+            ),
+            (
+                skill("brain-checkpoint"),
+                include_str!("fixtures/install/brain-checkpoint-v0.5.txt"),
+            ),
+        ];
+        let current = released.each_ref().map(|(path, _)| home.read(path));
+        for (path, text) in &released {
+            home.write(path, text);
+        }
+        let said = home.fails(&["install", "--check", &install]);
+        assert!(said.contains("out of date"), "{said}");
+        let said = home.run(&["install", &install]);
+        assert!(!said.contains("hook commands"), "{said}");
+        assert_eq!(home.read(hooks), before);
+        for ((path, text), current) in released.iter().zip(&current) {
+            assert_ne!(current, text);
+            assert_eq!(home.read(path), *current);
+        }
+        // One that the user edited stays.
+        let own = format!("{}Mine.\n", released[0].1);
+        home.write(&released[0].0, &own);
+        home.fails(&["install", &install]);
+        assert_eq!(home.read(&released[0].0), own);
+    }
     let edited = plain + "// local edit\n";
     home.write(PI, &edited);
     home.fails(&["install", "--pi"]);

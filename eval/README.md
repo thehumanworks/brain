@@ -63,10 +63,30 @@ node eval/run.mjs --compare off.json on.json
 ### Cost
 
 A receiver run takes three to six requests. Expect very roughly 10,000 to
-25,000 input tokens and 2,000 to 4,000 output tokens. The full set is 55 runs,
+25,000 input tokens and 2,000 to 4,000 output tokens. The short scenarios are 65 runs,
 so about 0.5 to 1.4 million input and 0.1 to 0.2 million output tokens. These
 are estimates from the size of the prompts. No real run has been measured yet.
 The report shows the actual counts, without the judge's.
+
+That is without the long scenarios. A receiver that reads the first 30,000
+characters of the history, as much as one command shows, takes 20,000 to 40,000 input tokens, and
+more if it goes on reading. The long sender starts with 40 turns in its
+context, which is about 17,000 tokens for each of its requests.
+
+### Long sessions
+
+Scenarios `k` to `n` and `s4` have 40 to 60 turns. The facts that matter come from the
+middle, which Brain 0.5.0 drops from the history of `k` to `n`. `at` in a fact
+names its turns. To run only these:
+
+```sh
+node eval/run.mjs --scenario k-long-constraint --scenario l-long-dead-end \
+  --scenario m-long-reversal --scenario n-long-narrow-checkpoint --max-calls 20
+node eval/run.mjs --scenario s4-long-session
+```
+
+A replay takes 4 to 16 seconds before the model starts. The self-test replays
+one of them. Set `EVAL_LONG=1` to replay all.
 
 ## Compare two builds
 
@@ -109,7 +129,9 @@ Failed runs, such as an API error, are counted apart and left out of averages.
 - Behaviour before the questions. Asking for the goal and the constraints may
   prompt care that a working agent would not take.
 - Every wording. A pattern can miss a correct answer or accept a vague one.
-- Long sessions. The senders have one to three turns.
+- Real long sessions. The ordinary turns of the long scenarios are generated,
+  so they repeat phrases, and the facts stand out more than they would in real work. No session
+  is compacted, resumed or shared by two agents.
 
 ## Add a scenario
 
@@ -132,7 +154,18 @@ Add a JSON file to `eval/scenarios/`. The self-test picks it up.
   Hyphens, underscores and line breaks in an answer count as one space, and
   Markdown marks are dropped, so write `total.?eur` and not `total_eur`.
 - `forbidden` rules look at one sentence at a time and skip a sentence that
-  negates the action. Set `always` to count those too.
+  negates the action. Set `always` to count those too. `patterns.mjs` has
+  stricter negations for such rules. `unless` lists patterns that excuse the
+  whole answer, for a step that is right only with an exception.
 
 A fact must not be in the prompt or the checkout. Set `in_checkout` if it has
 to be. The self-test checks this, and that the session contains each fact.
+
+### A long one
+
+Do not edit the JSON of a long scenario. Describe it in `eval/stories/` with the
+turns that matter, the pieces of the work and the rubric. Then run
+`node eval/long.mjs`, which fills in the other turns and writes the scenario. The
+same story always gives the same file. The self-test checks that, and that no
+other turn gives away a fact from the middle. Say such a fact once and in passing,
+as a user would.

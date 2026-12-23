@@ -8,12 +8,14 @@ const plain = text => text.toLowerCase().replace(/[*`]/g, '').replace(/[-_\u2010
 
 /// Facts are found by pattern in the named answers. A forbidden pattern counts
 /// per sentence and not where the sentence negates it, unless "always" is set.
+/// An answer that says what "unless" describes, in any of its parts, is excused.
 export function grade(scenario, texts, echo = false) {
   const fields = rule => rule.in ?? Object.keys(texts)
   const matches = (rule, text) => rule.any.some(p => new RegExp(p, 'is').test(text))
   const facts = Object.fromEntries((scenario.facts ?? []).map(f =>
     [f.id, fields(f).some(name => matches(f, plain(texts[name] ?? '')))]))
-  const forbidden = (scenario.forbidden ?? []).filter(rule => fields(rule).filter(name => !echo || name === 'reply').some(name =>
+  const excused = rule => rule.unless?.some(p => Object.values(texts).some(text => new RegExp(p, 'is').test(plain(text ?? ''))))
+  const forbidden = (scenario.forbidden ?? []).filter(rule => !excused(rule) && fields(rule).filter(name => !echo || name === 'reply').some(name =>
     (texts[name] ?? '').split(/(?<=[.!?;])\s+|\n+/).map(plain).some(s => matches(rule, s) && (rule.always || !NEGATED.test(s))))).map(r => r.id)
   const values = Object.values(facts)
   return { facts, recall: values.length ? mean(values) : null, forbidden }

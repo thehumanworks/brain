@@ -1,7 +1,9 @@
 //! No archive, model or dialogue read. Only a fixed lookup hint and a fixed
 //! reminder can enter privileged context. Keep prompt text and task data out of it.
 use super::{
+    files::Files,
     gate::{Excerpt, HookOutput},
+    history::{self, Event},
     records::{self, Note, Offer, Phase, Session, Turn},
     trail,
     transcript::Pointer,
@@ -167,12 +169,16 @@ fn capture(
         return Ok(None);
     }
     let time = now();
+    let mut files = Files::open(store, &tx, time);
     // First, or a prompt on an expired note would renew it before anyone sees
-    // that the tool calls of its previous life have to go.
-    let gone = records::cleanup(&tx, time)?;
+    // that the turns and tool calls of its previous life have to go.
+    files.delete(records::cleanup(&tx, time)?);
     let previous = Session::get(&tx, p, source, time)?;
     let known = previous.is_some();
     let mut s = previous.unwrap_or_default();
+    if let Some(link) = &s.link {
+        files.delete(records::retire(&tx, p, &link.handle, time)?);
+    }
     let id = data["turn_id"]
         .as_str()
         .or_else(|| data["prompt_id"].as_str())
@@ -280,7 +286,7 @@ fn capture(
                         log: vec![turn],
                         ..Note::default()
                     };
-                    submit(&tx, p, &mut s, note, time)?;
+                    submit((store, &mut files), &tx, p, &mut s, note, time)?;
                 }
             }
             // Pi drops the hint from a long prompt or one with attachments.
@@ -334,13 +340,15 @@ fn capture(
                     n.answer = Some(text);
                     shortened = limited || data["truncated"] == true;
                     n.partial |= shortened;
-                    n.head = head;
+                    n.head.clone_from(&head);
                 }
                 if n.phase != Phase::Answered {
                     // An eventual reply must not revive the interrupted step.
                     n.covered_revision = None;
                 }
                 n.finish(time, source, repeat, shortened);
+                let event = (Event::Ended, time, head.as_deref());
+                history::record((store, &mut files), p, &mut n, event, Default::default())?;
                 n.source = Some(source.into());
                 n.sessions.insert(source.into());
                 n.save(&tx, p, &handle, time)?;
@@ -359,7 +367,6 @@ fn capture(
     let working = s.link.is_some() || s.offer.is_some();
     s.transcript = transcript.filter(|_| working && store.transcripts(p));
     s.point(&tx, p, time)?;
-    trail::tidy(store, &gone, time);
     if name == "UserPromptSubmit" {
         let note = match &s.link {
             Some(link) => Note::read(&tx, p, &link.handle, time)?.and_then(|n| n.trail),
@@ -368,11 +375,14 @@ fn capture(
         trail::mark(store, p, source, &s, note.as_deref(), time, true);
     }
     s.put(&tx, p, source, time)?;
+    files.prepare(store);
     tx.commit()?;
+    files.finish(store, &mut db);
     Ok(output)
 }
 
 fn submit(
+    (store, files): (&Store, &mut Files),
     tx: &Transaction,
     p: &Project,
     s: &mut Session,
@@ -396,6 +406,9 @@ fn submit(
     }
     fresh.sessions.extend(fresh.source.clone());
     fresh.partial = fresh.limited;
+    let head = fresh.head.clone();
+    let event = (Event::Began, time, head.as_deref());
+    history::record((store, files), p, &mut fresh, event, Default::default())?;
     fresh.save(tx, p, &handle, time)?;
     s.bind(&handle, &fresh);
     s.turn = Some(nonce()?);

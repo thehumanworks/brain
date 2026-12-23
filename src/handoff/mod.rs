@@ -2,8 +2,12 @@
 //! The only transition that creates a binding in a receiving session is a
 //! successful, checked open. Selecting a candidate does not claim the task.
 mod events;
+mod files;
 mod gate;
+mod history;
+mod outline;
 mod records;
+mod sidecar;
 mod trail;
 mod transcript;
 mod view;
@@ -12,9 +16,12 @@ use crate::{
     journal::{self, Checkpoint, Save},
     policy::{COMPLETED_NAMES, COMPLETED_WINDOW, TRANSCRIPT_NOTE},
     project::Project,
+    render::Form,
     store::{self, Store, now},
 };
 use anyhow::{Context, Result, ensure};
+use files::Files;
+use history::Event;
 use records::{Note, Session};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
@@ -22,7 +29,9 @@ use trail::Trail;
 use view::{Candidate, select, stamp};
 
 pub use events::hook;
-pub use trail::{forget_project, record};
+pub use files::{Erase, catch_up, settle};
+pub use outline::Range;
+pub use trail::record;
 
 pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
     let Some(db) = store.existing(false)? else {
@@ -77,14 +86,21 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
     found.verify(p);
     found.follow(store, p);
     let mut out = found.detail(store.gap(p))?;
-    if let Some(command) = found.history(store, p) {
-        out["history"] = json!(command);
-    }
+    found.point(store, p, &mut out);
     Ok(out)
 }
 
-/// The full read plus every turn and checkpoint Brain still has.
-pub fn timeline(store: &Store, p: &Project, handle: &str) -> Result<Value> {
+/// A read of the history of a task.
+pub enum Past<'a> {
+    /// The full read plus every turn, checkpoint and tool call, or an outline.
+    /// With a range always the outline of these turns.
+    Timeline(Option<Range>),
+    Turns(Range),
+    Search(&'a str, Option<Range>),
+}
+
+/// `form` is how the caller prints it, because a read has a size limit.
+pub fn past(store: &Store, p: &Project, handle: &str, wanted: &Past, form: Form) -> Result<Value> {
     let db = store
         .existing(false)?
         .context("no handovers in this project")?;
@@ -92,19 +108,25 @@ pub fn timeline(store: &Store, p: &Project, handle: &str) -> Result<Value> {
     store::check_identity(&tx, p)?;
     let mut found =
         Candidate::read(&tx, p, handle, now())?.context("no matching handover in this project")?;
-    let revisions = journal::history(&tx, p, handle)?;
+    let saves = journal::history(&tx, p, handle)?;
     drop(tx);
-    found.verify(p);
     found.follow(store, p);
-    let mut out = found.detail(store.gap(p))?;
-    out["timeline"] = json!(found.timeline(&revisions));
-    out["dropped"] = json!(found.note.as_ref().map_or(0, |n| n.dropped));
-    if found.pointed(store, p)
-        && let Some(command) = view::command(store, &["resume", handle, "--transcript", "--json"])
-    {
-        out["transcript"] = json!(command);
+    if matches!(wanted, Past::Timeline(_)) {
+        found.verify(p);
     }
-    Ok(out)
+    let reader = found.reader(store, p, &saves, form);
+    let range = match wanted {
+        Past::Turns(range) => return reader.turns(*range),
+        Past::Search(text, range) => return reader.search(text, *range),
+        Past::Timeline(range) => *range,
+    };
+    let pointed = found.pointed(store, p);
+    let transcript = pointed.then(|| {
+        let args = ["resume", handle, "--transcript", "--json"];
+        let shown = if form == Form::Json { 4 } else { 3 };
+        view::command(store, &args[..shown])
+    });
+    reader.timeline(found.detail(store.gap(p))?, transcript.flatten(), range)
 }
 
 /// The only read that shows where the clients keep their own session files.
@@ -154,6 +176,7 @@ pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>
     entry.verify(p);
     entry.follow(store, p);
     let mut out = entry.detail(false)?;
+    entry.point(store, p, &mut out);
     out["turn"] = json!(turn);
     Ok(Some(out))
 }
@@ -188,8 +211,9 @@ fn checkpoint_with(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let time = now();
     store::remember_identity(&tx, p)?;
-    let gone = records::cleanup(&tx, time)?;
-    trail::tidy(store, &gone, time);
+    let mut files = Files::open(store, &tx, time);
+    files.delete(records::cleanup(&tx, time)?);
+    files.delete(records::retire(&tx, p, &edit.task, time)?);
     if let Some(token) = turn {
         ensure!(
             !store.gap(p) && store::enabled(&tx, p)?,
@@ -259,9 +283,7 @@ fn checkpoint_with(
     if saved.status == "done" {
         // Completed tasks are terminal and cannot absorb future work.
         note.sessions.extend(edit.source.clone());
-        if let Some(gone) = note.gone(p.key()) {
-            trail::forget(store, &gone);
-        }
+        files.delete(note.gone(p.key()));
         Session::unpoint(&tx, p.key(), &edit.task, &note.sources())?;
         Session::clear_task(&tx, p, &edit.task)?;
         tx.execute(
@@ -287,6 +309,8 @@ fn checkpoint_with(
             note.source = edit.source.clone();
         }
         note.sessions.extend(edit.source.clone());
+        let event = (Event::None, time, None);
+        history::record((store, &mut files), p, &mut note, event, Default::default())?;
         note.save(&tx, p, &edit.task, time)?;
         if attach && let Some(s) = &mut session {
             s.bind(&edit.task, &note);
@@ -298,7 +322,9 @@ fn checkpoint_with(
         trail::mark(store, p, source, s, mine, time, false);
         s.put(&tx, p, source, time)?;
     }
+    files.prepare(store);
     tx.commit()?;
+    files.finish(store, &mut db);
     Ok(saved)
 }
 
@@ -405,6 +431,7 @@ fn open_with(
     if store.gap(p) || stamp(&checked.entries)? != stamp(&pending.entries)? {
         return Ok(None);
     }
+    let mut files = Files::open(store, &tx, time);
     let s = &mut checked.session;
     s.offer = None;
     // Any entry uses up the menu.
@@ -417,8 +444,8 @@ fn open_with(
         let note = checked.entries.pop().and_then(|c| c.note);
         let mut note = note.context("missing draft")?;
         if let Some(menu) = menu
-            && let Some((joined, trail)) = s.fold(
-                &tx,
+            && let Some(joined) = s.fold(
+                (&tx, store, &mut files),
                 p,
                 source,
                 menu.shown,
@@ -426,9 +453,6 @@ fn open_with(
                 time,
             )?
         {
-            if let (Some(from), Some(to)) = (trail, &joined.trail) {
-                trail::rename(store, p, source, &from, to);
-            }
             note = joined;
         }
         s.bind(&entry.handle, &note);
@@ -447,7 +471,9 @@ fn open_with(
         result
     };
     s.put(&tx, p, source, time)?;
+    files.prepare(store);
     tx.commit()?;
+    files.finish(store, &mut db);
     Ok(Some(result))
 }
 

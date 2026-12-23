@@ -21,7 +21,15 @@ impl Args {
         let args = Parser::new(&spec)
             .without_running_commands()
             .explain(argv)
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| {
+                // The parser took the text to search for as options.
+                let mut pairs = argv.windows(2);
+                let text = pairs.find_map(|w| (w[0] == "--search").then_some(&w[1]));
+                match text.filter(|t| t.starts_with('-') && !t.starts_with("--")) {
+                    Some(text) => anyhow!("{e}. Write --search={text} to search for that"),
+                    None => anyhow!("{e}"),
+                }
+            })?;
         for err in &args.errors {
             match err {
                 UsageErr::Version(version) => {
@@ -170,7 +178,7 @@ fn help(spec: &Spec, cmd: &SpecCommand) {
             "Use --next while active or blocked. Completion requires --evidence and is final."
         );
         println!(
-            "Without --file, a save tracks the previous files and those this session edited, up to {}.",
+            "Without --file, a save keeps the files named before, up to {}. Others that were edited are only listed as evidence.",
             policy::count(policy::MAX_FILES)
         );
         println!(

@@ -1,7 +1,8 @@
 //! Brain keeps the 0.3 journal path. New tables are additive and never touch the
 //! archive. A read (including an unconfigured hook) must not create a database.
 use crate::{
-    handoff, journal,
+    handoff::{self, Erase},
+    journal,
     policy::{COMMAND_WAIT, HOOK_WAIT},
     project::{Project, same_identity},
 };
@@ -165,8 +166,16 @@ impl Store {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let db = self.connection(writable, wait)?;
-        let version = schema_version(&db)?;
+        let mut db = self.connection(writable, wait)?;
+        let mut version = schema_version(&db);
+        if !writable && version.as_ref().is_err_and(interrupted) {
+            // A writer was killed during its commit. SQLite undoes that at the next
+            // access, but only through a connection that can write.
+            schema_version(&self.connection(true, wait)?)?;
+            db = self.connection(false, wait)?;
+            version = schema_version(&db);
+        }
+        let version = version?;
         if version == 0 && (writable || !has_revisions(&db)?) {
             return Ok(None);
         }
@@ -258,6 +267,16 @@ impl Store {
         self.trail_of(project.key(), source)
     }
 
+    pub(crate) fn history_prefix(&self, project: &str) -> PathBuf {
+        suffix(&self.path, &format!(".history-{}-", digest(project)))
+    }
+
+    /// The turns of one task. `id` is random and stays when a draft gets a name.
+    /// See handoff/history.rs.
+    pub(crate) fn history_of(&self, project: &str, id: &str) -> PathBuf {
+        suffix(&self.history_prefix(project), id)
+    }
+
     /// A busy journal must not make a missed prompt look like a successful save.
     pub fn mark_gap(&self, project: &Project) {
         let _ = mark(&self.gap_path(project));
@@ -283,7 +302,7 @@ impl Store {
         }
         unmark(&marker)?;
         let Some(mut db) = self.existing(true)? else {
-            return Ok(handoff::forget_project(self, project)?);
+            return Ok(Erase::All.files(self, project.key())?);
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for sql in [
@@ -292,8 +311,9 @@ impl Store {
         ] {
             tx.execute(sql, [project.key()])?;
         }
-        handoff::forget_project(self, project)?;
-        Ok(tx.commit()?)
+        Erase::Calls.owe(&tx, project.key())?;
+        tx.commit()?;
+        self.settle(&mut db)
     }
 
     /// Whether hooks capture here. An error means the journal could not say.
@@ -328,9 +348,22 @@ impl Store {
         if !enable {
             unmark(&self.marker(TRANSCRIPTS, project))?;
             if !self.path.try_exists()? {
-                return Ok(handoff::forget_project(self, project)?);
+                return Ok(Erase::All.files(self, project.key())?);
             }
         }
+        let mut db = self.commit_enrollment(project, enable)?;
+        self.settle(&mut db)
+    }
+
+    /// The files go after the commit, because a commit can fail.
+    fn settle(&self, db: &mut Connection) -> Result<()> {
+        handoff::settle(self, db).context(
+            "the change is saved, but recorded turns or tool calls can still be on disk. The next brain command tries again to delete them",
+        )
+    }
+
+    /// Everything about an enrollment that can still fail without a trace.
+    pub(crate) fn commit_enrollment(&self, project: &Project, enable: bool) -> Result<Connection> {
         let identity = project.identity()?;
         let mut db = self.init()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -361,7 +394,7 @@ impl Store {
             // append-only journal is retained for explicit inspection.
             tx.execute("DELETE FROM session_links WHERE project=?1", [key])?;
             tx.execute("DELETE FROM handoffs WHERE project=?1", [key])?;
-            handoff::forget_project(self, project)?;
+            Erase::All.owe(&tx, key)?;
         }
         tx.execute("INSERT INTO projects VALUES (?1,?2,?3)
                     ON CONFLICT(project) DO UPDATE SET identity=excluded.identity, enabled=excluded.enabled",
@@ -370,8 +403,15 @@ impl Store {
         if gap {
             unmark(&self.gap_path(project))?;
         }
-        Ok(())
+        Ok(db)
     }
+}
+
+fn interrupted(e: &anyhow::Error) -> bool {
+    let code = e
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error);
+    code.is_some_and(|e| i32::from(e.extended_code) == rusqlite::ffi::SQLITE_READONLY_ROLLBACK)
 }
 
 pub fn schema_version(db: &Connection) -> Result<i64> {
@@ -556,6 +596,45 @@ mod tests {
             assert!(other.init().is_err());
             assert!(other.existing(false).is_err());
         }
+        Ok(())
+    }
+
+    // policy: record.interrupted
+    #[test]
+    fn a_read_undoes_a_commit_that_was_cut_off() -> Result<()> {
+        let t = tempdir()?;
+        let store = Store::resolve(t.path().join("base").to_str())?;
+        let project = Project::discover(t.path())?;
+        store.enroll(&project, true)?;
+        let mut db = store.init()?;
+        let fill = "x".repeat(1000);
+        for i in 0..200 {
+            db.execute(
+                "INSERT INTO session_links(project,source,updated,data) VALUES('p',?1,1,?2)",
+                params![i, fill],
+            )?;
+        }
+        // With no room in memory SQLite writes to the file before the commit, so
+        // a copy of both files is what a kill leaves.
+        db.execute_batch("PRAGMA cache_size=1; PRAGMA cache_spill=1;")?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE session_links SET data='cut off'", [])?;
+        let killed = Store::resolve(t.path().join("killed").to_str())?;
+        for end in ["-journal", ""] {
+            fs::copy(suffix(&store.path, end), suffix(&killed.path, end))?;
+        }
+        drop(tx);
+        let bare = killed.connection(false, COMMAND_WAIT)?;
+        assert!(interrupted(&schema_version(&bare).unwrap_err()));
+        let count = |db: &Connection| {
+            db.query_row(
+                "SELECT count(*) FROM session_links WHERE data='cut off'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(count(&killed.existing(false)?.unwrap())?, 0);
+        killed.check(&project)?;
         Ok(())
     }
 

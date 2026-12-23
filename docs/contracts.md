@@ -17,7 +17,11 @@ assumption, a disclosure, a known limit or advice.
 | Named checkpoint | no expiry |
 | Request | 4 KiB |
 | Reply | 2 KiB |
-| History of a task | 32 KiB |
+| Turns of a task in the journal | 32 KiB |
+| Turns of a task in its history file | about 1 MiB |
+| Summary of what was done in a turn | 2 KiB |
+| One read of the history | 24 KiB |
+| Turns found by one search | 20 |
 | Command | 240 bytes |
 | Tool calls of a session | about 64 KiB |
 | Opened record | 8 KiB |
@@ -103,16 +107,18 @@ assumption, a disclosure, a known limit or advice.
 | `handoffs` | 7 days for automatic prose | One current note with the history of its turns, and enough metadata to keep an obsolete step suppressed | `record.handoffs` *checked* |
 | `session_links` | 7 days of inactivity for turn data | A text-free link to an open named task survives until closure or revocation, so a later correction still invalidates it. | `record.session-links` *checked* |
 
-- Automatic notes store at most 4 KiB of each request and 2 KiB of each reply, and only after the credential filter. `note.text-limit` *enforced*
+- Automatic notes store at most 4 KiB of each request and 2 KiB of each reply, and only after the credential filter has seen all of it. `note.text-limit` *enforced*
+- A longer one keeps about three quarters of that from its start and a quarter from its end, with ` […] ` between them. Pi sends Brain the first and the last 65536 characters of a longer text. `note.both-ends` *checked*
 - A note keeps the turns of its task in order. Each has the request, the reply, how it ended, the time and the session. A session that opens the task adds its requests to the same history. `timeline.append` *checked*
 - Asking to continue is not a request. What the session then does is a turn of its own with no request, unless its own last request is still open. It never becomes the answer to another session's request or replaces the reply to an earlier prompt. `timeline.continued` *checked*
 - When another session changed the task first, a new request starts a separate note with its own history. `timeline.diverge` *checked*
-- The limit below never drops the oldest request Brain has for a note. That request labels an unnamed note in lists and menus. It is shortened like any other and goes when the note does. `timeline.pinned` *checked*
+- The limits never drop the oldest request Brain has for a note. That request labels an unnamed note in lists and menus. It is shortened like any other and goes when the note does. `timeline.pinned` *checked*
 - If the turn of the first request was shortened, `first_request_shortened` says so wherever that request is shown. `timeline.shortened` *checked*
-- The history takes up to 32 KiB per task as stored. Beyond that, the oldest turns are dropped, except the first request, and every reader sees how many. `timeline.dropped` *checked*
-- The history expires with its note. An active task keeps older turns until 7 days pass without a change. Completing the task deletes them. `timeline.lifetime` *checked*
-- `brain resume ID --timeline` shows the turns, the checkpoints and the tool calls in time order. `timeline.read` *checked*
-- The timeline leaves out the next step of every checkpoint. Only a read with `--revision` shows a superseded one. `timeline.no-next-step` *checked*
+- The journal takes up to 32 KiB of turns per task as stored. Beyond that, the oldest leave it, except the first request, and stay in the history file described below. `turns` counts all of them. `dropped` counts those that nobody can read any more. `timeline.dropped` *checked*
+- If the user asked more than a record shows, `not_shown` says how many requests are missing. An opened record says it in fewer words, or not at all, if it would not fit. It never costs the record another field or the next step, and `turns` counts the requests as well. `timeline.not-shown` *checked*
+- The turns expire with their note. An active task keeps older turns until 7 days pass without a change. Completing the task deletes them. `timeline.lifetime` *checked*
+- `brain resume ID --timeline` shows the turns, the checkpoints and the tool calls in time order, or an outline of them if that is too much for one read. `timeline.read` *checked*
+- The entry of a checkpoint in a timeline has no next step. Only the description of the task above the entries shows the current one, under the same conditions as any other read. A read with `--revision` shows a superseded one. `timeline.no-next-step` *checked*
 - A note saved by Brain 0.4.0 has no history. The request and reply it holds count as its first turn. `timeline.old-notes` *checked*
 - When a request follows an unanswered one, or is a short answer that depends on an earlier request (`yes`, `no`, `ok`, `okay`, `go ahead`, `do it`, `try it` or `sure`), Brain may keep one extra bounded request and require review. `note.previous` *checked*
 - A shortened reply sets `excerpts_only` and does not withdraw the next step of a checkpoint saved for that turn. `note.short-reply` *checked*
@@ -137,6 +143,8 @@ assumption, a disclosure, a known limit or advice.
 - Checkpoints, exported Markdown and text passed as command arguments are your responsibility. Review the destination before opening context in another model. `user.exports` *declared*
 - SQLite is local plaintext. `record.plaintext` *declared*
 - The journal is private by default on Unix. `record.private` *checked*
+- If a writer is killed during its commit, the next command or event undoes that commit, also if it only reads. No other read changes the journal, except to finish a deletion that was committed. `record.interrupted` *checked*
+- SQLite overwrites what it deletes, but not what a killed commit had already written to a free part of the file. After a kill, the journal can keep the text of such a request or reply, also once its task is completed or capture is turned off. No read shows it. To be rid of it, delete the journal or run `VACUUM` on it. `record.leftovers` *declared*
 
 ## The client's own transcript
 
@@ -185,6 +193,41 @@ assumption, a disclosure, a known limit or advice.
 - Clients run hooks at the same time, so entries of parallel calls can swap places. `trail.order` *declared*
 - A client that is killed can lose its last event, and a full disk loses entries without a count. `trail.lost` *declared*
 - A file changed by a shell command or by a nested agent is not listed as edited. `trail.shell-edits` *declared*
+
+## The whole history of a task
+
+- Every turn is saved when it begins and when it ends, without a model call. A task has one private file for them beside the journal, and only commands and hooks that hold the journal's lock write to it. `history.file` *checked*
+- It has the same filtered and shortened excerpts as the journal and nothing more of what was said. `history.text` *checked*
+- The end of a turn also saves up to 2 KiB about what the agent did in it: how many commands ran and failed, the edited files, and the latest commands themselves. Those that failed are in `failed` and take precedence over the others in `last`. Both are in the order in which they ran. It stays when the entries it sums up are gone. If not all of it fits, it is marked `shortened`. If entries were lost before, it is marked `incomplete`. `history.digest` *checked*
+- A turn that never ended has no such summary until another turn begins. A reader sees the tool calls that were recorded. `history.killed` *checked*
+- Turns are numbered from 1 in the order in which Brain saved them. A number never changes, also when a draft gets a name or older turns are dropped. There is one exception: Brain 0.5.0 does not keep the number of the first turn that is left if it was not turn 1. If it changes such a task and the file is deleted as well, that turn becomes turn 1. `history.numbers` *checked*
+- A task keeps up to about 1 MiB of turns. The oldest go first, except the first request. Every read of the history says which ones are gone. `history.limit` *checked*
+- The answer to a menu moves to the chosen task with its turns and their summaries. `history.joined` *checked*
+- The journal decides. If the file is missing, damaged or cannot be written, capture goes on, no gap is marked and readers see the turns the journal still has. The next event adds those to the file. A turn that only the file has is not shown. `history.fallback` *checked*
+- The file goes with its note: when the task is completed, when the note has expired and is cleaned up, and when capture is turned off or reset. No request or reply stays behind. `history.lifetime` *checked*
+- A file is only deleted after the change that lets go of it is committed. If that fails, the command fails and every turn and tool call stays. If Brain is killed in between, or before the first turn of a task is committed, the next event in any project deletes the file. `history.commit` *checked*
+- Turning capture off, resetting it after a missed event and turning transcript pointers off follow the same order. The journal remembers what they still have to delete, and the next `brain` command with this journal or the next event in a project with capture on does it, whichever is first. Until then the files stay on disk. The permission for transcript pointers goes first and stays off if the change fails. `history.erased` *checked*
+- The time of a read grows in proportion to the turns, the checkpoints and the recorded calls. `history.time` *checked*
+- The file takes disk space that the journal also needs. On a disk that is almost full, capture pauses earlier than with Brain 0.5.0. `history.space` *declared*
+- Turning transcript pointers off also erases the summaries of what was done, for the same reason as the tool calls. The turns stay. `history.transcripts` *checked*
+- The turns in a note of Brain 0.4.0 or 0.5.0 start the file at the next event. `history.older-notes` *checked*
+- A timeline is shown as it is when it fits in 24 KiB as printed, with `--json`, with `--markdown` or as text. Brain 0.5.0 printed longer ones too. `outline.exact` *checked*
+- A longer one becomes an outline, marked `outline`: every turn in order with the request in full, the start and the end of the reply, how the turn ended, the edited files, how many commands ran and the last 3 that failed. A request of more than 1024 characters shows its first 700 and its last 300, and a reply of more than 344 characters its first and its last 160. `outline.words` *checked*
+- The outline comes in pages that each fit in the same limit. The first one describes the task and lists the commands for all of them in `pages`. `page_count` says how many there are if the path of the journal makes the list too long. The `rest` of each page is the command for the next. `rest_turns` names its turns, also when the path of the journal cannot be shown in a command. `outline.pages` *checked*
+- If that takes more than 8 pages, the replies lose their end. If it still does, a request of more than 424 characters shows its first 300 and its last 100. After that the number of pages grows. No turn loses its entry or its request. `outline.shorter` *checked*
+- `brain resume ID --timeline --turns 13-24` shows the outline of these turns. `outline.range` *checked*
+- Wherever an outline leaves something out, `read` has the exact command that shows it. `full` has the one that shows all turns in full, page by page, and `search` the one that looks for a text. Turns that are gone have an entry that says so. With `--json` all these commands print JSON, otherwise text. `outline.commands` *checked*
+- Each session has a short key in `sources`, the same on every page, and `by` has the key of an entry. `outline.sources` *checked*
+- A checkpoint in an outline says after which turn it was saved. Its next step is left out. `outline.checkpoints` *checked*
+- `brain resume ID --turns 13-24` shows these turns in full with their tool calls, or the summary where those are gone. It keeps to the same limit, and `rest` has the command for what did not fit. `--turns 0` shows what was done before the first turn, if anything was. `outline.turns` *checked*
+- `brain resume ID --search TEXT` looks for the text in the requests, replies, commands and edited files of this task. It uses no patterns, and it finds no other task, no transcript path and no next step of a checkpoint. Case, the kind of quotes and the amount of white space make no difference. Letters that Unicode can write in more than one way do: `é` as one character does not find `é` as two, and `ss` does not find `ß`. `search.scope` *checked*
+- Each turn with the text has one entry with the number of `places`, up to 200 characters around the first and the command that shows the turn. After 20 turns, or fewer if they do not fit in 24 KiB, `more_turns` counts the others and `rest` has the command that goes on with them. `--turns 13-24` limits a search to these. `search.hits` *checked*
+- A search says in `not_searched` that it leaves out checkpoints, how many turns have shortened text, for how many the list of commands or files is not complete, and how many have a command or a file name that is cut or left out, such as a command with a password or a file outside the checkout. `search.missing` *checked*
+- The limit is what the clients show a model. By default Claude Code shows 30,000 characters of a command's output and cuts the middle out of a longer one. Pi shows 50 KB or 2,000 lines. Codex shows about 10,000 tokens, and its older versions about 10 KiB or 256 lines. A client that shows less than one read cuts it by itself. `--turns` with a smaller range and `--search` are the way around that. `outline.clients` *declared*
+- The history says what was said and done. It does not permit an action, and it has no part in the decision to hand over or withhold a next step. `history.evidence` *declared*
+- Tool calls count towards a turn by session and time. One that ran after its turn ended, or in a turn that is gone, is listed after the turn before it. The summaries of turns copied from an older note can count a neighbour's calls. `history.credit` *declared*
+- Brain 0.4.0 and 0.5.0 can use the same journal and ignore this file. If one of them deletes a note, or 0.4.0 changes one, which drops its turns, the file stays until it has been unused for 7 days and a newer Brain cleans up, or until `brain uninstall --here`. `history.older-brain` *declared*
+- A turn whose file write was lost together with the journal's is gone. The file is not forced to disk. `history.crash` *declared*
 
 ## Writes and checks
 

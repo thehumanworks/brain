@@ -66,7 +66,8 @@ In two
 more, the user picks a task from a menu and the work lands on it.
 It also verifies that three batch modes leave no new notes, that a real edit
 and real commands of each client reach the timeline, and that a killed source
-process preserves its unanswered correction and the command it was running. In
+process preserves its unanswered correction and the command it was running. After
+the trail of a session is deleted, the history still names a real edit and a real command. In
 three of the transfers the project lets Brain record session files, and the
 suite checks that the client's file is where Brain says. The test provider
 scripts the tool decision. The suite does not measure how often a model will

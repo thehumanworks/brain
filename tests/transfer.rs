@@ -251,6 +251,23 @@ fn default_manual_workflow_without_install_and_private_disable() {
     t.run(&["uninstall", "--here"]);
     assert_eq!(t.json(&["resume", "--json"]).as_array().unwrap().len(), 1);
     assert!(t.prompt("codex", "source", "two", "Other work").is_empty());
+    // Brain was killed before it had deleted everything. Any command will do it.
+    let tasks = t.db.with_extension("tasks");
+    let db = rusqlite::Connection::open(&tasks).unwrap();
+    let project: String = db
+        .query_row("SELECT project FROM projects", [], |r| r.get(0))
+        .unwrap();
+    let project = brain::store::digest(&project);
+    let left = format!("{}.trail-{project}-left", tasks.display());
+    fs::write(&left, "PLANTED").unwrap();
+    db.execute(
+        "INSERT INTO session_links(project,source,updated,data)
+            SELECT project,'erase:all',9223372036854775807,'{}' FROM projects",
+        [],
+    )
+    .unwrap();
+    t.run(&["resume"]);
+    assert!(!fs::exists(&left).unwrap());
     let kept = t.json(&["resume", "test", "--revision", "1", "--json"]);
     assert_eq!(kept["goal"], "Demonstrate a save");
     t.run(&["uninstall", "--claude", "--codex", "--pi"]);
@@ -535,6 +552,18 @@ fn a_timeline_reads_well_as_text_and_only_on_request() {
         &["resume", "--open", "bogus", "--timeline"],
         &["resume", "retries", "--revision", "1", "--timeline"],
         &["resume", "missing", "--timeline"],
+        &["resume", "--turns", "1"],
+        &["resume", "--search", "x"],
+        &["resume", "retries", "--timeline", "--search", "x"],
+        &["resume", "retries", "--timeline", "--turns", "3"],
+        &["resume", "retries", "--turns", "0"],
+        &["resume", "retries", "--revision", "1", "--turns", "1"],
+        &["resume", "--current", "--search", "x"],
+        &["resume", "--open", "bogus", "--search", "x"],
+        &["resume", "retries", "--transcript", "--turns", "1"],
+        &["resume", "retries", "--turns", "3"],
+        &["resume", "retries", "--turns", "two"],
+        &["resume", "retries", "--search", ""],
     ] {
         let output = t.command().args(args).output().unwrap();
         assert!(
@@ -542,6 +571,12 @@ fn a_timeline_reads_well_as_text_and_only_on_request() {
             "{args:?}"
         );
     }
+    // The parser takes such a text for an option.
+    let dash = ["resume", "retries", "--search", "-race"];
+    let output = t.command().args(dash).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--search=-race"));
+    t.run(&["resume", "retries", "--search=-race"]);
 }
 
 // policy: transcript.explicit-read, transcript.note, transcript.opt-in, transcript.opt-out
@@ -642,4 +677,89 @@ fn only_the_transcript_read_shows_a_path() {
     let story = t.json(&["resume", task, "--timeline", "--json"]);
     assert!(story.get("transcript").is_none());
     assert_eq!(story["latest_request"], "Find the cause");
+}
+
+// policy: outline.commands, outline.turns, search.hits
+#[test]
+fn the_commands_of_an_outline_work_as_printed() {
+    let t = Lab::new();
+    t.install();
+    t.start("claude", "c");
+    let long = "Look at the timer. ".repeat(200);
+    for turn in 1..=20 {
+        let id = turn.to_string();
+        t.prompt("claude", "c", &id, &format!("Ask {turn}. {long}"));
+        t.event("claude", "c", "Stop", &id, &format!("Told {turn}. {long}"));
+    }
+    t.prompt("claude", "c", "21", "One more");
+    let current = t
+        .command()
+        .env("CLAUDE_CODE_SESSION_ID", "c")
+        .args(["resume", "--current", "--json"])
+        .output()
+        .unwrap();
+    let current: Value = serde_json::from_slice(&current.stdout).unwrap();
+    // Exactly as printed, but with the binary under test.
+    let run = |command: &Value| {
+        let mut words = shell_words::split(command.as_str().unwrap()).unwrap();
+        assert_eq!(words.remove(0), "brain");
+        let output = t
+            .cmd_at(&t.repo, support::BRAIN)
+            .args(&words)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let outline: Value = serde_json::from_str(&run(&current["history"])).unwrap();
+    assert_eq!(outline["outline"], true);
+    let entry = &outline["timeline"][4];
+    assert_eq!(entry["turn"], 5);
+    let whole: Value = serde_json::from_str(&run(&entry["read"])).unwrap();
+    let request = whole["timeline"][0]["request"].as_str().unwrap();
+    assert!(request.starts_with("Ask 5. "));
+    let pages = outline["pages"].as_array().unwrap();
+    assert!(pages.len() > 1);
+    let printed = pages.iter().map(run).collect::<String>();
+    let full: Value = serde_json::from_str(&run(&outline["full"])).unwrap();
+    assert!(full["rest"].is_string());
+    let task = current["task"].as_str().unwrap();
+    for turn in 1..=20 {
+        assert_eq!(printed.matches(&format!("\"Ask {turn}. ")).count(), 1);
+    }
+
+    for form in [&[][..], &["--markdown"]] {
+        let text = |args: &[&str]| t.run(&[args, form].concat());
+        let first = text(&["resume", task, "--timeline"]);
+        assert!(first.contains("Outline") && first.contains("turn 5"));
+        assert!(first.contains("s1 claude:c") && !first.contains("--json"));
+        // Follow the pages as a reader of the text would.
+        let mut all = first.clone();
+        let mut page = first.clone();
+        let mut count = 1;
+        while let Some((_, rest)) = page.split_once("The next page: ") {
+            let command = json!(rest.lines().next().unwrap());
+            assert!(first.contains(command.as_str().unwrap()), "{first}");
+            page = run(&command);
+            all.push_str(&page);
+            count += 1;
+        }
+        assert!(count > 1);
+        for turn in 1..=20 {
+            assert_eq!(all.matches(&format!("Ask {turn}. ")).count(), 1);
+        }
+        let read = first.lines().find_map(|l| l.trim().strip_prefix("read "));
+        let whole = run(&json!(read.unwrap().trim()));
+        assert!(whole.contains("Told 1. "));
+        let shown = text(&["resume", task, "--turns", "2-20"]);
+        assert!(shown.contains("Ask 2.") && shown.contains("The rest: brain "));
+        let shown = text(&["resume", task, "--search", "TOLD 7"]);
+        assert!(
+            shown.contains("Turn 7") && shown.contains("Told 7."),
+            "{shown}"
+        );
+        let shown = text(&["resume", task, "--search", "nothing"]);
+        assert!(shown.contains("not found in what is stored"), "{shown}");
+        assert!(shown.contains("Checkpoints are not searched"), "{shown}");
+    }
 }

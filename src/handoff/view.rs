@@ -1,18 +1,22 @@
 //! Build the same decision for a manual read and a hook. Only a historical
 //! read can expose a superseded next step.
 use super::{
+    history::{self, Story},
+    outline::Reader,
     records::{Choice, Menu, Note, Phase},
     trail::Trail,
 };
 use crate::{
     journal::{self, Checkpoint},
-    policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE, age},
+    policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE, NOT_SHOWN, age},
     project::Project,
+    render::Form,
     store::{Store, digest, nonce},
 };
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 pub(super) struct Candidate {
     pub handle: String,
@@ -20,6 +24,17 @@ pub(super) struct Candidate {
     pub saved: Option<Checkpoint>,
     draft_head_changed: Option<bool>,
     trail: Trail,
+    /// Set together with the trail.
+    past: Past,
+}
+
+/// What the file with the history knows about the turns.
+#[derive(Clone, Copy, Default)]
+struct Past {
+    /// Turns in which the user asked something.
+    asked: usize,
+    /// Turns that nobody can read any more.
+    dropped: usize,
 }
 
 impl Candidate {
@@ -36,6 +51,7 @@ impl Candidate {
             handle: handle.into(),
             draft_head_changed: None,
             trail: Trail::default(),
+            past: Past::default(),
             note,
             saved,
         }))
@@ -45,6 +61,11 @@ impl Candidate {
     pub fn follow(&mut self, store: &Store, p: &Project) {
         if let Some(note) = &self.note {
             self.trail = Trail::of(store, p, note);
+            let turns = history::turns(store, p, note);
+            self.past = Past {
+                asked: turns.iter().filter(|t| t.turn.request.is_some()).count(),
+                dropped: note.turns() - turns.len(),
+            };
         }
     }
 
@@ -65,6 +86,7 @@ impl Candidate {
                 saved: Some(c),
                 draft_head_changed: None,
                 trail: Trail::default(),
+                past: Past::default(),
             });
         }
         for (handle, note) in notes {
@@ -75,6 +97,7 @@ impl Candidate {
                     saved: None,
                     draft_head_changed: None,
                     trail: Trail::default(),
+                    past: Past::default(),
                 });
             }
         }
@@ -248,8 +271,8 @@ impl Candidate {
             if n.turns() > 0 {
                 out["turns"] = json!(n.turns());
             }
-            if n.dropped > 0 {
-                out["dropped"] = json!(n.dropped);
+            if self.past.dropped > 0 {
+                out["dropped"] = json!(self.past.dropped);
             }
             if n.limited || n.partial {
                 out["excerpts_only"] = json!(true);
@@ -299,26 +322,16 @@ impl Candidate {
         Ok(out)
     }
 
-    /// Everything Brain still has about the task, in time order. Superseded next
-    /// steps stay out of it. A reader has to pin a revision to see one.
-    pub fn timeline(&self, revisions: &[Checkpoint]) -> Vec<Value> {
-        let log = self.note.iter().flat_map(|n| &n.log).map(|t| {
-            let mut entry = json!({"type":"turn","at":t.at,"source":t.source,"request":t.request,
-                "reply":t.reply,"end":t.end,"shortened":t.shortened});
-            if t.request.is_none() {
-                // The session was only asked to continue.
-                entry.as_object_mut().unwrap().remove("request");
-            }
-            (t.at, entry)
-        });
-        let saves = revisions.iter().map(|c| {
-            let entry = json!({"type":"checkpoint","at":c.recorded_at,"revision":c.revision,
-                "status":c.status,"progress":c.progress,"evidence":c.evidence,"source":c.source});
-            (c.recorded_at, entry)
-        });
-        let mut all: Vec<_> = log.chain(saves).chain(self.trail.entries()).collect();
-        all.sort_by_key(|(at, _)| *at);
-        all.into_iter().map(|(_, entry)| entry).collect()
+    /// The whole history of the task, for the reads that show it.
+    pub fn reader<'a>(
+        &'a self,
+        store: &'a Store,
+        p: &Project,
+        saves: &'a [Checkpoint],
+        form: Form,
+    ) -> Reader<'a> {
+        let story = Story::of(store, p, self.note.as_ref(), &self.trail);
+        Reader::new((store, &self.handle, form), &self.trail, story, saves)
     }
 
     /// Some client's session file is on record and the project still allows it.
@@ -345,7 +358,8 @@ impl Candidate {
         }
         let history = command(store, &["resume", &self.handle, "--timeline", "--json"]);
         let earlier = self.earlier(store, p);
-        compact(out, earlier, !self.trail.is_empty(), history)
+        let out = compact(out, earlier, !self.trail.is_empty(), history)?;
+        admit(out, self.past.asked)
     }
 
     /// The task has more text than the record shows.
@@ -355,10 +369,17 @@ impl Candidate {
             || self.pointed(store, p)
     }
 
-    /// The command that prints everything, if there is more than this record.
-    pub fn history(&self, store: &Store, p: &Project) -> Option<String> {
+    /// Name the command that prints everything, if there is more than this record,
+    /// and say what is missing here.
+    pub fn point(&self, store: &Store, p: &Project, out: &mut Value) {
         let more = self.earlier(store, p) || !self.trail.is_empty();
-        more.then(|| command(store, &["resume", &self.handle, "--timeline", "--json"]))?
+        let args = ["resume", &self.handle, "--timeline", "--json"];
+        if let Some(command) = more.then(|| command(store, &args)).flatten() {
+            out["history"] = json!(command);
+        }
+        if let Some([text, ..]) = not_shown(self.past.asked, out) {
+            out["not_shown"] = json!(text);
+        }
     }
 }
 
@@ -519,8 +540,12 @@ pub(super) fn compact(
     if let Some(command) = history {
         out["history"] = json!(command);
     }
-    // Never cut in the middle of an instruction or silently drop a warning.
-    // Suppress actions and send the user to the explicit read for full text.
+    withhold(out)
+}
+
+/// Never cut in the middle of an instruction or silently drop a warning.
+/// Suppress actions and send the user to the explicit read for full text.
+fn withhold(mut out: Value) -> Result<Value> {
     out["kind"] = json!("review");
     out["next_step"] = Value::Null;
     out["truncated"] = json!(true);
@@ -552,4 +577,33 @@ pub(super) fn compact(
         }
     }
     anyhow::bail!("cannot fit handover safely")
+}
+
+/// How many requests a reader of this record does not see, in ever shorter forms.
+fn not_shown(asked: usize, out: &Value) -> Option<[String; 3]> {
+    let shown: HashSet<_> = ["first_request", "previous_request", "latest_request"]
+        .iter()
+        .filter_map(|field| out[*field].as_str())
+        .collect();
+    let (count, verb) = match asked.saturating_sub(shown.len()) {
+        0 => return None,
+        1 => ("1 request".to_owned(), "is"),
+        n => (format!("{n} requests"), "are"),
+    };
+    let short = format!("{count} of the user {verb} not shown here.");
+    Some([format!("{short} {NOT_SHOWN}"), short, count])
+}
+
+/// Say in the record what it does not show, as far as there is room. It is only a
+/// hint, so it never costs the reader a field or the next step. `turns` and
+/// `history` tell of the other turns as well.
+fn admit(mut out: Value, asked: usize) -> Result<Value> {
+    for text in not_shown(asked, &out).into_iter().flatten() {
+        out["not_shown"] = json!(text);
+        if fits(&out)? {
+            return Ok(out);
+        }
+    }
+    remove(&mut out, "not_shown");
+    Ok(out)
 }

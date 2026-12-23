@@ -112,11 +112,15 @@ fn copies_outside_rust_match_the_policy() {
     let output = policy::HOOK_OUTPUT_LIMIT;
     let files = policy::count(policy::MAX_FILES);
     let life = policy::span(policy::NOTE_LIFETIME);
-    // Twice the larger limit, so that Brain itself decides what was shortened.
-    let sent = 2 * policy::REQUEST_LIMIT.max(policy::REPLY_LIMIT);
+    // Six bytes at most for one unit of such a string, and room for the rest.
+    let half = policy::PI_HALF;
+    assert!(2 * half * 6 < policy::EVENT_LIMIT * 4 / 5);
     let request = policy::bytes(policy::REQUEST_LIMIT as u64);
     let reply = policy::bytes(policy::REPLY_LIMIT as u64);
     let log = policy::bytes(policy::LOG_LIMIT as u64);
+    let history = policy::bytes(policy::HISTORY_LIMIT as u64);
+    let digest = policy::bytes(policy::TURN_DIGEST_LIMIT as u64);
+    let read = policy::bytes(policy::TIMELINE_LIMIT as u64);
     let fields = format!(
         "goal {}, progress {}, next {}, evidence {}.",
         policy::GOAL_LIMIT,
@@ -132,11 +136,7 @@ fn copies_outside_rust_match_the_policy() {
         ),
         (
             "integrations/pi/brain-brief.ts",
-            format!("text.slice(0, {sent})"),
-        ),
-        (
-            "integrations/pi/brain-brief.ts",
-            format!("Brain's {request} request limit"),
+            format!("const HALF = {half};"),
         ),
         ("brain.usage.kdl", format!("repeat up to {files} times")),
         (
@@ -159,11 +159,14 @@ fn copies_outside_rust_match_the_policy() {
                 policy::bytes(policy::TRAIL_LIMIT as u64)
             ),
         ),
-        ("README.md", format!("keeps up to {request}\nof a request")),
         (
             "README.md",
-            format!("{reply} of a reply and {log} of history"),
+            format!("keeps up to {request} of a request and {reply} of a reply"),
         ),
+        ("README.md", format!("latest turns of a task, up to {log}.")),
+        ("README.md", format!("each with up to {digest} about")),
+        ("README.md", format!("about {history} per task")),
+        ("README.md", format!("more than {read} becomes")),
     ] {
         assert!(
             fs::read_to_string(path).unwrap().contains(&text),
