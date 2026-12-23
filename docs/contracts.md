@@ -103,7 +103,8 @@ assumption, a disclosure, a known limit or advice.
 | `handoffs` | 7 days for automatic prose | One current note with the history of its turns, and enough metadata to keep an obsolete step suppressed | `record.handoffs` *checked* |
 | `session_links` | 7 days of inactivity for turn data | A text-free link to an open named task survives until closure or revocation, so a later correction still invalidates it. | `record.session-links` *checked* |
 
-- Automatic notes store at most 4 KiB of each request and 2 KiB of each reply, and only after the credential filter. `note.text-limit` *enforced*
+- Automatic notes store at most 4 KiB of each request and 2 KiB of each reply, and only after the credential filter has seen all of it. `note.text-limit` *enforced*
+- A longer one keeps about three quarters of that from its start and a quarter from its end, with ` […] ` between them. `note.both-ends` *checked*
 - A note keeps the turns of its task in order. Each has the request, the reply, how it ended, the time and the session. A session that opens the task adds its requests to the same history. `timeline.append` *checked*
 - Asking to continue is not a request. What the session then does is a turn of its own with no request, unless its own last request is still open. It never becomes the answer to another session's request or replaces the reply to an earlier prompt. `timeline.continued` *checked*
 - When another session changed the task first, a new request starts a separate note with its own history. `timeline.diverge` *checked*

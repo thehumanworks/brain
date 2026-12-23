@@ -25,9 +25,10 @@ function hook(event: object, args = ARGS): Promise<string | undefined> {
   }).catch(() => undefined);
 }
 
-// Leave enough for Brain's 4 KiB request limit and truncation flag, even for plain ASCII.
+// Brain shortens a text to its limit and keeps the end, so it needs all of it. This
+// only keeps the event below Brain's own limit for one.
 function excerpt(text: string): string {
-  return text.slice(0, 8192).replace(/\p{Surrogate}$/u, "");
+  return text.slice(0, 262144).replace(/\p{Surrogate}$/u, "");
 }
 
 // Only the tools that change files or run commands.

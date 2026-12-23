@@ -9,6 +9,7 @@ const LEGACY_BIN: &str = "const BRAIN = process.env.BRAIN_BIN || ";
 const LEGACY_02: &str = "5d992aa1e2d1a536578928ca7feea002f42675dcf38b6b757279afcc0c190e2c";
 const LEGACY_03: &str = "7b31f8eb5e3f78b4cfb133029fd693fb5b16ca54923e76506e1ab2f6e50d7757";
 const LEGACY_04: &str = "9eb8df23034e8d0bc94e1c67e168384ff795359a07f0b7c97dd4eb49c2b9ee18";
+const LEGACY_05: &str = "386bc6d0db4fa586f5ea4b50b0473a7dbaf936221934a266b44b90538eeff8fa";
 
 pub(super) fn render(bin: &str, db: Option<&str>) -> Result<String> {
     const MARKER: &str = "const BRAIN = \"brain\";\nconst ARGS = [\"_hook\", \"pi\"];";
@@ -58,7 +59,7 @@ pub(super) fn owned(source: &str) -> Option<Option<String>> {
     }
     matches!(
         fingerprint(&original).as_str(),
-        LEGACY_02 | LEGACY_03 | LEGACY_04
+        LEGACY_02 | LEGACY_03 | LEGACY_04 | LEGACY_05
     )
     .then_some(db)
 }

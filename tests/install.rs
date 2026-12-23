@@ -261,21 +261,26 @@ fn replaces_unedited_files_from_the_previous_release() {
             include_str!("fixtures/install/brain-checkpoint-v0.4.txt"),
         ),
     ];
-    let extension = |args: Value| {
+    let extension = |text: &str, args: Value| {
         let marker = "const BRAIN = \"brain\";\nconst ARGS = [\"_hook\", \"pi\"];";
-        let text = include_str!("fixtures/install/pi-v0.4.txt");
         assert!(text.contains(marker));
         text.replace(
             marker,
             &format!("const BRAIN = \"/old/bin/brain\";\nconst ARGS = {args};"),
         )
     };
-    let plain = extension(json!(["_hook", "pi"]));
+    let v04 = include_str!("fixtures/install/pi-v0.4.txt");
+    let v05 = include_str!("fixtures/install/pi-v0.5.txt");
+    let plain = extension(v04, json!(["_hook", "pi"]));
     for (pi, args) in [
         (&plain, json!(["_hook", "pi"])),
         (
-            &extension(json!(["--db", "/my db", "_hook", "pi"])),
+            &extension(v04, json!(["--db", "/my db", "_hook", "pi"])),
             json!(["--db", "/my db", "_hook", "pi"]),
+        ),
+        (
+            &extension(v05, json!(["_hook", "pi"])),
+            json!(["_hook", "pi"]),
         ),
     ] {
         let home = Home::new();
@@ -290,7 +295,7 @@ fn replaces_unedited_files_from_the_previous_release() {
         home.run(&["install", "--pi"]);
         let now = home.read(PI);
         assert!(now.contains(&format!("const ARGS = {args};")) && !now.contains("/old/bin"));
-        assert!(now.contains("slice(0, 8192)"));
+        assert!(now.contains("slice(0, 262144)"));
         for (path, text) in old {
             assert_ne!(home.read(path), text);
         }
@@ -357,6 +362,11 @@ fn replaces_unedited_files_from_the_previous_release() {
             _ => PI,
         };
         let before = home.read(hooks);
+        if agent == "pi" {
+            // 0.5.0 sent only the start of a long text.
+            let old = before.replace("slice(0, 262144)", "slice(0, 8192)");
+            assert_ne!(old, before);
+        }
         let skill = |name: &str| format!("{dir}/skills/{name}/SKILL.md");
         let released = [
             (

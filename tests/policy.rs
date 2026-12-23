@@ -112,8 +112,8 @@ fn copies_outside_rust_match_the_policy() {
     let output = policy::HOOK_OUTPUT_LIMIT;
     let files = policy::count(policy::MAX_FILES);
     let life = policy::span(policy::NOTE_LIFETIME);
-    // Twice the larger limit, so that Brain itself decides what was shortened.
-    let sent = 2 * policy::REQUEST_LIMIT.max(policy::REPLY_LIMIT);
+    // Three bytes at most for one unit of such a string, and room for the rest.
+    let sent = policy::EVENT_LIMIT / 4;
     let request = policy::bytes(policy::REQUEST_LIMIT as u64);
     let reply = policy::bytes(policy::REPLY_LIMIT as u64);
     let log = policy::bytes(policy::LOG_LIMIT as u64);
@@ -136,10 +136,6 @@ fn copies_outside_rust_match_the_policy() {
         (
             "integrations/pi/brain-brief.ts",
             format!("text.slice(0, {sent})"),
-        ),
-        (
-            "integrations/pi/brain-brief.ts",
-            format!("Brain's {request} request limit"),
         ),
         ("brain.usage.kdl", format!("repeat up to {files} times")),
         (

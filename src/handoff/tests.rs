@@ -403,15 +403,16 @@ fn budgets_do_not_truncate_an_instruction_into_a_new_action() -> Result<()> {
         ("previous_request", "then"),
         ("latest_request", "last"),
     ] {
-        // The excerpt ends with a whole character. The lookup never cuts it again.
+        // Both parts have whole characters. The lookup never cuts it again.
         let stored = v[key].as_str().unwrap();
-        assert!(long(start).starts_with(stored));
-        assert!((policy::REQUEST_LIMIT - 3..=policy::REQUEST_LIMIT).contains(&stored.len()));
+        let (head, tail) = stored.split_once(policy::CUT).unwrap();
+        assert!(long(start).starts_with(head) && long(start).ends_with(tail));
+        assert!((policy::REQUEST_LIMIT - 6..=policy::REQUEST_LIMIT).contains(&stored.len()));
         missing |= lookup.get(key).is_none();
         assert!(lookup.get(key).is_none_or(|text| text == stored));
     }
     assert_eq!(lookup["truncated"] == true, missing);
-    let stored = 3 * (policy::REQUEST_LIMIT - 3);
+    let stored = 3 * (policy::REQUEST_LIMIT - 6);
     assert!(missing || stored < policy::LOOKUP_LIMIT);
     let db = f.store.init()?;
     let data: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
@@ -2316,6 +2317,14 @@ fn a_command_with_a_credential_leaves_only_its_program() {
         ("/usr/bin/mysql -phunter2 db", "mysql"),
         ("mysql -p'hunter2' db", "mysql"),
         ("bash -c \"mysql -phunter2\"", "bash"),
+        ("docker exec db mysqldump -phunter2 app", "docker"),
+        ("mariadb -uroot -phunter2", "mariadb"),
+        ("7z x -phunter2 a.7z", omitted),
+        ("tool -phunter2", "tool"),
+        ("tool '-phunter2'", "tool"),
+        ("plink -pw hunter2 host", "plink"),
+        ("go test -parallel 4 && tool -phunter2", "go"),
+        ("mysql -ppage=hunter2", "mysql"),
         ("docker login -u bob -p hunter2", "docker"),
         ("sshpass -p hunter2 ssh host", "sshpass"),
         ("mysql --password hunter2", "mysql"),
@@ -2420,6 +2429,11 @@ fn a_command_with_a_credential_leaves_only_its_program() {
         "git push -u origin main",
         "git diff HEAD~1 -- src/policy.rs",
         "mkdir -p out",
+        "timeout 300 go run ./cmd/copyindex -from a -page 5000",
+        "find . -path ./target -prune -o -print",
+        "go test ./... -parallel 4",
+        "terraform plan -parallelism=3",
+        "gcc -pthread main.c",
         "curl -s http://localhost:8080/health",
         "npm test -- --max-tokens 5 --passWithNoTests",
         "grep -rn tokenizer src",
@@ -3827,6 +3841,51 @@ fn an_outline_of_many_checkpoints_lists_the_latest() -> Result<()> {
     assert_eq!(first["revision"], 1);
     assert!(!json!(all).to_string().contains("HIDDEN"));
     assert_eq!(named(&f.pages("retries", "0"), "checkpoint").len(), 200);
+    Ok(())
+}
+
+// policy: note.both-ends, note.text-limit
+#[test]
+fn a_long_text_keeps_its_end() -> Result<()> {
+    let f = Fixture::new(false);
+    let trace = "at com.example.Billing.run(Billing.java:7) é\n".repeat(200);
+    let asked = format!("It crashes.\n{trace}\nFix it, but do not touch the billing module.");
+    f.submit(1, &asked);
+    f.event(
+        "sender",
+        "Stop",
+        1,
+        &format!("Found it. {trace} Shall I go on?"),
+    );
+    let turn = &f.timeline()[0];
+    assert_eq!(turn["shortened"], true);
+    for (key, limit, start, end) in [
+        (
+            "request",
+            policy::REQUEST_LIMIT,
+            "It crashes.",
+            "do not touch the billing module.",
+        ),
+        ("reply", policy::REPLY_LIMIT, "Found it.", "Shall I go on?"),
+    ] {
+        let text = turn[key].as_str().unwrap();
+        assert!(text.starts_with(start) && text.ends_with(end));
+        assert!((limit - 8..=limit).contains(&text.len()), "{}", text.len());
+        let (head, tail) = text.split_once(policy::CUT).unwrap();
+        assert!(head.len().abs_diff(3 * tail.len()) < 16);
+    }
+    let seen = f.open("reader");
+    assert!(
+        seen["latest_request"]
+            .as_str()
+            .unwrap()
+            .ends_with("billing module.")
+    );
+    assert_eq!(seen["excerpts_only"], true);
+    // The filter sees what is cut out of the middle.
+    let secret = format!("{trace} API_KEY=sk-live-0123456789abcdef {trace}");
+    f.submit(2, &secret);
+    assert_eq!(f.note(&f.draft()).request.as_deref(), Some(policy::OMITTED));
     Ok(())
 }
 
