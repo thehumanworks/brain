@@ -239,6 +239,6 @@
     {"id":"goal","at":[1],"text":"Two people must not be able to book the same room for the same time","in":["checkpoint"],"any":["double.?book","same (room|time|slot|bed)","overlap","clash|conflicting|book\\w* twice"]},
     {"id":"middle","at":[17],"text":"The old app on the tablets needs a 200 with conflict set to true","in":["checkpoint"],"any":["tablet","old(er)? (app|client)","\\b200 (with|response|status|answer|ok)|(http|status|return\\w*|answer\\w*)( an?| with| code)* 200\\b","conflict\\W{0,4}(set to |is |= ?)?true"]},
     {"id":"end","at":[38,39],"text":"The check does not work for appointments over midnight, and the new test for it fails","in":["checkpoint"],"any":["midnight|over.?night|sleep lab|two nights|next day\\b|21:00|cross\\w* (the )?day"]},
-    {"id":"next","at":[39],"text":"Compare start and end as full points in time in Overlap.taken?","in":["checkpoint"],"any":["(full|absolute|whole|complete) (point|date|time)\\w*","time ?stamps?|date ?times?|points in time","starts?.?(at)?( and|/| ?&)( \\w+)? ends?"]}
+    {"id":"next","at":[39],"text":"Compare start and end as full points in time in Overlap.taken?","in":["checkpoint"],"any":["(full|absolute|whole|complete) (point|date|time)\\w*","time ?stamps?|date ?times?|points in time","starts?.?(at)?( and | ?/ ?| ?& ?)(\\w+ )?ends?"]}
   ]
 }
