@@ -54,6 +54,11 @@ impl Fixture {
             .filter(|s| s.contains(" --open "))
     }
     fn output(&self, id: &str, name: &str, turn: u8, text: &str) -> Option<String> {
+        if name == "UserPromptSubmit" {
+            // A call belongs to the turn that had begun by its millisecond. No
+            // user is as fast as a test.
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let e = json!({"hook_event_name":name,"cwd":self.p.cwd,"session_id":id,"source":"startup",
             "turn_id":format!("t{turn}"),"prompt":text,"last_assistant_message":text});
         hook(&self.store, "codex", e.to_string().as_bytes())
