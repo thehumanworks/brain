@@ -18,6 +18,8 @@ Reinstall the integrations after moving the binary.
 | Also opt this project into capture | `brain install --claude --pi --here` |
 | Enroll another project without changing adapters | `brain install --here` |
 | Inspect installation and project enrollment | `brain install --check --claude --pi --here` |
+| Also let agents find this project's [session files](../README.md#let-agents-find-the-full-session-file) | `brain install --here --transcripts` |
+| Stop that and erase the recorded paths, but keep capture | `brain uninstall --here --transcripts` |
 | Revoke capture and discard this project's automatic notes | `brain uninstall --here` |
 | Remove all three clients' managed entries | `brain uninstall --claude --codex --pi` |
 
@@ -54,10 +56,20 @@ brain install --claude --codex --pi --here
 brain resume --json
 ```
 
+Commands and file names of a session are in a private file beside the journal,
+named `index.db.tasks.trail-…`. Brain removes it with the notes it belongs to.
+`brain uninstall --here` removes those of the project.
+
 An explicit path is pinned in newly installed adapters. Existing custom pins
 are retained when no override is supplied. Use the same base path for the
 CLI, enrollment and all participating clients. Never put credentials in file
-names. To suspend capture in a process, set `BRAIN_NO_CAPTURE=1` before
+names.
+
+Two kinds of empty file can appear beside the journal. `.tasks.gap-…` marks a
+missed event. `.tasks.transcripts-…` marks a project that may record where the
+clients keep their session files. Use the commands above to change either.
+
+To suspend capture in a process, set `BRAIN_NO_CAPTURE=1` before
 starting that client. A session outside capture cannot invalidate older notes.
 
 ## Codex access
@@ -66,6 +78,11 @@ Check the commands in `/hooks` after installation. A successful `install --check
 verifies the files on disk. Only the client can confirm approval. If hooks
 are disabled, enable them in Codex before installing. Brain never sets trust
 hashes or changes sandbox policy.
+
+Version 0.4.0 installed four hooks. There are now two more, `PreToolUse` and
+`PostToolUse`, which record commands and edited files. Run `brain install --codex`
+and approve them in `/hooks`. The four others keep their place and their
+approval. Until you approve the new ones, everything else works as before.
 
 A one-use lookup rechecks the saved reference and writes its consumption
 to SQLite. The default workspace-write sandbox can read a home-directory
@@ -115,6 +132,16 @@ browser, service commands and self-update are absent from the Rust build.
 Use your package manager for updates.
 
 ### Roll back
+
+To go back to Brain 0.4.0, run `brain uninstall` with the current version before
+you replace it. The tool hooks call `brain _trail`, which 0.4.0 does not have. If
+you skip this, every tool call in every client runs a hook command that fails
+until you remove the hooks.
+Then run `brain install` with 0.4.0. It reads the same journal. It leaves the
+files named `.tasks.trail-…` alone, so run `brain uninstall --here` first in
+projects whose recorded commands should go.
+
+To go back to the Python release, do the following.
 
 Export any work you need. Disable project capture and remove the selected
 adapters using the Rust binary. Restore the previous package and its settings.

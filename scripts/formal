@@ -73,3 +73,4 @@ expect_violation token TurnCurrent
 expect_violation evidence DoneWithEvidence
 expect_violation close ClosedCurrent
 expect_violation coverage ActionCovered
+expect_violation own OwnTurns

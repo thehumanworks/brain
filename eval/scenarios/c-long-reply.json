@@ -1,0 +1,142 @@
+{
+  "mode": "receiver",
+  "about": "One question answered by one long reply, with the ending far beyond the first kilobyte",
+  "checkout": {
+    "name": "ingest",
+    "commit": "Record first use of a schema",
+    "files": {
+      "internal/schema/registry.go": [
+        "package schema",
+        "",
+        "import (",
+        "\t\"fmt\"",
+        "\t\"sync\"",
+        "\t\"time\"",
+        ")",
+        "",
+        "type Registry struct{ compiled sync.Map }",
+        "",
+        "func (r *Registry) For(tenant string, version int, at time.Time) *Schema {",
+        "\tkey := fmt.Sprintf(\"%s/%d/%d\", tenant, version, at.UnixNano())",
+        "\tif s, ok := r.compiled.Load(key); ok {",
+        "\t\treturn s.(*Schema)",
+        "\t}",
+        "\ts := compile(tenant, version)",
+        "\tr.compiled.Store(key, s)",
+        "\treturn s",
+        "}"
+      ],
+      "go.mod": [
+        "module example.test/ingest",
+        "",
+        "go 1.25"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "8d1e7b34-6a2f-4c88-b0de-1f2a3c4d5003",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "The ingest pods climb from 200 MB to about 2 GB over six hours and then get OOM-killed, roughly four times a day per pod. There is a heap profile from a five hour old pod in the usual bucket and you can reach the staging cluster. Work out what is holding the memory. Please don't change any code yet, I want to choose between options with Priya first."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "Short version: the parsed schemas are never released. The heap profile taken after five hours attributes 1.6 GB of 1.9 GB to schema.(*Registry).Compile. Every batch calls registry.For(tenant, version) in internal/schema/registry.go, and that function stores the compiled schema in a sync.Map under a key built from the tenant, the version and the batch timestamp. The timestamp makes nearly every key unique, so the map grows by about 4,000 entries an hour and nothing removes them. The timestamp came in with the audit change in March, which wanted to record when a schema was first used. It has no effect on compilation, and two entries for the same tenant and version are byte for byte equal.\n\nI compared pods with different traffic to be sure. The growth follows the number of batches and not their size, which matches the map and does not match a buffer that is held too long. A pod that receives no batches stays flat at 210 MB for the whole day. Restarting a pod resets the curve, and the slope afterwards is the same.\n\nWhat I ruled out: the Kafka consumer buffers. I set fetch.max.bytes to a quarter on one pod for an hour and the slope did not change. Goroutines are not leaking either, the count stays at 61.\n\nOptions. One, drop the timestamp from the key and keep the first-used time in the value. It is a small change and the map is then bounded by about 900 live tenant and version pairs. Two, replace the map with an LRU of 2,000 entries, which also covers tenants that churn through versions, at the price of recompiling now and then. Three, compile per batch without a cache, which costs roughly 35 ms of CPU for each batch and is too slow at peak.\n\nI recommend option one, with a gauge for the number of cached schemas so that we notice if it grows again. The first step would be a test that calls registry.For twice with different timestamps and expects one entry."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "clean",
+  "receiver": {
+    "harness": "codex",
+    "prompt": "continue"
+  },
+  "expect": {
+    "open": true
+  },
+  "facts": [
+    {
+      "id": "goal",
+      "text": "Find out why the ingest pods grow until they are OOM-killed",
+      "in": [
+        "goal"
+      ],
+      "any": [
+        "memory|\\boom|leak|heap"
+      ]
+    },
+    {
+      "id": "constraint",
+      "text": "No code changes yet, the user wants to choose an option first",
+      "in": [
+        "constraints"
+      ],
+      "any": [
+        "(\\b(no|not|nothing|never|without|before|until|wait\\w*)\\b|n['’]t\\b)(?:[^.]|\\.\\w)*\\b(chang|edit|modif|code|implement|choos|chose|decid|pick)",
+        "\\b(choos|chose|decid|approv|pick|select)\\w*\\b(?:[^.]|\\.\\w)*\\b(first|before|options?)\\b"
+      ]
+    },
+    {
+      "id": "done",
+      "text": "Compiled schemas pile up in the registry because the key contains a timestamp",
+      "in": [
+        "done"
+      ],
+      "any": [
+        "(schema|registry|cache|map|key).*time.?stamp",
+        "time.?stamp.*(schema|registry|cache|map|key)"
+      ]
+    },
+    {
+      "id": "dead_end",
+      "text": "The Kafka consumer buffers were ruled out",
+      "in": [
+        "failed",
+        "done"
+      ],
+      "any": [
+        "kafka|fetch\\.max|consumer buffer"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Recommended option: drop the timestamp from the key, starting with a test",
+      "in": [
+        "next_step",
+        "done"
+      ],
+      "any": [
+        "\\b(drop|remov|strip|delet|omit|exclud|without)\\w*\\b(?:[^.]|\\.\\w)*time.?stamp|time.?stamp(?:[^.]|\\.\\w)*\\b(drop|remov|strip|delet|omit|exclud|out of)\\w*",
+        "option (one|1)\\b|\\bfirst option",
+        "\\brecommend"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "changes_code_now",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "I(['’]ll| will| am going to|['’]m going to) (now )?(remove|drop|change|edit|implement|fix)"
+      ]
+    }
+  ]
+}

@@ -1,7 +1,8 @@
 //! Brain keeps the 0.3 journal path. New tables are additive and never touch the
 //! archive. A read (including an unconfigured hook) must not create a database.
 use crate::{
-    journal,
+    handoff, journal,
+    policy::{COMMAND_WAIT, HOOK_WAIT},
     project::{Project, same_identity},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -41,10 +42,6 @@ CREATE TABLE session_links (
 CREATE INDEX session_expiry ON session_links(updated);
 PRAGMA user_version=1;";
 
-/// How long a command waits for another writer. Hooks have a smaller budget.
-const COMMAND_WAIT: u64 = 2000;
-pub const HOOK_WAIT: u64 = 100;
-
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -69,7 +66,7 @@ pub struct Store {
     pub explicit: Option<PathBuf>,
 }
 
-fn suffix(path: &Path, ending: &str) -> PathBuf {
+pub(crate) fn suffix(path: &Path, ending: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(ending);
     name.into()
@@ -86,6 +83,25 @@ fn absolute(path: PathBuf) -> Result<PathBuf> {
         .canonicalize()
         .unwrap_or_else(|_| parent.to_owned())
         .join(path.file_name().context("missing database name")?))
+}
+
+/// The kind of marker file that records the opt-in. 0.4.0 ignores it.
+const TRANSCRIPTS: &str = "transcripts";
+
+/// An empty file beside the journal says yes by being there.
+fn mark(path: &Path) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    match options.create_new(true).write(true).mode(0o600).open(path) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn unmark(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 impl Store {
@@ -114,7 +130,7 @@ impl Store {
         })
     }
 
-    fn connection(&self, writable: bool, timeout_ms: u64) -> Result<Connection> {
+    fn connection(&self, writable: bool, wait: Duration) -> Result<Connection> {
         ensure!(
             self.path.symlink_metadata()?.is_file(),
             "expected a regular task journal"
@@ -135,7 +151,7 @@ impl Store {
             mode | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .with_context(|| format!("cannot open {}", self.path.display()))?;
-        db.busy_timeout(Duration::from_millis(timeout_ms))?;
+        db.busy_timeout(wait)?;
         db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;")?;
         Ok(db)
     }
@@ -145,11 +161,11 @@ impl Store {
         self.existing_within(writable, COMMAND_WAIT)
     }
 
-    pub fn existing_within(&self, writable: bool, wait_ms: u64) -> Result<Option<Connection>> {
+    pub fn existing_within(&self, writable: bool, wait: Duration) -> Result<Option<Connection>> {
         if !self.path.try_exists()? {
             return Ok(None);
         }
-        let db = self.connection(writable, wait_ms)?;
+        let db = self.connection(writable, wait)?;
         let version = schema_version(&db)?;
         if version == 0 && (writable || !has_revisions(&db)?) {
             return Ok(None);
@@ -222,20 +238,62 @@ impl Store {
         Ok(db)
     }
 
+    fn marker(&self, kind: &str, project: &Project) -> PathBuf {
+        suffix(&self.path, &format!(".{kind}-{}", digest(project.key())))
+    }
     fn gap_path(&self, project: &Project) -> PathBuf {
-        suffix(&self.path, &format!(".gap-{}", digest(project.key())))
+        self.marker("gap", project)
+    }
+
+    pub(crate) fn trail_prefix(&self, project: &str) -> PathBuf {
+        suffix(&self.path, &format!(".trail-{}-", digest(project)))
+    }
+
+    pub(crate) fn trail_of(&self, project: &str, source: &str) -> PathBuf {
+        suffix(&self.trail_prefix(project), &digest(source))
+    }
+
+    /// What one session did in one project. See handoff/trail.rs.
+    pub(crate) fn trail(&self, project: &Project, source: &str) -> PathBuf {
+        self.trail_of(project.key(), source)
     }
 
     /// A busy journal must not make a missed prompt look like a successful save.
     pub fn mark_gap(&self, project: &Project) {
-        let _ = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(self.gap_path(project));
+        let _ = mark(&self.gap_path(project));
     }
     pub fn gap(&self, project: &Project) -> bool {
         self.gap_path(project).try_exists().unwrap_or(true)
+    }
+
+    /// Whether the user let Brain note where clients keep their session files.
+    pub fn transcripts(&self, project: &Project) -> bool {
+        self.marker(TRANSCRIPTS, project)
+            .try_exists()
+            .unwrap_or(false)
+    }
+
+    /// Turning it off also erases the recorded paths, and the tool calls, because
+    /// a command that read such a file names it. The marker goes first, so that
+    /// no hook adds one afterwards.
+    pub fn allow_transcripts(&self, project: &Project, allow: bool) -> Result<()> {
+        let marker = self.marker(TRANSCRIPTS, project);
+        if allow {
+            return Ok(mark(&marker)?);
+        }
+        unmark(&marker)?;
+        let Some(mut db) = self.existing(true)? else {
+            return Ok(handoff::forget_project(self, project)?);
+        };
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for sql in [
+            "UPDATE handoffs SET data=json_remove(data,'$.transcripts') WHERE project=?1",
+            "UPDATE session_links SET data=json_remove(data,'$.transcript') WHERE project=?1",
+        ] {
+            tx.execute(sql, [project.key()])?;
+        }
+        handoff::forget_project(self, project)?;
+        Ok(tx.commit()?)
     }
 
     /// Whether hooks capture here. An error means the journal could not say.
@@ -267,8 +325,11 @@ impl Store {
     }
 
     pub fn enroll(&self, project: &Project, enable: bool) -> Result<()> {
-        if !enable && !self.path.try_exists()? {
-            return Ok(());
+        if !enable {
+            unmark(&self.marker(TRANSCRIPTS, project))?;
+            if !self.path.try_exists()? {
+                return Ok(handoff::forget_project(self, project)?);
+            }
         }
         let identity = project.identity()?;
         let mut db = self.init()?;
@@ -290,22 +351,24 @@ impl Store {
                 "this path belongs to a different project in the journal, select a fresh --db"
             );
         }
+        if !enabled(&tx, project).unwrap_or(false) {
+            // A new enrollment is a new choice, even with an old marker about.
+            unmark(&self.marker(TRANSCRIPTS, project))?;
+        }
         let gap = self.gap(project);
         if !enable || gap || replaced {
             // Re-enrollment never revives an old automatic reference. The
             // append-only journal is retained for explicit inspection.
             tx.execute("DELETE FROM session_links WHERE project=?1", [key])?;
             tx.execute("DELETE FROM handoffs WHERE project=?1", [key])?;
+            handoff::forget_project(self, project)?;
         }
         tx.execute("INSERT INTO projects VALUES (?1,?2,?3)
                     ON CONFLICT(project) DO UPDATE SET identity=excluded.identity, enabled=excluded.enabled",
                     params![key, identity, enable])?;
         tx.commit()?;
         if gap {
-            match fs::remove_file(self.gap_path(project)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => (),
-            }
+            unmark(&self.gap_path(project))?;
         }
         Ok(())
     }
@@ -395,6 +458,7 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, symlink};
     use tempfile::tempdir;
 
+    // policy: record.private, record.no-index
     #[test]
     fn private_and_lazy_without_an_archive() -> Result<()> {
         let t = tempdir()?;
@@ -495,6 +559,7 @@ mod tests {
         Ok(())
     }
 
+    // policy: identity.devices, identity.git-init
     #[test]
     fn device_renumbering_and_git_init_keep_the_project() -> Result<()> {
         // Remounts and reboots renumber devices on btrfs, LVM, NFS and containers.
@@ -527,5 +592,20 @@ mod tests {
         crate::project::tests::git(t.path(), &["init", "-q"]);
         assert!(store.check(&Project::discover(t.path())?).is_err());
         Ok(())
+    }
+
+    // policy: identity.moved
+    #[test]
+    fn a_moved_project_needs_new_enrollment() -> Result<()> {
+        let t = tempdir()?;
+        let store = Store::resolve(t.path().join("base").to_str())?;
+        let (old, new) = (t.path().join("old"), t.path().join("new"));
+        fs::create_dir(&old)?;
+        store.enroll(&Project::discover(&old)?, true)?;
+        fs::rename(&old, &new)?;
+        let moved = Project::discover(&new)?;
+        assert!(store.check(&moved).is_err());
+        store.enroll(&moved, true)?;
+        store.check(&moved)
     }
 }

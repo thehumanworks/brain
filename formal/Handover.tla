@@ -4,10 +4,10 @@ EXTENDS Naturals, Sequences
 \* One already active task at revision 1. Generation 0 has no captured prompt.
 \* A token names a particular submit, including its source session and turn.
 CONSTANTS Writers, MaxRequests, Omit
-VARIABLES prompts, result, plans, saves, version, offer, readers, opened
+VARIABLES prompts, result, plans, saves, version, offer, readers, opened, answer
 
 store == <<prompts, result, plans, saves, version>>
-lookup == <<offer, readers, opened>>
+lookup == <<offer, readers, opened, answer>>
 vars == <<store, lookup>>
 
 Gen == Len(prompts)
@@ -26,6 +26,7 @@ Init ==
     /\ offer = [stamp |-> 0, snapshot |-> Snapshot]
     /\ readers = <<>>
     /\ opened = <<>>
+    /\ answer = <<>>
 
 Submit(w) ==
     /\ ~Done
@@ -71,7 +72,7 @@ Offer ==
     /\ ~Done
     /\ offer.stamp = 0
     /\ offer' = [stamp |-> version, snapshot |-> Snapshot]
-    /\ UNCHANGED <<store, readers, opened>>
+    /\ UNCHANGED <<store, readers, opened, answer>>
 
 \* Two processes from the same receiving session may read a live reference
 \* before either consumes it. "verified" abstracts the file and policy checks.
@@ -81,18 +82,51 @@ Read(verified) ==
     /\ Len(readers) < 2
     /\ readers' = Append(readers, [verified |-> verified, action |->
                      verified /\ (Covered = Gen \/ Omit = "coverage")])
-    /\ UNCHANGED <<store, offer, opened>>
+    /\ UNCHANGED <<store, offer, opened, answer>>
+
+\* The reference can be one entry of a menu. The user's answer to the menu is a
+\* prompt of the receiving session and begins a note of its own.
+Answer ==
+    /\ offer.stamp > 0
+    /\ Len(opened) = 0
+    /\ answer = <<>>
+    /\ answer' = <<"reader">>
+    /\ UNCHANGED <<store, offer, readers, opened>>
+
+\* Any other session can take up that note as a task before the choice is made.
+Join ==
+    /\ answer = <<"reader">>
+    /\ answer' = Append(answer, "other")
+    /\ UNCHANGED <<store, offer, readers, opened>>
+
+Folds == answer = <<"reader">> \/ (Omit = "own" /\ answer # <<>>)
 
 \* The last transaction both rechecks and consumes. Record facts at that
 \* instant for the invariants, independent of subsequent changes to the task.
-Consume(i) ==
+Take(i) ==
     /\ (Len(opened) = 0 \/ Omit = "consume")
     /\ (offer.stamp = version \/ Omit = "stamp")
     /\ offer.snapshot.rev = Rev
     /\ opened' = Append(opened, [snapshot |-> Snapshot, covered |-> Covered,
                                   reader |-> readers[i]])
     /\ readers' = SubSeq(readers, 1, i - 1) \o SubSeq(readers, i + 1, Len(readers))
-    /\ UNCHANGED <<store, offer>>
+    /\ UNCHANGED <<plans, saves, offer>>
+
+Consume(i) ==
+    /\ ~Folds
+    /\ Take(i)
+    /\ UNCHANGED <<prompts, result, version, answer>>
+
+\* The same open, which also moves the answer to the task it chose. There it is
+\* a request like any other, so the checkpoint before it no longer covers all.
+Pick(i) ==
+    /\ Folds
+    /\ Gen + Len(answer) <= MaxRequests
+    /\ Take(i)
+    /\ prompts' = prompts \o answer
+    /\ result' = Pending
+    /\ version' = version + 1
+    /\ answer' = <<>>
 
 Next ==
     \/ \E w \in Writers : Submit(w)
@@ -101,23 +135,35 @@ Next ==
     \/ \E w \in Writers, d, e, n \in BOOLEAN : Save(w, d, e, n)
     \/ Offer
     \/ \E ok \in BOOLEAN : Read(ok)
-    \/ \E i \in DOMAIN readers : Consume(i)
+    \/ Answer
+    \/ Join
+    \/ \E i \in DOMAIN readers : Consume(i) \/ Pick(i)
 
 Spec == Init /\ [][Next]_vars
 
+\* policy: turn.latest
 ReplyCurrent == result = Pending \/ result.turn = Gen
+\* policy: save.expect
 RevisionCAS == \A i \in DOMAIN saves : plans[saves[i].by].expect = i
+\* policy: save.turn
 TurnCurrent == \A i \in DOMAIN saves :
     plans[saves[i].by].token \in {0, saves[i].atGen}
+\* policy: save.next, done.terminal
 DoneWithEvidence == \A i \in DOMAIN saves :
     saves[i].done => (saves[i].proof /\ ~saves[i].next /\ i = Len(saves))
+\* policy: save.tokenless-done
 ClosedCurrent == \A i \in DOMAIN saves :
     saves[i].done =>
         \/ plans[saves[i].by].token = saves[i].atGen
         \/ i > 1 /\ plans[saves[i-1].by].token = saves[i].atGen
+\* policy: open.rechecks
 FreshOpen == \A i \in DOMAIN opened : opened[i].snapshot = offer.snapshot
+\* policy: lookup.single-use
 SingleUse == Len(opened) <= 1
+\* policy: save.tokenless
 ActionCovered == \A i \in DOMAIN opened :
     LET o == opened[i] IN
         o.reader.action => o.reader.verified /\ o.covered = o.snapshot.gen
+\* policy: pick.own-turns
+OwnTurns == \A i \in DOMAIN prompts : prompts[i] # "other"
 =============================================================================

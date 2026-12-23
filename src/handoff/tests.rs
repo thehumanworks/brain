@@ -1,10 +1,14 @@
 //! Rust-side interleavings corresponding to formal/Handover.tla. The store and
 //! hook parser are real. open_with supplies a deterministic scheduling point.
 use super::*;
-use crate::project::tests::git;
+use crate::{policy, project::tests::git};
 use proptest::prelude::*;
-use std::{fs, sync::Barrier, thread};
+use std::{fs, io::Read, path::PathBuf, sync::Barrier, thread};
 use tempfile::TempDir;
+
+fn hook(store: &Store, harness: &str, input: impl Read) -> Option<String> {
+    super::hook(store, harness, input).map(|out| out.to_string())
+}
 
 struct Fixture {
     _dir: TempDir,
@@ -63,9 +67,32 @@ impl Fixture {
         args[args.len() - 2].clone()
     }
     fn get(&self, id: &str) -> Value {
-        current(&self.store, &self.p, &format!("codex:{id}"))
-            .unwrap()
-            .unwrap()
+        self.get_as(&format!("codex:{id}"))
+    }
+    fn get_as(&self, source: &str) -> Value {
+        current(&self.store, &self.p, source).unwrap().unwrap()
+    }
+    fn note(&self, handle: &str) -> Note {
+        let db = self.store.existing(false).unwrap().unwrap();
+        Note::read(&db, &self.p, handle, now()).unwrap().unwrap()
+    }
+    /// The only task's timeline.
+    fn timeline(&self) -> Vec<Value> {
+        let rows = list(&self.store, &self.p).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let all = timeline(&self.store, &self.p, rows[0]["task"].as_str().unwrap()).unwrap();
+        all["timeline"].as_array().unwrap().clone()
+    }
+    fn open(&self, id: &str) -> Value {
+        let reference = self.offer(id);
+        open(
+            &self.store,
+            &self.p,
+            &reference,
+            Some(&format!("codex:{id}")),
+        )
+        .unwrap()
+        .unwrap()
     }
     fn save(&self, expect: i64, turn: Option<&str>) -> Result<Checkpoint> {
         let update = Save {
@@ -88,6 +115,7 @@ impl Fixture {
     }
 }
 
+// policy: open.rechecks
 #[test]
 fn checked_opens_compare_versions_again_after_verification() -> Result<()> {
     for event in ["Stop", "Interrupt", "UserPromptSubmit", "Checkpoint"] {
@@ -112,6 +140,7 @@ fn checked_opens_compare_versions_again_after_verification() -> Result<()> {
     Ok(())
 }
 
+// policy: lookup.single-use, open.same-session
 #[test]
 fn exactly_one_reader_can_consume_an_offer() {
     let f = Fixture::new(true);
@@ -140,6 +169,7 @@ fn exactly_one_reader_can_consume_an_offer() {
     assert_eq!(f.get("receiver")["task"], "retries");
 }
 
+// policy: save.turn, save.tokenless, save.replaces, done.explicit
 #[test]
 fn a_correction_invalidates_turn_tokens_and_unlinked_next_steps() -> Result<()> {
     let f = Fixture::new(true);
@@ -209,6 +239,7 @@ fn concurrent_sources_diverge_without_losing_their_requests() -> Result<()> {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(40))]
+    // policy: turn.latest, turn.retry, note.per-session, timeline.append, timeline.pinned
     #[test]
     fn only_the_latest_turn_can_finish(steps in prop::collection::vec((0u8..5, 1u8..9),1..22)) {
         let f=Fixture::new(false);
@@ -237,6 +268,17 @@ proptest! {
             prop_assert_eq!(rec["latest_request"].as_str().unwrap(),format!("request {turn}"));
             prop_assert_eq!(&rec["reported_reply"],&answer);
             prop_assert_eq!(rec["status"].as_str().unwrap(),final_state);
+            // Every submitted request is one turn. The last one mirrors the note.
+            let note=f.note(rec["task"].as_str().unwrap());
+            prop_assert_eq!(note.log.len(),usize::from(turn));
+            for (i,t) in note.log.iter().enumerate() {
+                prop_assert_eq!(t.request.as_deref().unwrap(),format!("request {}",i+1));
+                let own=format!("result {}",i+1);
+                prop_assert!(t.reply.as_deref().is_none_or(|r| r==own));
+            }
+            let last=note.log.last().unwrap();
+            prop_assert_eq!(last.end,note.phase);
+            prop_assert_eq!(last.reply.as_deref(),note.answer.as_deref());
         }
     }
 }
@@ -268,6 +310,7 @@ fn continue_after_an_interruption_does_not_lose_the_next_response() -> Result<()
     Ok(())
 }
 
+// policy: offer.lifetime, lookup.null
 #[test]
 fn an_offer_expires_and_a_new_receiver_prompt_cancels_it() -> Result<()> {
     let f = Fixture::new(true);
@@ -279,13 +322,14 @@ fn an_offer_expires_and_a_new_receiver_prompt_cancels_it() -> Result<()> {
     let mut db = f.store.init()?;
     let tx = db.transaction()?;
     let mut s = Session::get(&tx, &f.p, "codex:slow", now())?.unwrap();
-    s.offer.as_mut().unwrap().created -= OFFER_LIFETIME + 100;
+    s.offer.as_mut().unwrap().created -= policy::OFFER_LIFETIME + 100;
     s.put(&tx, &f.p, "codex:slow", now())?;
     tx.commit()?;
     assert!(open(&f.store, &f.p, &r, Some("codex:slow"))?.is_none());
     Ok(())
 }
 
+// policy: note.lifetime, note.tombstone, record.handoffs
 #[test]
 fn expiry_deletes_drafts_without_resurrecting_old_instructions() -> Result<()> {
     let f = Fixture::new(true);
@@ -294,7 +338,7 @@ fn expiry_deletes_drafts_without_resurrecting_old_instructions() -> Result<()> {
     f.event("other", "UserPromptSubmit", 1, "Private topic");
     let mut db = f.store.init()?;
     let tx = db.transaction()?;
-    let future = now() + records::DAY + 1;
+    let future = now() + policy::NOTE_LIFETIME + 1;
     assert_eq!(Candidate::list(&tx, &f.p, future)?.len(), 1);
     records::cleanup(&tx, future)?;
     let notes = Note::all(&tx, &f.p, future)?;
@@ -309,6 +353,7 @@ fn expiry_deletes_drafts_without_resurrecting_old_instructions() -> Result<()> {
     Ok(())
 }
 
+// policy: wait.bounded, hook.silent, gap.marker, gap.clear
 #[test]
 fn refusal_on_busy_write_masks_old_actions_until_reenrollment() -> Result<()> {
     let f = Fixture::new(true);
@@ -330,28 +375,47 @@ fn refusal_on_busy_write_masks_old_actions_until_reenrollment() -> Result<()> {
     Ok(())
 }
 
+// policy: lookup.truncated, lookup.size, note.text-limit
 #[test]
 fn budgets_do_not_truncate_an_instruction_into_a_new_action() -> Result<()> {
     let f = Fixture::new(false);
-    let long = "🍏".repeat(600);
+    // Four bytes each, so every request is over the limit whatever it is.
+    let long = |start: &str| format!("{start} {}", "🍏".repeat(policy::REQUEST_LIMIT / 4));
     f.event("sender", "SessionStart", 0, "");
-    f.submit(1, &long);
-    f.event("sender", "Stop", 1, "API_KEY=sample_do_not_store");
+    f.submit(1, &long("goal"));
+    f.submit(2, &long("then"));
+    f.submit(3, &long("last"));
+    f.event("sender", "Stop", 3, "API_KEY=sample_do_not_store");
     let v = f.get("sender");
     assert_eq!(v["kind"], "review");
-    assert_eq!(v["latest_request"].as_str().unwrap().len(), 1024);
     assert_eq!(v["reported_reply"], "[sensitive text omitted]");
     let pointer = f.offer("observer");
     let lookup = open(&f.store, &f.p, &pointer, Some("codex:observer"))?.unwrap();
-    assert_eq!(lookup["truncated"], true);
     assert!(lookup["next_step"].is_null());
-    assert!(lookup.to_string().len() < 1024);
+    assert!(lookup.to_string().len() < policy::LOOKUP_LIMIT);
+    let mut missing = false;
+    for (key, start) in [
+        ("first_request", "goal"),
+        ("previous_request", "then"),
+        ("latest_request", "last"),
+    ] {
+        // The excerpt ends with a whole character. The lookup never cuts it again.
+        let stored = v[key].as_str().unwrap();
+        assert!(long(start).starts_with(stored));
+        assert!((policy::REQUEST_LIMIT - 3..=policy::REQUEST_LIMIT).contains(&stored.len()));
+        missing |= lookup.get(key).is_none();
+        assert!(lookup.get(key).is_none_or(|text| text == stored));
+    }
+    assert_eq!(lookup["truncated"] == true, missing);
+    let stored = 3 * (policy::REQUEST_LIMIT - 3);
+    assert!(missing || stored < policy::LOOKUP_LIMIT);
     let db = f.store.init()?;
     let data: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
     assert!(!data.contains("sample_do_not_store"));
     Ok(())
 }
 
+// policy: open.rechecks
 #[test]
 fn a_new_candidate_invalidates_a_generic_offer_but_preserves_exact_selection() -> Result<()> {
     let f = Fixture::new(true);
@@ -373,6 +437,7 @@ fn a_new_candidate_invalidates_a_generic_offer_but_preserves_exact_selection() -
     Ok(())
 }
 
+// policy: lookup.not-native, lookup.armed-once
 #[test]
 fn no_automatic_context_after_native_resume_clear_or_compaction() {
     let f = Fixture::new(true);
@@ -396,6 +461,7 @@ fn no_automatic_context_after_native_resume_clear_or_compaction() {
     );
 }
 
+// policy: save.tokenless-done, open.binds
 #[test]
 fn same_session_repeat_and_manual_start_keep_corrections_attached() -> Result<()> {
     for first in ["continue", "resume task unknown", "please continue"] {
@@ -447,6 +513,7 @@ fn an_acknowledgement_after_an_interrupt_never_reactivates_a_checkpoint() -> Res
     Ok(())
 }
 
+// policy: turn.retry, note.previous
 #[test]
 fn inconsistent_retry_and_ambiguous_approval_require_review() -> Result<()> {
     let f = Fixture::new(true);
@@ -465,6 +532,7 @@ fn inconsistent_retry_and_ambiguous_approval_require_review() -> Result<()> {
     Ok(())
 }
 
+// policy: identity.changed, open.rechecks
 #[test]
 fn replacement_at_the_same_path_cannot_inherit_a_trusted_project() -> Result<()> {
     let f = Fixture::new(true);
@@ -483,6 +551,7 @@ fn replacement_at_the_same_path_cannot_inherit_a_trusted_project() -> Result<()>
     Ok(())
 }
 
+// policy: done.terminal, select.open
 #[test]
 fn a_completed_task_cannot_receive_a_delayed_response() -> Result<()> {
     let f = Fixture::new(true);
@@ -508,6 +577,7 @@ fn a_completed_task_cannot_receive_a_delayed_response() -> Result<()> {
     Ok(())
 }
 
+// policy: record.session-links, note.lifetime
 #[test]
 fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
     for collected in [false, true] {
@@ -518,11 +588,11 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
         let old_ref = f.offer("late");
         let mut db = f.store.init()?;
         let tx = db.transaction()?;
-        let yesterday = now() - records::DAY - 100;
-        tx.execute("UPDATE session_links SET updated=?1", [yesterday])?;
+        let expired = now() - policy::NOTE_LIFETIME - 100;
+        tx.execute("UPDATE session_links SET updated=?1", [expired])?;
         tx.execute(
             "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
-            [yesterday],
+            [expired],
         )?;
         if collected {
             records::cleanup(&tx, now())?;
@@ -563,19 +633,20 @@ fn an_old_native_session_keeps_its_task_but_no_turn_or_text() -> Result<()> {
     Ok(())
 }
 
+// policy: note.short-reply, note.short-request
 #[test]
 fn a_long_reply_keeps_the_checkpoint_its_author_covered() -> Result<()> {
     let f = Fixture::new(true);
     f.event("sender", "SessionStart", 0, "");
-    f.submit(1, &"Investigate this log line. ".repeat(80));
+    f.submit(1, &"Investigate this log line. ".repeat(160));
     f.save(0, f.get("sender")["turn"].as_str())?;
-    f.event("sender", "Stop", 1, &"Verified another case. ".repeat(80));
+    f.event("sender", "Stop", 1, &"Verified another case. ".repeat(100));
     let saved = read(&f.store, &f.p, "retries", None)?;
     assert_eq!(saved["kind"], "checkpoint", "{saved}");
     assert_eq!(saved["next_step"], "Roll out");
     assert_eq!(saved["excerpts_only"], true);
 
-    f.submit(2, &"Do not ship. ".repeat(200));
+    f.submit(2, &"Do not ship. ".repeat(400));
     let review = read(&f.store, &f.p, "retries", None)?;
     assert_eq!(review["reason"], "incomplete_capture");
     assert!(review["next_step"].is_null());
@@ -597,6 +668,7 @@ fn a_long_reply_keeps_the_checkpoint_its_author_covered() -> Result<()> {
     Ok(())
 }
 
+// policy: note.promote
 #[test]
 fn naming_a_shared_draft_keeps_the_other_sessions_corrections_attached() -> Result<()> {
     let f = Fixture::new(true);
@@ -642,6 +714,7 @@ fn a_reply_continued_by_another_stop_hook_replaces_the_early_one() -> Result<()>
     Ok(())
 }
 
+// policy: lookup.explicit, continue.unknown, select.no-fallback
 #[test]
 fn a_session_can_return_to_its_own_task_or_mistype_one_without_losing_corrections() -> Result<()> {
     let f = Fixture::new(true);
@@ -670,6 +743,7 @@ fn a_session_can_return_to_its_own_task_or_mistype_one_without_losing_correction
     Ok(())
 }
 
+// policy: filter.credentials
 #[test]
 fn common_credential_shapes_are_omitted() {
     for secret in [
@@ -688,11 +762,10 @@ fn common_credential_shapes_are_omitted() {
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc",
         "-----BEGIN OPENSSH PRIVATE KEY-----",
     ] {
-        assert_eq!(
-            events::excerpt(secret).0,
-            "[sensitive text omitted]",
-            "{secret}"
-        );
+        for (text, limited) in [gate::Excerpt::request(secret), gate::Excerpt::reply(secret)] {
+            assert_eq!(&*text, "[sensitive text omitted]", "{secret}");
+            assert!(limited);
+        }
     }
     for plain in [
         "Raise max_tokens: 4096 and count tokens = 12",
@@ -701,10 +774,12 @@ fn common_credential_shapes_are_omitted() {
         "The password reset page fails",
         "Read npm_lifecycle_event and hf_transformers_cache",
     ] {
-        assert_eq!(events::excerpt(plain), (plain.into(), false));
+        let (text, limited) = gate::Excerpt::request(plain);
+        assert_eq!((&*text, limited), (plain, false));
     }
 }
 
+// policy: wait.hash-first
 #[test]
 fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Result<()> {
     let f = Fixture::new(true);
@@ -729,6 +804,7 @@ fn a_slow_checkpoint_never_blocks_or_overrides_another_sessions_prompt() -> Resu
     Ok(())
 }
 
+// policy: gap.marker
 #[test]
 fn a_missed_event_pauses_only_enrolled_projects() -> Result<()> {
     for enrolled in [true, false] {
@@ -741,6 +817,7 @@ fn a_missed_event_pauses_only_enrolled_projects() -> Result<()> {
     Ok(())
 }
 
+// policy: project.cd
 #[test]
 fn changing_directory_keeps_a_session_in_the_project_it_started_in() -> Result<()> {
     let f = Fixture::new(true);
@@ -765,6 +842,7 @@ fn changing_directory_keeps_a_session_in_the_project_it_started_in() -> Result<(
     Ok(())
 }
 
+// policy: reminder.once, reminder.repeat, reminder.waits
 #[test]
 fn each_session_is_reminded_once_to_checkpoint_unfinished_work() -> Result<()> {
     let context = |output: Option<String>| {
@@ -786,7 +864,7 @@ fn each_session_is_reminded_once_to_checkpoint_unfinished_work() -> Result<()> {
         let e = json!({"hook_event_name":"SessionStart","cwd":f.p.cwd,"session_id":"s","source":source});
         assert!(hook(&f.store, "codex", e.to_string().as_bytes()).is_none());
     };
-    let reminder = Some(events::REMINDER.to_string());
+    let reminder = Some(policy::REMINDER.to_string());
     // Pi discards what the hook prints for these prompts.
     assert_eq!(submit(1, json!({"truncated":true})), None);
     assert_eq!(submit(2, json!({"attachments":[true]})), None);
@@ -812,6 +890,7 @@ fn each_session_is_reminded_once_to_checkpoint_unfinished_work() -> Result<()> {
     Ok(())
 }
 
+// policy: reminder.waits, hook.output-limit
 #[test]
 fn a_lookup_takes_precedence_over_the_reminder() -> Result<()> {
     // The lookup repeats a database path given to `brain install --db`.
@@ -824,9 +903,2639 @@ fn a_lookup_takes_precedence_over_the_reminder() -> Result<()> {
             .output("reader", "UserPromptSubmit", 1, "continue")
             .unwrap();
         assert!(offer.contains(" --open ") && offer.len() < 512);
-        assert_eq!(offer.contains(events::REMINDER), both);
+        assert_eq!(offer.contains(policy::REMINDER), both);
         let next = f.output("reader", "UserPromptSubmit", 2, "Now fix it");
         assert_eq!(next.is_some(), !both);
     }
+    Ok(())
+}
+
+// policy: continue.phrases, continue.exact, continue.case, continue.ordinary
+// policy: open.binds, select.own-work, offer.lifetime, hook.fixed-text
+#[test]
+fn every_continue_phrase_offers_a_lookup_that_binds_only_when_opened() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let ask = |id: &str, text: &str| {
+        f.event(id, "SessionStart", 0, "");
+        f.event(id, "UserPromptSubmit", 1, text).is_some()
+    };
+    for (i, phrase) in policy::CONTINUE_PHRASES.iter().enumerate() {
+        assert!(ask(&format!("a{i}"), phrase), "{phrase}");
+        let polite = format!("Please {}!", phrase.to_uppercase());
+        assert!(ask(&format!("b{i}"), &polite), "{polite}");
+    }
+    for (i, [verb, noun]) in policy::TASK_PHRASES.iter().enumerate() {
+        assert!(ask(&format!("c{i}"), &format!("{verb} {noun} retries")));
+        assert!(!ask(&format!("d{i}"), &format!("{verb} {noun} Retries")));
+    }
+    assert!(!ask("extra", "Continue but skip the slow test"));
+    f.event("again", "SessionStart", 0, "");
+    let hint = f.event("again", "UserPromptSubmit", 1, "continue").unwrap();
+    assert!(hint.contains(policy::HINT));
+    // An offer alone leaves the receiver's next request in a note of its own.
+    assert!(ask("reader", "continue task retries"));
+    assert!(current(&f.store, &f.p, "codex:reader")?.is_none());
+    let before = list(&f.store, &f.p)?.len();
+    f.event("reader", "UserPromptSubmit", 2, "Write the docs");
+    assert_eq!(list(&f.store, &f.p)?.len(), before + 1);
+    // A session's own work is not news to it, and its reply cancels an offer.
+    let g = Fixture::new(true);
+    g.event("sender", "SessionStart", 0, "");
+    g.save(0, None)?;
+    assert!(
+        g.event("sender", "UserPromptSubmit", 1, "continue")
+            .is_none()
+    );
+    let r = g.offer("done");
+    g.event("done", "Stop", 1, "Nothing to do");
+    assert!(open(&g.store, &g.p, &r, Some("codex:done"))?.is_none());
+    Ok(())
+}
+
+// policy: note.previous
+#[test]
+fn a_short_answer_keeps_the_question_it_depends_on() {
+    for reply in policy::DEPENDENT_REPLIES {
+        let f = Fixture::new(false);
+        f.submit(1, "Delete the old index?");
+        f.event("sender", "Stop", 1, "Shall I?");
+        f.submit(2, reply);
+        f.event("sender", "Stop", 2, "Finished");
+        let seen = f.get("sender");
+        assert_eq!(seen["previous_request"], "Delete the old index?", "{reply}");
+        assert_eq!(seen["kind"], "review");
+        f.submit(3, "Now write the docs");
+        assert!(f.get("sender").get("previous_request").is_none());
+    }
+}
+
+// policy: select.menu
+#[test]
+fn a_menu_is_short_even_when_the_list_is_long() -> Result<()> {
+    let f = Fixture::new(false);
+    for i in 0..policy::MENU_SIZE + 2 {
+        let text = format!("{i} {}", "word ".repeat(60));
+        f.event(&format!("s{i}"), "UserPromptSubmit", 1, &text);
+    }
+    let r = f.offer("reader");
+    let menu = open(&f.store, &f.p, &r, Some("codex:reader"))?.unwrap();
+    assert_eq!(menu["count"], policy::MENU_SIZE + 2);
+    let options = menu["options"].as_array().unwrap();
+    assert_eq!(options.len(), policy::MENU_SIZE);
+    let length = |v: &Value| v["goal"].as_str().unwrap().chars().count();
+    assert!(options.iter().all(|o| length(o) == policy::MENU_LABEL));
+    let rows = list(&f.store, &f.p)?;
+    assert!(rows.iter().all(|r| length(r) == policy::DRAFT_LABEL));
+    Ok(())
+}
+
+/// Move a session and its only note into the past.
+fn backdate(f: &Fixture, id: &str, ms: i64) -> Result<()> {
+    let db = f.store.init()?;
+    let task = f.get(id)["task"].as_str().unwrap().to_owned();
+    db.execute(
+        "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1) WHERE handle=?2",
+        rusqlite::params![now() - ms, task],
+    )?;
+    db.execute(
+        "UPDATE session_links SET updated=?1 WHERE source=?2",
+        rusqlite::params![now() - ms, format!("codex:{id}")],
+    )?;
+    Ok(())
+}
+
+// policy: note.lifetime, record.session-links, select.no-recency
+#[test]
+fn a_note_and_its_session_last_until_the_same_moment() -> Result<()> {
+    const { assert!(policy::TURN_LIFETIME == policy::NOTE_LIFETIME) };
+    for live in [true, false] {
+        let f = Fixture::new(false);
+        f.submit(1, "Find the cause");
+        let before = f.get("sender");
+        let age = if live { -60_000 } else { 0 };
+        backdate(&f, "sender", policy::NOTE_LIFETIME + age)?;
+        assert_eq!(current(&f.store, &f.p, "codex:sender")?.is_some(), live);
+        if live {
+            // The only candidate is offered directly, however old it is.
+            assert_eq!(f.open("reader")["latest_request"], "Find the cause");
+        } else {
+            assert!(list(&f.store, &f.p)?.is_empty());
+        }
+        // A late correction reaches the same note, or starts a clean one.
+        f.submit(2, "Leave the scheduler alone");
+        let after = f.get("sender");
+        assert_eq!(after["task"] == before["task"], live);
+        assert_eq!(after["turns"], if live { 2 } else { 1 });
+    }
+    Ok(())
+}
+
+// policy: select.menu-order, select.no-recency, lookup.size
+#[test]
+fn a_menu_orders_by_age_and_never_answers_for_the_user() -> Result<()> {
+    const MINUTE: i64 = 60_000;
+    let f = Fixture::new(false);
+    let ages = [
+        ("oldest", policy::NOTE_LIFETIME - MINUTE, "6 days ago"),
+        ("fresh", 0, "just now"),
+        ("day", 25 * 60 * MINUTE, "1 day ago"),
+        ("hours", 3 * 60 * MINUTE, "3 hours ago"),
+        ("minutes", 5 * MINUTE, "5 minutes ago"),
+    ];
+    for (id, ms, _) in ages {
+        // The longest label, in characters that take the most room.
+        f.event(
+            id,
+            "UserPromptSubmit",
+            1,
+            &format!("{id} {}", "🍏".repeat(200)),
+        );
+        backdate(&f, id, ms)?;
+    }
+    let menu = f.open("reader");
+    assert_eq!(menu["kind"], "choose");
+    assert_eq!(menu["count"], ages.len());
+    let shown: Vec<_> = menu["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            let goal = o["goal"].as_str().unwrap();
+            (goal.split(' ').next().unwrap(), o["age"].as_str().unwrap())
+        })
+        .collect();
+    let expected = [1, 4, 3, 2, 0].map(|i| (ages[i].0, ages[i].2));
+    assert_eq!(shown, expected);
+    assert!(menu.to_string().len() < policy::LOOKUP_LIMIT);
+    Ok(())
+}
+
+// policy: turn.retry, note.cleanup
+#[test]
+fn session_history_and_cleanup_are_bounded() -> Result<()> {
+    let f = Fixture::new(false);
+    for i in 0..policy::RECENT_PROMPTS + 3 {
+        let e = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"long",
+            "turn_id":format!("turn {i}"),"prompt":"Next"});
+        hook(&f.store, "codex", e.to_string().as_bytes());
+    }
+    let mut db = f.store.init()?;
+    let get = |db: &Connection| Session::get(db, &f.p, "codex:long", now()).map(Option::unwrap);
+    let s = get(&db)?;
+    assert_eq!(s.recent.len(), policy::RECENT_PROMPTS);
+    assert!(s.native_id.is_some());
+    let e = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"long",
+        "turn_id":"x".repeat(policy::TURN_ID_LIMIT + 1),"prompt":"Next"});
+    hook(&f.store, "codex", e.to_string().as_bytes());
+    assert!(get(&db)?.native_id.is_none());
+
+    let tx = db.transaction()?;
+    tx.execute("DELETE FROM handoffs", [])?;
+    tx.execute("DELETE FROM session_links", [])?;
+    for i in 0..policy::CLEANUP_BATCH + 3 {
+        Note::default().save(&tx, &f.p, &format!("@{i}"), 1)?;
+        Session::default().put(&tx, &f.p, &format!("codex:{i}"), 1)?;
+    }
+    records::cleanup(&tx, now())?;
+    for table in ["handoffs", "session_links"] {
+        let sql = format!("SELECT count(*) FROM {table}");
+        assert_eq!(tx.query_row(&sql, [], |r| r.get::<_, i64>(0))?, 3);
+    }
+    Ok(())
+}
+
+// policy: skip.synthetic, filter.tool-output
+#[test]
+fn synthetic_prompts_and_tool_output_are_not_stored() -> Result<()> {
+    let f = Fixture::new(false);
+    for prefix in policy::SYNTHETIC_PREFIXES {
+        f.event("s", "UserPromptSubmit", 1, &format!("\n{prefix} text"));
+    }
+    assert!(list(&f.store, &f.p)?.is_empty());
+    let e = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"s","turn_id":"t",
+        "prompt":"Look","tool_response":"private","attachments":[{"data":"private"}]});
+    hook(&f.store, "codex", e.to_string().as_bytes());
+    let db = f.store.init()?;
+    let data: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    assert!(data.contains("Look") && !data.contains("private"));
+    Ok(())
+}
+
+// policy: skip.codex-header
+#[test]
+fn only_the_first_line_of_a_codex_session_identifies_a_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::create_dir(root.join("sessions"))?;
+    let file = root.join("sessions/one.jsonl");
+    let header = r#"{"type":"session_meta","payload":{"id":"a","source":"exec"}}"#;
+    let batch = |file: &std::path::Path, id: &str, text: String| {
+        fs::write(file, text).unwrap();
+        events::batch_header(file, &root, &json!(id)).unwrap_or(false)
+    };
+    assert!(batch(&file, "a", format!("{header}\n")));
+    assert!(!batch(&file, "b", format!("{header}\n")));
+    assert!(!batch(&file, "a", format!("{{}}\n{header}\n")));
+    assert!(!batch(&root.join("one.jsonl"), "a", format!("{header}\n")));
+    // Padding inside the object, so only the size differs.
+    let padded = |n: usize| header.replacen('{', &format!("{{{}", " ".repeat(n)), 1);
+    let room = policy::CODEX_HEADER_LIMIT as usize - header.len();
+    assert!(batch(&file, "a", padded(room)));
+    assert!(!batch(&file, "a", padded(room + 1)));
+    Ok(())
+}
+
+// policy: done.named
+#[test]
+fn recent_completions_are_limited_in_number_and_age() -> Result<()> {
+    let f = Fixture::new(false);
+    for i in 0..policy::COMPLETED_NAMES + 1 {
+        let edit = Save {
+            task: format!("t{i}"),
+            goal: Some("Check".into()),
+            progress: "Checked".into(),
+            evidence: Some("passed".into()),
+            status: "done".into(),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, edit, None)?;
+    }
+    assert_eq!(completed(&f.store, &f.p)?.len(), policy::COMPLETED_NAMES);
+    let age = |ms: i64| {
+        f.store
+            .init()?
+            .execute("UPDATE revisions SET recorded_at=?1", [now() - ms])?;
+        completed(&f.store, &f.p)
+    };
+    assert!(!age(policy::COMPLETED_WINDOW - 60_000)?.is_empty());
+    assert!(age(policy::COMPLETED_WINDOW)?.is_empty());
+    Ok(())
+}
+
+// policy: verify.manual
+#[test]
+fn an_unverified_plan_is_only_shown_to_a_manual_reader() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    let edit = Save {
+        task: "retries".into(),
+        goal: Some("Fix retries".into()),
+        progress: "Started".into(),
+        next_step: Some("Roll out".into()),
+        source: Some("codex:sender".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, None)?;
+    let seen = read(&f.store, &f.p, "retries", None)?;
+    assert_eq!(seen["reason"], "no_files_tracked");
+    assert_eq!(seen["unverified_next"], "Roll out");
+    assert!(seen["next_step"].is_null());
+    let r = f.offer("reader");
+    let offered = open(&f.store, &f.p, &r, Some("codex:reader"))?.unwrap();
+    assert_eq!(offered["reason"], "no_files_tracked");
+    assert!(!offered.to_string().contains("Roll out"));
+    Ok(())
+}
+
+/// Each entry as request, reply and end. A missing request shows as "-".
+fn story(entries: &[Value]) -> Vec<String> {
+    let text = |v: &Value| v.as_str().unwrap_or("-").to_owned();
+    entries
+        .iter()
+        .map(|e| {
+            let source = text(&e["source"]);
+            let by = source.trim_start_matches("codex:");
+            let [ask, reply, end] = ["request", "reply", "end"].map(|k| text(&e[k]));
+            format!("{by}: {ask} / {reply} / {end}")
+        })
+        .collect()
+}
+
+// policy: timeline.append, timeline.pinned, timeline.read, lookup.history
+#[test]
+fn the_history_grows_and_the_receiver_adds_to_it() -> Result<()> {
+    let f = Fixture::new(true);
+    let goal = "The timer fires twice. Do not touch the scheduler";
+    f.event("sender", "SessionStart", 0, "");
+    f.submit(1, goal);
+    f.event("sender", "Stop", 1, "Both paths arm it");
+    let one = f.get("sender");
+    assert_eq!(one["turns"], 1);
+    assert!(one.get("first_request").is_none(), "same as the latest");
+    f.submit(2, "Fix the backoff too");
+    f.submit(3, "try it");
+    f.event("sender", "Stop", 2, "A late reply");
+    assert_eq!(list(&f.store, &f.p)?[0]["goal"], goal);
+    let seen = f.open("reader");
+    assert_eq!(seen["first_request"], goal);
+    assert_eq!(seen["latest_request"], "try it");
+    assert_eq!(seen["turns"], 3);
+    let command = shell_words::split(seen["history"].as_str().unwrap())?;
+    let task = seen["task"].as_str().unwrap();
+    assert_eq!(
+        command,
+        [
+            "brain",
+            "--db",
+            f.store.explicit.as_ref().unwrap().to_str().unwrap(),
+            "resume",
+            task,
+            "--timeline",
+            "--json"
+        ]
+    );
+    f.event("reader", "UserPromptSubmit", 2, "Check the clock first");
+    f.event("reader", "Stop", 2, "The clock races");
+    let entries = f.timeline();
+    assert_eq!(
+        story(&entries),
+        [
+            &format!("sender: {goal} / Both paths arm it / answered"),
+            "sender: Fix the backoff too / - / pending",
+            "sender: try it / - / pending",
+            "reader: Check the clock first / The clock races / answered",
+        ]
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|e| e["type"] == "turn" && e["shortened"] == false)
+    );
+    Ok(())
+}
+
+// policy: timeline.continued
+#[test]
+fn carrying_on_never_rewrites_an_earlier_turn() -> Result<()> {
+    // The same session continues after an answer, then another stop hook
+    // sends it back to work.
+    let f = Fixture::new(true);
+    f.submit(1, "Find the cause");
+    f.event("sender", "Stop", 1, "Both paths arm it");
+    f.submit(2, "continue");
+    f.event("sender", "Stop", 2, "Fixed one path");
+    let repeat = json!({"hook_event_name":"Stop","cwd":f.p.cwd,"session_id":"sender",
+        "turn_id":"t2","stop_hook_active":true,"last_assistant_message":"Fixed both"});
+    hook(&f.store, "codex", repeat.to_string().as_bytes());
+    let answered = "sender: Find the cause / Both paths arm it / answered";
+    assert_eq!(
+        story(&f.timeline()),
+        [answered, "sender: - / Fixed both / answered"]
+    );
+    assert!(f.timeline()[1].get("request").is_none());
+    f.submit(3, "continue");
+    f.event("sender", "Interrupt", 3, "");
+    assert_eq!(story(&f.timeline())[2], "sender: - / - / interrupted");
+
+    // A receiver's reply is not the answer the killed sender never gave.
+    let f = Fixture::new(true);
+    f.submit(1, "Find the cause");
+    f.event("sender", "Stop", 1, "Both paths arm it");
+    f.submit(2, "Fix it");
+    f.open("reader");
+    f.event("reader", "Stop", 1, "Picked it up");
+    assert_eq!(
+        story(&f.timeline()),
+        [
+            answered,
+            "sender: Fix it / - / pending",
+            "reader: - / Picked it up / answered"
+        ]
+    );
+    let seen = f.get("reader");
+    assert_eq!(seen["status"], "answered");
+    assert_eq!(seen["reported_reply"], "Picked it up");
+    let note = f.note(seen["task"].as_str().unwrap());
+    assert_eq!(note.log.last().unwrap().end, note.phase);
+
+    // A session's own open turn is answered in place after "continue".
+    let f = Fixture::new(true);
+    f.submit(1, "Find the cause");
+    f.submit(2, "continue");
+    f.event("sender", "Stop", 2, "Both paths arm it");
+    assert_eq!(story(&f.timeline()), [answered]);
+    Ok(())
+}
+
+// policy: timeline.diverge
+#[test]
+fn diverged_sessions_keep_separate_histories() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    f.open("other");
+    f.submit(2, "Do not restart");
+    f.event("other", "UserPromptSubmit", 2, "Inspect logs first");
+    let mut stories = Vec::new();
+    for row in list(&f.store, &f.p)? {
+        let all = timeline(&f.store, &f.p, row["task"].as_str().unwrap())?;
+        let mut entries = all["timeline"].as_array().unwrap().clone();
+        entries.retain(|e| e["type"] == "turn");
+        stories.push(story(&entries));
+    }
+    stories.sort_by_key(Vec::len);
+    assert_eq!(stories[0], ["other: Inspect logs first / - / pending"]);
+    // Naming the draft kept what came before it.
+    assert_eq!(
+        stories[1],
+        [
+            "sender: Run the retry test / Ready / answered",
+            "sender: Do not restart / - / pending"
+        ]
+    );
+    Ok(())
+}
+
+// policy: timeline.dropped, timeline.pinned, note.text-limit
+#[test]
+fn a_full_history_drops_old_turns_but_never_the_first() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "The goal");
+    f.event("sender", "Stop", 1, "Started");
+    for turn in 2..=30 {
+        f.submit(
+            turn,
+            &format!("{turn} {}", "x".repeat(policy::REQUEST_LIMIT)),
+        );
+        f.event(
+            "sender",
+            "Stop",
+            turn,
+            &format!("{turn} {}", "\"".repeat(policy::REPLY_LIMIT)),
+        );
+        let note = f.note(f.get("sender")["task"].as_str().unwrap());
+        assert!(serde_json::to_string(&note.log)?.len() <= policy::LOG_LIMIT);
+        assert_eq!(note.turns(), usize::from(turn));
+        assert_eq!(note.log[0].request.as_deref(), Some("The goal"));
+        let last = note.log.last().unwrap();
+        assert!(
+            last.request
+                .as_deref()
+                .unwrap()
+                .starts_with(&format!("{turn} "))
+        );
+        assert_eq!(
+            last.request.as_deref().unwrap().len(),
+            policy::REQUEST_LIMIT
+        );
+        assert_eq!(last.reply.as_deref().unwrap().len(), policy::REPLY_LIMIT);
+        assert!(last.shortened);
+    }
+    let seen = f.get("sender");
+    let dropped = seen["dropped"].as_u64().unwrap();
+    assert!(dropped > 20);
+    assert_eq!(seen["turns"], 30);
+    let all = timeline(&f.store, &f.p, seen["task"].as_str().unwrap())?;
+    assert_eq!(all["dropped"], dropped);
+    assert_eq!(
+        all["timeline"].as_array().unwrap().len() as u64 + dropped,
+        30
+    );
+    assert_eq!(f.open("reader")["dropped"], dropped);
+
+    // One-word turns count with their metadata.
+    let mut note = Note::default();
+    for i in 0..2000 {
+        note.finish(i, "codex:a", false, false);
+    }
+    let mut db = f.store.init()?;
+    let tx = db.transaction()?;
+    note.save(&tx, &f.p, "@many", now())?;
+    assert!(note.dropped > 0 && serde_json::to_string(&note.log)?.len() <= policy::LOG_LIMIT);
+    assert_eq!(note.turns(), 2000);
+    Ok(())
+}
+
+// policy: timeline.lifetime
+#[test]
+fn the_history_expires_with_its_note_and_ends_with_its_task() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.submit(2, "Private correction");
+    let mut db = f.store.init()?;
+    let tx = db.transaction()?;
+    let future = now() + policy::NOTE_LIFETIME + 1;
+    let hidden = Note::read(&tx, &f.p, "retries", future)?.unwrap();
+    assert!(hidden.log.is_empty() && hidden.dropped == 0);
+    records::cleanup(&tx, future)?;
+    let data: String = tx.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    assert!(data.contains(r#""log":[]"#) && !data.contains("Private"));
+    tx.rollback()?;
+    assert_eq!(f.note("retries").log.len(), 2);
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        status: "done".into(),
+        progress: "Fixed".into(),
+        evidence: Some("test passed".into()),
+        ..Save::default()
+    };
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    checkpoint(&f.store, &f.p, edit, turn.as_deref())?;
+    let all = timeline(&f.store, &f.p, "retries")?;
+    assert_eq!(all["timeline"].as_array().unwrap().len(), 2);
+    assert!(!all.to_string().contains("Private"));
+    Ok(())
+}
+
+// policy: timeline.append, filter.credentials
+#[test]
+fn every_turn_passes_the_credential_filter() {
+    let f = Fixture::new(false);
+    f.submit(1, "Use password: hunter2");
+    f.event("sender", "Stop", 1, "Set DB_PASSWORD=hunter2");
+    f.submit(2, "Now the docs");
+    f.event("sender", "Stop", 2, "Written");
+    f.submit(3, "continue");
+    f.event("sender", "Stop", 3, "Ran it with --token hunter2");
+    let entries = f.timeline();
+    let omitted = policy::OMITTED;
+    assert_eq!(
+        story(&entries),
+        [
+            &format!("sender: {omitted} / {omitted} / answered"),
+            "sender: Now the docs / Written / answered",
+            &format!("sender: - / {omitted} / answered"),
+        ]
+    );
+    let shortened: Vec<_> = entries.iter().map(|e| e["shortened"] == true).collect();
+    assert_eq!(shortened, [true, false, true]);
+    let db = f.store.init().unwrap();
+    let data: String = db
+        .query_row("SELECT data FROM handoffs", [], |r| r.get(0))
+        .unwrap();
+    assert!(!data.contains("hunter2"));
+}
+
+// policy: timeline.no-next-step, timeline.read
+#[test]
+fn a_timeline_never_shows_a_next_step() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let edit = |expect, next: &str, status: &str| Save {
+        task: "retries".into(),
+        expect,
+        status: status.into(),
+        progress: "More checks passed".into(),
+        next_step: Some(next.into()),
+        evidence: Some("Log attached".into()),
+        ..Save::default()
+    };
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    checkpoint(
+        &f.store,
+        &f.p,
+        edit(1, "Ask for access", "blocked"),
+        turn.as_deref(),
+    )?;
+    f.event("sender", "Stop", 1, "Saved");
+    f.submit(2, "Do not ship");
+    let all = timeline(&f.store, &f.p, "retries")?;
+    for step in ["Roll out", "Ask for access"] {
+        assert!(!all.to_string().contains(step), "{all}");
+    }
+    let entries = all["timeline"].as_array().unwrap();
+    let types: Vec<_> = entries
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(types, ["turn", "checkpoint", "checkpoint", "turn"]);
+    assert_eq!(entries[2]["revision"], 2);
+    assert_eq!(entries[2]["evidence"], "Log attached");
+    assert!(entries.iter().all(|e| e.get("next_step").is_none()));
+    let at: Vec<_> = entries.iter().map(|e| e["at"].as_i64()).collect();
+    assert!(at.is_sorted());
+    assert_eq!(
+        read(&f.store, &f.p, "retries", Some(1))?["next_step"],
+        "Roll out"
+    );
+    Ok(())
+}
+
+// policy: lookup.truncated, lookup.size, lookup.history
+#[test]
+fn an_opened_record_drops_whole_fields_in_a_fixed_order() -> Result<()> {
+    const ORDER: [&str; 9] = [
+        "reported_reply",
+        "previous_request",
+        "first_request",
+        "changed_files",
+        "evidence",
+        "unblock_condition",
+        "progress",
+        "goal",
+        "latest_request",
+    ];
+    // One field that cannot fit takes everything before it along.
+    for lost in 0..=ORDER.len() {
+        let mut full = json!({"task":"retries","kind":"checkpoint","next_step":"Roll out"});
+        for (i, key) in ORDER.iter().enumerate() {
+            let size = if i + 1 == lost {
+                policy::LOOKUP_LIMIT
+            } else {
+                9
+            };
+            full[*key] = json!("x".repeat(size));
+        }
+        let seen = view::compact(full.clone(), false, false, Some("brain history".into()))?;
+        assert!(seen.to_string().len() < policy::LOOKUP_LIMIT);
+        for (i, key) in ORDER.iter().enumerate() {
+            let expected = (i >= lost).then_some(&full[*key]);
+            assert_eq!(seen.get(*key), expected, "{key} after losing {lost}");
+        }
+        if lost == 0 {
+            assert_eq!(seen, full);
+            continue;
+        }
+        assert_eq!(seen["truncated"], true);
+        assert_eq!(seen["kind"], "review");
+        assert_eq!(seen["reason"], "open_full_record");
+        assert!(seen["next_step"].is_null());
+        assert_eq!(seen["history"], "brain history");
+        assert!(seen.get("trail_omitted").is_none());
+    }
+    Ok(())
+}
+
+// policy: trail.fit, lookup.size
+#[test]
+fn a_trail_that_does_not_fit_changes_nothing_else() -> Result<()> {
+    let history = || Some("brain history".to_owned());
+    let own = ["files_edited", "last_command", "dropped_tools"];
+    let command = json!({"command":"make","phase":"started"});
+    let (mut whole, mut cut, mut reviews) = (0, 0, 0);
+    for reason in [None, Some("head_changed")] {
+        for earlier in [true, false] {
+            for size in policy::LOOKUP_LIMIT - 500..policy::LOOKUP_LIMIT + 20 {
+                let mut plain = json!({"kind":"checkpoint","next_step":"Roll out"});
+                if let Some(reason) = reason {
+                    plain = json!({"kind":"review","next_step":null,"reason":reason});
+                }
+                plain["progress"] = json!("x".repeat(size));
+                let mut full = plain.clone();
+                full["files_edited"] = json!(["a".repeat(150)]);
+                full["last_command"] = command.clone();
+                full["dropped_tools"] = json!(7);
+                let expected = view::compact(plain, earlier, false, history())?;
+                let mut seen = view::compact(full.clone(), earlier, true, history())?;
+                assert!(seen.to_string().len() < policy::LOOKUP_LIMIT);
+                for key in ["kind", "reason", "truncated", "next_step"] {
+                    assert_eq!(seen.get(key), expected.get(key), "{key} at {size}");
+                }
+                if seen.get("truncated").is_some() {
+                    reviews += 1;
+                    assert_eq!(seen["trail_omitted"], true);
+                    continue;
+                }
+                let kept = seen["files_edited"] == full["files_edited"];
+                if kept {
+                    whole += 1;
+                    assert!(seen.get("trail_omitted").is_none());
+                    assert_eq!(seen["last_command"], command);
+                } else if seen.get("trail_omitted").is_some() && seen.get("history").is_some() {
+                    cut += 1;
+                }
+                // Nothing but the trail and its two notes is different.
+                for key in own.iter().chain(&["trail_omitted"]) {
+                    seen.as_object_mut().unwrap().remove(*key);
+                }
+                if expected.get("history").is_none() {
+                    seen.as_object_mut().unwrap().remove("history");
+                }
+                assert_eq!(seen, expected);
+            }
+        }
+    }
+    assert!(
+        whole > 0 && cut > 0 && reviews > 0,
+        "{whole} {cut} {reviews}"
+    );
+    Ok(())
+}
+
+// policy: lookup.size
+#[test]
+fn a_request_at_its_limit_still_opens_with_its_text() {
+    for turns in 1..=3 {
+        let f = Fixture::new(false);
+        let request = |turn: u8| {
+            let start = format!("Request {turn} ");
+            let rest = "x".repeat(policy::REQUEST_LIMIT - start.len());
+            start + &rest
+        };
+        for turn in 1..=turns {
+            f.submit(turn, &request(turn));
+        }
+        f.event("sender", "Stop", turns, &"y".repeat(policy::REPLY_LIMIT));
+        let seen = f.open("reader");
+        assert_eq!(seen["latest_request"], request(turns), "{turns} turns");
+        assert!(seen.to_string().len() < policy::LOOKUP_LIMIT);
+    }
+}
+
+// policy: timeline.old-notes
+#[test]
+fn a_note_from_the_previous_release_reads_as_before() -> Result<()> {
+    for answered in [true, false] {
+        let f = Fixture::new(false);
+        f.submit(1, "Find the cause");
+        let task = f.get("sender")["task"].as_str().unwrap().to_owned();
+        let version = f.note(&task).version;
+        let old = format!(
+            r#"{{"version":"{version}","generation":"g","covered_revision":null,"source":"codex:sender","phase":"pending","request":"Find the cause","previous_request":null,"answer":null,"limited":false,"partial":false,"requested_by":"codex:sender","conflict":false,"head":null,"updated":{}}}"#,
+            now()
+        );
+        let changed = f
+            .store
+            .init()?
+            .execute("UPDATE handoffs SET data=?1", [&old])?;
+        assert_eq!(changed, 1);
+        let rows = list(&f.store, &f.p)?;
+        assert_eq!(rows[0]["goal"], "Find the cause");
+        let seen = f.open("reader");
+        assert_eq!(seen["latest_request"], "Find the cause");
+        assert_eq!(seen["reason"], "unanswered_request");
+        for new in ["first_request", "dropped", "history"] {
+            assert!(seen.get(new).is_none(), "{new}");
+        }
+        // Its request is the oldest one known, so it is the first turn.
+        assert_eq!(
+            story(&f.timeline()),
+            ["sender: Find the cause / - / pending"]
+        );
+        if answered {
+            // Its own session can still answer.
+            f.event("sender", "Stop", 1, "Both paths arm it");
+            let done = f.get("sender");
+            assert_eq!(done["reported_reply"], "Both paths arm it");
+            assert_eq!(done["kind"], "draft");
+            assert_eq!(
+                story(&f.timeline()),
+                ["sender: Find the cause / Both paths arm it / answered"]
+            );
+        } else {
+            f.submit(2, "Fix it");
+            let next = f.get("sender");
+            assert_eq!(next["previous_request"], "Find the cause");
+            assert_eq!(next["turns"], 2);
+            assert_eq!(next["first_request"], "Find the cause");
+            assert_eq!(list(&f.store, &f.p)?[0]["goal"], "Find the cause");
+        }
+    }
+    Ok(())
+}
+
+impl Fixture {
+    /// Send one event that names a session file, as every client does.
+    fn event_with(&self, id: &str, name: &str, turn: u8, text: &str, path: Value) {
+        let e = json!({"hook_event_name":name,"cwd":self.p.cwd,"session_id":id,"source":"resume",
+            "turn_id":format!("t{turn}"),"prompt":text,"last_assistant_message":text,
+            "transcript_path":path});
+        hook(&self.store, "claude", e.to_string().as_bytes());
+    }
+    fn pointers(&self, task: &str) -> Vec<Value> {
+        let all = transcripts(&self.store, &self.p, task).unwrap();
+        assert_eq!(all["about"], policy::TRANSCRIPT_NOTE);
+        all["transcripts"].as_array().unwrap().clone()
+    }
+    /// Everything stored about notes and sessions.
+    fn stored(&self) -> String {
+        let db = self.store.init().unwrap();
+        let sql = "SELECT group_concat(data) FROM
+            (SELECT data FROM handoffs UNION ALL SELECT data FROM session_links)";
+        let all: Option<String> = db.query_row(sql, [], |r| r.get(0)).unwrap();
+        all.unwrap_or_default()
+    }
+    fn only_task(&self) -> String {
+        let rows = list(&self.store, &self.p).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        rows[0]["task"].as_str().unwrap().into()
+    }
+}
+
+// policy: transcript.opt-in, transcript.opt-out, transcript.marker
+#[test]
+fn a_transcript_path_is_kept_only_while_the_project_allows_it() -> Result<()> {
+    let f = Fixture::new(true);
+    let path = f._dir.path().join("session.jsonl");
+    let send = |turn| {
+        f.event_with("s", "UserPromptSubmit", turn, "Fix it", json!(path));
+        f.event_with("s", "Stop", turn, "Fixed", json!(path));
+    };
+    let hidden = || {
+        assert!(!f.stored().contains("transcript"), "{}", f.stored());
+        assert!(!f.stored().contains("session.jsonl"));
+        assert!(transcripts(&f.store, &f.p, &f.only_task()).is_err());
+    };
+    send(1);
+    hidden();
+    f.store.allow_transcripts(&f.p, true)?;
+    f.store.allow_transcripts(&f.p, true)?;
+    assert!(f.pointers(&f.only_task()).is_empty());
+    send(2);
+    assert_eq!(f.pointers(&f.only_task()).len(), 1);
+    let marker = fs::read_dir(f._dir.path())?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().contains(".transcripts-"))
+        .unwrap();
+    assert_eq!(marker.metadata()?.len(), 0);
+    let linked = f._dir.path().join("linked");
+    git(
+        &f.p.top,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+    assert!(f.store.transcripts(&Project::discover(&linked)?));
+    // Enrolling again after a missed event is not a new choice.
+    f.store.mark_gap(&f.p);
+    f.store.enroll(&f.p, true)?;
+    assert!(f.store.transcripts(&f.p));
+
+    send(3);
+    // A command that names the file that a pointer led to is reduced.
+    let call = json!({"hook_event_name":"PostToolUse","cwd":f.p.cwd,"session_id":"s",
+        "turn_id":"t3","tool_use_id":"c","tool_name":"Bash","transcript_path":path,
+        "tool_input":{"command":format!("grep cause {}", path.display())}});
+    record(&f.store, "claude", call.to_string().as_bytes());
+    assert!(fs::read_to_string(&f.trails()[0])?.contains("grep"));
+    assert!(!f.traces().contains("session.jsonl"));
+    f.store.allow_transcripts(&f.p, false)?;
+    hidden();
+    assert!(f.trails().is_empty());
+    assert_eq!(f.get_as("claude:s")["turns"], 1, "the text stays");
+    send(4);
+    hidden();
+    f.store.allow_transcripts(&f.p, true)?;
+    assert!(f.pointers(&f.only_task()).is_empty(), "nothing comes back");
+
+    send(5);
+    assert!(f.stored().contains("session.jsonl") && f.trails().len() == 1);
+    f.store.enroll(&f.p, false)?;
+    assert!(!f.stored().contains("session.jsonl") && f.trails().is_empty());
+    assert!(!f.store.transcripts(&f.p));
+    // 0.4.0 disables capture without knowing about the marker.
+    f.store.allow_transcripts(&f.p, true)?;
+    f.store.enroll(&f.p, true)?;
+    assert!(!f.store.transcripts(&f.p));
+    Ok(())
+}
+
+// policy: transcript.pointer-only
+#[test]
+fn a_transcript_is_never_opened() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    // A writer waits on a FIFO until somebody opens it to read, however briefly.
+    let fifo = f._dir.path().join("fifo.jsonl");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(made.success());
+    let (ready, begun) = std::sync::mpsc::channel();
+    let writer = thread::spawn({
+        let fifo = fifo.clone();
+        move || {
+            ready.send(()).unwrap();
+            fs::OpenOptions::new().write(true).open(fifo).map(drop)
+        }
+    });
+    begun.recv()?;
+    thread::sleep(std::time::Duration::from_millis(100));
+    for name in ["SessionStart", "UserPromptSubmit", "Stop"] {
+        f.event_with("s", name, 1, "Fix it", json!(fifo));
+    }
+    let task = f.only_task();
+    let [shown] = &f.pointers(&task)[..] else {
+        panic!("one session")
+    };
+    assert_eq!(shown["exists"], true);
+    assert!(shown["size"].is_null() && shown["recorded_size"].is_null());
+    timeline(&f.store, &f.p, &task)?;
+    f.open("reader");
+    thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!writer.is_finished(), "Brain opened the file");
+    // The same check does notice a reader.
+    fs::File::open(&fifo)?;
+    writer.join().unwrap()?;
+
+    // Only the size of a readable file is kept.
+    let file = f._dir.path().join("real.jsonl");
+    fs::write(&file, "tool output 4f1d")?;
+    f.event_with("s", "UserPromptSubmit", 2, "Go on", json!(file));
+    assert_eq!(f.pointers(&task)[0]["size"], 16);
+    let everything = format!("{} {}", f.stored(), timeline(&f.store, &f.p, &task)?);
+    assert!(!everything.contains("4f1d"));
+    Ok(())
+}
+
+// policy: transcript.recorded
+#[test]
+fn each_session_of_a_task_has_one_pointer_and_the_latest_wins() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    let file = |id: &str| f._dir.path().join(format!("{id}.jsonl"));
+    f.event_with("a", "UserPromptSubmit", 1, "Fix it", json!(file("a")));
+    let task = f.only_task();
+    let first = f.pointers(&task).remove(0);
+    assert_eq!(first["source"], "claude:a");
+    assert_eq!(first["client"], "claude");
+    assert_eq!(first["path"], json!(file("a")));
+    assert_eq!(first["exists"], false);
+    assert!(first["recorded_size"].is_null());
+    fs::write(file("a"), "12345")?;
+    f.event_with("a", "Stop", 1, "Fixed", json!(file("a")));
+    fs::write(file("a"), "1234567")?;
+    // The client may stop naming a file. What was recorded still stands.
+    f.event_with("a", "SessionStart", 0, "", Value::Null);
+    let [seen] = &f.pointers(&task)[..] else {
+        panic!("one session")
+    };
+    assert_eq!(
+        (&seen["recorded_size"], &seen["size"]),
+        (&json!(5), &json!(7))
+    );
+    assert!(seen["recorded_at"].as_i64() >= first["recorded_at"].as_i64());
+
+    // A receiver counts from the moment it opens the task, even if it is killed.
+    // Its pointer changes nothing that another reader's offer depends on.
+    let before = f.note(&task);
+    let other = f.offer("other");
+    let ask =
+        json!({"hook_event_name":"SessionStart","cwd":f.p.cwd,"session_id":"b","source":"startup"});
+    hook(&f.store, "codex", ask.to_string().as_bytes());
+    let ask = json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"b",
+        "turn_id":"t","prompt":"continue","transcript_path":file("b")});
+    let hint = hook(&f.store, "codex", ask.to_string().as_bytes()).unwrap();
+    assert!(!hint.contains("jsonl"));
+    assert_eq!(f.pointers(&task).len(), 1);
+    let at = hint.find("h.").unwrap();
+    open(&f.store, &f.p, &hint[at..at + 34], Some("codex:b"))?.unwrap();
+    let sources = |all: Vec<Value>| -> Vec<_> {
+        all.iter()
+            .map(|v| v["source"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(sources(f.pointers(&task)), ["claude:a", "codex:b"]);
+    let after = f.note(&task);
+    assert_eq!(
+        (after.version, after.updated),
+        (before.version, before.updated)
+    );
+    assert!(open(&f.store, &f.p, &other, Some("codex:other"))?.is_some());
+
+    // A prompt that continues the task moves its session to the end of the list.
+    f.event_with("a", "UserPromptSubmit", 2, "Now the docs", json!(file("a")));
+    assert_eq!(sources(f.pointers(&task)), ["codex:b", "claude:a"]);
+    for i in 0..policy::MAX_TRANSCRIPTS {
+        let mut db = f.store.init()?;
+        let tx = db.transaction()?;
+        let mut s = Session::get(&tx, &f.p, "claude:a", now())?.unwrap();
+        s.transcript.as_mut().unwrap().source = format!("claude:n{i}");
+        s.point(&tx, &f.p, now())?;
+        tx.commit()?;
+    }
+    let kept = sources(f.pointers(&task));
+    assert_eq!(kept.len(), policy::MAX_TRANSCRIPTS);
+    assert!(kept.iter().all(|s| s.starts_with("claude:n")));
+    Ok(())
+}
+
+// policy: transcript.path
+#[test]
+fn a_path_that_cannot_be_shown_safely_is_ignored() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    let long = |n: usize| format!("/{}", "x".repeat(n - 1));
+    for (i, (path, kept)) in [
+        (json!(long(policy::TRANSCRIPT_PATH_LIMIT)), true),
+        (json!(long(policy::TRANSCRIPT_PATH_LIMIT + 1)), false),
+        (json!("/home/me/a b/í.jsonl"), true),
+        (json!("session.jsonl"), false),
+        (json!("~/session.jsonl"), false),
+        (json!(""), false),
+        (json!("/tmp/a\nb.jsonl"), false),
+        (json!("/tmp/a\u{1b}[2Jb.jsonl"), false),
+        (json!("/tmp/a\u{202e}b.jsonl"), false),
+        (json!("/tmp/a\u{2066}b.jsonl"), false),
+        (json!("/tmp/a\u{200b}b.jsonl"), false),
+        (json!("/tmp/a\u{feff}b.jsonl"), false),
+        (Value::Null, false),
+        (json!(["/tmp/a"]), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("s{i}");
+        f.event_with(&id, "UserPromptSubmit", 1, "Fix it", path.clone());
+        let seen = f.get_as(&format!("claude:{id}"));
+        let shown = f.pointers(seen["task"].as_str().unwrap());
+        assert_eq!(shown.len(), usize::from(kept), "{path}");
+        assert!(!f.store.gap(&f.p));
+    }
+    Ok(())
+}
+
+// policy: transcript.lifetime
+#[test]
+fn a_transcript_pointer_goes_when_its_note_does() -> Result<()> {
+    let f = Fixture::new(true);
+    f.store.allow_transcripts(&f.p, true)?;
+    let path = json!("/tmp/session.jsonl");
+    f.event_with("s", "UserPromptSubmit", 1, "Fix it", path.clone());
+    let turn = f.get_as("claude:s")["turn"].as_str().map(str::to_owned);
+    let edit = |expect: i64, status: &str| Save {
+        task: "retries".into(),
+        expect,
+        status: status.into(),
+        goal: Some("Fix retries".into()),
+        progress: "Checked".into(),
+        next_step: (status != "done").then(|| "Roll out".into()),
+        evidence: Some("passed".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit(0, "active"), turn.as_deref())?;
+    assert_eq!(f.pointers("retries").len(), 1, "naming a draft keeps it");
+    let mut db = f.store.init()?;
+    let old = now() - policy::NOTE_LIFETIME - 1;
+    let expire = |db: &Connection| -> Result<()> {
+        db.execute("UPDATE session_links SET updated=?1", [old])?;
+        db.execute(
+            "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
+            [old],
+        )?;
+        Ok(())
+    };
+    expire(&db)?;
+    assert!(f.pointers("retries").is_empty());
+    let tx = db.transaction()?;
+    records::cleanup(&tx, now())?;
+    tx.commit()?;
+    assert!(!f.stored().contains("session.jsonl"));
+    // The old session comes back without a request. Its expired task has no text
+    // to go with a pointer, and nothing would ever clean it up.
+    f.event_with("s", "SessionStart", 0, "", path.clone());
+    assert!(f.pointers("retries").is_empty());
+    assert!(f.note("retries").transcripts.is_empty());
+    let data: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    assert!(!data.contains("session.jsonl"));
+
+    f.event_with("s", "UserPromptSubmit", 2, "Try again", path);
+    assert_eq!(f.pointers("retries").len(), 1);
+    let turn = f.get_as("claude:s")["turn"].as_str().map(str::to_owned);
+    checkpoint(&f.store, &f.p, edit(1, "done"), turn.as_deref())?;
+    assert!(f.pointers("retries").is_empty());
+    let notes: i64 = db.query_row("SELECT count(*) FROM handoffs", [], |r| r.get(0))?;
+    assert_eq!(notes, 0);
+    Ok(())
+}
+
+/// Tool calls reach Brain through their own command.
+impl Fixture {
+    fn tool(&self, id: &str, event: &str, turn: u8, call: &str, tool: &str, command: &str) {
+        let e = json!({"hook_event_name":event,"cwd":self.p.cwd,"session_id":id,
+            "turn_id":format!("t{turn}"),"tool_use_id":store::digest(call),"tool_name":tool,
+            "tool_input":{"command":command},"tool_response":"PRIVATE OUTPUT"});
+        record(&self.store, "codex", e.to_string().as_bytes());
+    }
+    fn edit(&self, turn: u8, names: &[&str]) {
+        let files = names.iter().map(|n| format!("*** Update File: {n}\n-a\n"));
+        let patch = format!(
+            "*** Begin Patch\n{}*** End Patch",
+            files.collect::<String>()
+        );
+        let call = format!("edit {names:?} {:?}", std::time::Instant::now());
+        self.tool("sender", "PostToolUse", turn, &call, "apply_patch", &patch);
+    }
+    fn shell(&self, turn: u8, command: &str) {
+        for event in ["PreToolUse", "PostToolUse"] {
+            self.tool("sender", event, turn, command, "Bash", command);
+        }
+    }
+    fn trails(&self) -> Vec<PathBuf> {
+        let files = fs::read_dir(self._dir.path()).unwrap();
+        let files = files.map(|f| f.unwrap().path());
+        files
+            .filter(|f| f.to_str().unwrap().contains(".trail-"))
+            .collect()
+    }
+    /// The commands and files of one task, oldest first.
+    fn did(&self, task: &str) -> Vec<String> {
+        let all = timeline(&self.store, &self.p, task).unwrap();
+        let entries = all["timeline"].as_array().unwrap().iter();
+        entries
+            .filter(|e| e["type"] == "tool")
+            .map(|e| match e["command"].as_str() {
+                Some(command) => format!("{command} {}", e["phase"].as_str().unwrap()),
+                None => e["files"].to_string(),
+            })
+            .collect()
+    }
+}
+
+// policy: trail.armed
+#[test]
+fn only_a_captured_session_has_a_trail() {
+    let f = Fixture::new(false);
+    f.shell(1, "early");
+    f.event("sender", "SessionStart", 0, "");
+    f.shell(1, "early");
+    assert!(f.trails().is_empty());
+    f.submit(1, "Fix the timer");
+    f.shell(1, "ls");
+    f.tool("other", "PreToolUse", 1, "a", "Bash", "stranger");
+    assert_eq!(
+        f.did(list(&f.store, &f.p).unwrap()[0]["task"].as_str().unwrap()),
+        ["ls ended"]
+    );
+    let [path] = &f.trails()[..] else { panic!() };
+    let before = fs::read(path).unwrap();
+    f.store.mark_gap(&f.p);
+    f.shell(1, "paused");
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+// policy: trail.turn
+#[test]
+fn each_call_stays_with_its_task_and_turn() -> Result<()> {
+    let f = Fixture::new(true);
+    f.submit(1, "Fix the timer");
+    f.shell(1, "one");
+    f.tool("sender", "PreToolUse", 1, "slow", "Bash", "slow");
+    let draft = list(&f.store, &f.p)?[0]["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(f.did(&draft), ["one ended", "slow started"]);
+    // Naming the draft keeps what came before and after.
+    f.save(0, f.get("sender")["turn"].as_str())?;
+    f.shell(1, "two");
+    let done = |status: &str| Save {
+        task: "retries".into(),
+        expect: 1,
+        status: status.into(),
+        progress: "Fixed".into(),
+        evidence: Some("test passed".into()),
+        source: Some("codex:sender".into()),
+        ..Save::default()
+    };
+    assert_eq!(f.did("retries"), ["one ended", "slow started", "two ended"]);
+    f.event("sender", "Stop", 1, "Fixed");
+
+    // The next session continues it, and later moves on to work of its own.
+    f.open("reader");
+    f.tool("reader", "PreToolUse", 1, "r", "Bash", "theirs");
+    f.submit(2, "Also the docs");
+    f.tool("sender", "PostToolUse", 1, "slow", "Bash", "slow");
+    f.shell(2, "three");
+    let all = f.did("retries");
+    assert_eq!(
+        all,
+        [
+            "one ended",
+            "slow ended",
+            "two ended",
+            "theirs started",
+            "three ended"
+        ]
+    );
+    let entries = timeline(&f.store, &f.p, "retries")?["timeline"].clone();
+    let at = |find: &str| {
+        let mut entries = entries.as_array().unwrap().iter();
+        entries.position(|e| e.to_string().contains(find)).unwrap()
+    };
+    assert!(at("slow") < at("Also the docs") && at("Also the docs") < at("three"));
+
+    // A completed task absorbs nothing more, and new work does not inherit it.
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    checkpoint(&f.store, &f.p, done("done"), turn.as_deref())?;
+    f.shell(2, "after");
+    f.submit(3, "Something new");
+    f.shell(3, "four");
+    f.tool("sender", "PostToolUse", 2, "late", "Bash", "late");
+    let next = list(&f.store, &f.p)?;
+    assert_eq!(next.len(), 1);
+    assert_eq!(f.did(next[0]["task"].as_str().unwrap()), ["four ended"]);
+    assert!(f.did("retries").is_empty());
+    Ok(())
+}
+
+// policy: trail.limit
+#[test]
+fn a_full_trail_drops_the_oldest_calls_and_counts_them() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let total = 900;
+    for i in 0..total {
+        // All within one turn, where no prompt hook can help.
+        f.shell(1, &format!("call {i} {}", "x".repeat(80)));
+    }
+    let size: u64 = f.trails().iter().map(|p| p.metadata().unwrap().len()).sum();
+    assert!(size <= (policy::TRAIL_LIMIT + 2 * policy::TRAIL_LINE_LIMIT) as u64);
+    assert_eq!(f.trails().len(), 2);
+    let task = list(&f.store, &f.p)?[0]["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let kept = f.did(&task);
+    let all = timeline(&f.store, &f.p, &task)?;
+    assert_eq!(all["dropped_tools"], total - kept.len());
+    assert!(kept.len() > 50);
+    for (i, command) in kept.iter().rev().enumerate() {
+        assert!(
+            command.starts_with(&format!("call {} ", total - 1 - i)),
+            "{command}"
+        );
+    }
+    let seen = f.open("reader");
+    assert_eq!(seen["dropped_tools"], total - kept.len());
+    // Two hooks can find the file full at the same moment.
+    thread::scope(|s| {
+        for id in 0..4 {
+            let f = &f;
+            s.spawn(move || (0..150).for_each(|i| f.shell(1, &format!("thread {id} call {i}"))));
+        }
+    });
+    let seen = |f: &Fixture, task: &str| {
+        let all = timeline(&f.store, &f.p, task).unwrap();
+        all["dropped_tools"].as_u64().unwrap() + f.did(task).len() as u64
+    };
+    // None is lost. A thread can stall between the two hooks of a call.
+    let made = total as u64 + 600;
+    assert!((made..=made + 4).contains(&seen(&f, &task)));
+
+    // A call that outlasts the log counts as dropped and is listed at its end.
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    f.tool("sender", "PreToolUse", 1, "long", "Bash", "make world");
+    (0..500).for_each(|i| f.shell(1, &format!("call {i} {}", "x".repeat(80))));
+    f.tool("sender", "PostToolUse", 1, "long", "Bash", "make world");
+    let task = f.tasks().remove(0);
+    assert_eq!(f.did(&task).last().unwrap(), "make world ended");
+    assert_eq!(seen(&f, &task), 502);
+    Ok(())
+}
+
+// policy: trail.lifetime
+#[test]
+fn a_trail_goes_with_its_note() -> Result<()> {
+    let start = || {
+        let f = Fixture::new(false);
+        f.submit(1, "Fix the timer");
+        f.shell(1, "PRIVATE");
+        assert_eq!(f.trails().len(), 1);
+        f
+    };
+    for enable in [false, true] {
+        let f = start();
+        f.store.mark_gap(&f.p);
+        f.store.enroll(&f.p, enable)?;
+        assert!(f.trails().is_empty(), "enable {enable}");
+    }
+    // An expired note takes its calls along, but leaves those of newer work.
+    let f = start();
+    let old = list(&f.store, &f.p)?[0]["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let db = f.store.init()?;
+    let text: String = db.query_row("SELECT data FROM handoffs", [], |r| r.get(0))?;
+    let mut data: Value = serde_json::from_str(&text)?;
+    let past = now() - policy::NOTE_LIFETIME - 1;
+    data["updated"] = json!(past);
+    db.execute(
+        "UPDATE handoffs SET updated=?1, data=?2",
+        (past, data.to_string()),
+    )?;
+    assert!(read(&f.store, &f.p, &old, None).is_err());
+    f.submit(2, "Write the docs");
+    f.shell(2, "newer");
+    let bytes: String = f
+        .trails()
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(!bytes.contains("PRIVATE") && bytes.contains("newer"));
+
+    // Files that no note leads to go by their age, a batch at a time.
+    let f = start();
+    let batch = policy::CLEANUP_BATCH as usize;
+    for i in 0..batch + 3 {
+        let path = store::suffix(&f.store.path, &format!(".trail-lost-{i}"));
+        let file = fs::File::create(path)?;
+        file.set_modified(std::time::UNIX_EPOCH)?;
+    }
+    f.event("sender", "Stop", 1, "Done");
+    assert_eq!(f.trails().len(), 1 + 3);
+    f.submit(2, "Next");
+    assert_eq!(f.trails().len(), 1);
+    Ok(())
+}
+
+// policy: trail.filter, trail.own-commands, trail.no-output, trail.outside
+#[test]
+fn a_trail_keeps_no_secret_output_or_foreign_path() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let long = "🍏".repeat(policy::COMMAND_LIMIT);
+    for command in [
+        "deploy --token hunter2hunter2",
+        "DB_PASSWORD=hunter2 make",
+        "brain checkpoint retries --next 'Roll out'",
+        "/bin/brain --db '/my db' resume retries",
+        "cd x && brain checkpoint retries --next 'Roll out'",
+        "brain resume x; rm out",
+        &long,
+    ] {
+        f.shell(1, command);
+    }
+    f.shell(
+        1,
+        "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: x\n+PRIVATE",
+    );
+    f.edit(1, &["../../elsewhere/PRIVATE.txt"]);
+    f.edit(1, &["src/a.rs", "/etc/PRIVATE", "DB_PASSWORD=hunter2"]);
+    let bytes = fs::read_to_string(&f.trails()[0])?;
+    for bad in ["hunter2", "Roll out", "PRIVATE", "elsewhere", "etc"] {
+        assert!(!bytes.contains(bad), "{bad}: {bytes}");
+    }
+    let tools: Vec<_> = f
+        .timeline()
+        .into_iter()
+        .filter(|e| e["type"] == "tool")
+        .collect();
+    let commands: Vec<_> = tools.iter().filter_map(|e| e["command"].as_str()).collect();
+    assert_eq!(commands[..2], ["deploy", "make"]);
+    assert!(tools[..2].iter().all(|e| e["omitted"] == true));
+    assert_eq!(commands[2..4], ["cd x && brain checkpoint", "brain resume"]);
+    assert_eq!(commands[4].len(), policy::COMMAND_LIMIT);
+    assert_eq!(commands[5], "apply_patch <<'EOF'");
+    assert!(tools[2..6].iter().all(|e| e["shortened"] == true));
+    let [outside, mixed] = &tools[6..] else {
+        panic!("{tools:?}")
+    };
+    assert_eq!(outside["outside"], true);
+    assert!(outside.get("files").is_none());
+    assert_eq!(mixed["files"], json!(["src/a.rs"]));
+    assert!(mixed["outside"] == true && mixed["shortened"] == true);
+    Ok(())
+}
+
+// policy: trail.secrets
+#[test]
+fn a_command_with_a_credential_leaves_only_its_program() {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let omitted = policy::OMITTED;
+    let secrets = [
+        ("curl -u bob:hunter2 host", "curl"),
+        ("curl -ubob:hunter2 host", "curl"),
+        ("curl -sSu 'bob:hunter2' host", "curl"),
+        ("curl -u \"bob smith:hunter2\" host", "curl"),
+        ("curl --user bob:hunter2 host", "curl"),
+        ("curl --user=bob:hunter2 host", "curl"),
+        ("curl --proxy-user bob:hunter2 host", "curl"),
+        ("curl \\\n  -u \\\n  bob:hunter2 host", "curl"),
+        ("/usr/bin/mysql -phunter2 db", "mysql"),
+        ("mysql -p'hunter2' db", "mysql"),
+        ("bash -c \"mysql -phunter2\"", "bash"),
+        ("docker login -u bob -p hunter2", "docker"),
+        ("sshpass -p hunter2 ssh host", "sshpass"),
+        ("mysql --password hunter2", "mysql"),
+        ("mysql --password=hunter2", "mysql"),
+        ("tool --pass hunter2", "tool"),
+        ("tool --pass=hunter2", "tool"),
+        ("java -storepass hunter2", "java"),
+        ("openssl rsa -passin pass:hunter2", "openssl"),
+        ("tool --token hunter2", "tool"),
+        ("tool --token=hunter2", "tool"),
+        ("tool --auth-token hunter2", "tool"),
+        ("tool --api-key hunter2", "tool"),
+        ("tool --apikey=hunter2", "tool"),
+        ("tool --secret hunter2", "tool"),
+        ("tool --client-secret=hunter2", "tool"),
+        ("tool --secret-string hunter2", "tool"),
+        ("tool --auth hunter2", "tool"),
+        ("tool --auth=hunter2", "tool"),
+        ("tool --private-key hunter2", "tool"),
+        ("curl --cookie s=hunter2 host", "curl"),
+        ("curl -b s=hunter2 host", "curl"),
+        ("psql postgres://bob:hunter2@host/db", "psql"),
+        ("psql postgres://:hunter2/x@host/db", "psql"),
+        ("git clone https://hunter2@host/x", "git"),
+        ("curl -H 'Authorization: hunter2' host", "curl"),
+        ("curl -H 'Authorization: Basic hunter2' host", "curl"),
+        ("curl -H Cookie:s=hunter2 host", "curl"),
+        ("curl -H \"X-Api-Key: hunter2\" host", "curl"),
+        ("curl -H 'x-goog-api-key:hunter2' host", "curl"),
+        ("FOO_TOKEN=hunter2 cmd --flag", "cmd"),
+        ("A=1 FOO_TOKEN='x hunter2' ./bin/cmd", "cmd"),
+        ("FOO_TOKEN=\"$A hunter2\" cmd", "cmd"),
+        ("export FOO_TOKEN=hunter2", "export"),
+        ("export A=1 DB_PASSWORD=hunter2; run", "export"),
+        ("MY_SECRET_ID=hunter2 cmd", "cmd"),
+        ("DB_PASSWD=hunter2 cmd", "cmd"),
+        ("SSH_KEY_DATA=hunter2 cmd", "cmd"),
+        ("AWS_CREDENTIALS=hunter2 cmd", "cmd"),
+        ("BASIC_AUTH=hunter2 cmd", "cmd"),
+        ("db_password=hunter2 cmd", "cmd"),
+        ("MYSQL_PWD=hunter2 mysql", "mysql"),
+        ("docker run -e FOO_TOKEN=hunter2 image", "docker"),
+        ("docker run --env=FOO_TOKEN=hunter2 image", "docker"),
+        ("set -x FOO_TOKEN hunter2", "set"),
+        ("npm config set //host/:_authToken hunter2", "npm"),
+        ("echo hunter2 | docker login --password-stdin", "echo"),
+        ("echo hunter2 | sudo -S ls", "echo"),
+        ("echo bob:hunter2 | chpasswd", "echo"),
+        (
+            "curl -d \"{\\\"password\\\":\\\"hunter2\\\"}\" host",
+            "curl",
+        ),
+        ("curl -d 'a=b&pwd=hunter2' host", "curl"),
+        ("curl -d '{\"pass\": \"hunter2\"}' host", "curl"),
+        ("DB_PW=hunter2 cmd", "cmd"),
+        ("GH_PAT=hunter2 cmd", "cmd"),
+        ("tool --pat hunter2", "tool"),
+        ("curl 'https://h/c?sv=1&sig=hunter2'", "curl"),
+        ("curl 'https://h/c?X-Amz-Signature=hunter2'", "curl"),
+        (
+            "curl https://hooks.slack.com/services/T0/B0/hunter2",
+            "curl",
+        ),
+        ("curl https://api.telegram.org/bot12:hunter2/send", "curl"),
+        ("gh secret set A -b hunter2", "gh"),
+        ("fly secrets set A=hunter2", "fly"),
+        ("vault kv put a b=hunter2", "vault"),
+        ("vault login hunter2", "vault"),
+        ("cargo login hunter2", "cargo"),
+        ("python -c \"x.login('me', 'hunter2')\"", "python"),
+        ("heroku config:set A=hunter2", "heroku"),
+        ("kubectl create x --from-literal=a=hunter2", "kubectl"),
+        ("gh variable set A --body hunter2", "gh"),
+        ("aws ssm put-parameter --value hunter2", "aws"),
+        ("psql -c \"CREATE USER a IDENTIFIED BY 'hunter2'\"", "psql"),
+        ("psql -c \"ALTER USER a WITH PASSWORD 'hunter2'\"", "psql"),
+        ("htpasswd -b f a hunter2", "htpasswd"),
+        ("echo 'machine a hunter2' >> ~/.netrc", "echo"),
+        ("unzip -P hunter2 a.zip", "unzip"),
+        ("ldapsearch -D a -w hunter2", "ldapsearch"),
+        ("http -a bob:hunter2 host", "http"),
+        ("ssh-keygen -N hunter2 -f k", "ssh-keygen"),
+        ("openssl enc -aes-256-cbc -k hunter2", "openssl"),
+        ("smbclient //h/s -U bob%hunter2", "smbclient"),
+        ("doctl auth init -t hunter2", "doctl"),
+        ("cat <<< hunter2", "cat"),
+        ("jq -n --arg pw hunter2", "jq"),
+        ("vercel env add A hunter2", "vercel"),
+        ("echo hunter2 > token.txt", "echo"),
+        ("echo hunter2 | tee deploy.key", "echo"),
+        // The name of the program is uncertain, so nothing is left.
+        ("FOO_TOKEN=$(echo hunter2 x) cmd", omitted),
+        ("FOO_TOKEN=`echo hunter2 x` cmd", omitted),
+        ("FOO_TOKEN=\"a\\\" hunter2 x\" cmd", omitted),
+        ("FOO_TOKEN=a\\ hunter2 cmd", omitted),
+        ("https://bob:hunter2@host", omitted),
+        ("(FOO_TOKEN=hunter2 cmd)", omitted),
+    ];
+    let plain = [
+        "cargo test -p brain --locked",
+        "git log --author=Bob --oneline",
+        "git push -u origin main",
+        "git diff HEAD~1 -- src/policy.rs",
+        "mkdir -p out",
+        "curl -s http://localhost:8080/health",
+        "npm test -- --max-tokens 5 --passWithNoTests",
+        "grep -rn tokenizer src",
+        "make > build.log",
+        "grep -rn passport src",
+        "ls secretary",
+    ];
+    for command in secrets.iter().map(|(c, _)| c).chain(&plain) {
+        f.shell(1, command);
+    }
+    let bytes = fs::read_to_string(&f.trails()[0]).unwrap();
+    assert!(!bytes.contains("hunter2"), "{bytes}");
+    let story = f.timeline();
+    let mut tools = story.iter().filter(|e| e["type"] == "tool");
+    for (command, program) in secrets {
+        let entry = tools.next().unwrap();
+        assert_eq!(entry["command"], program, "{command}");
+        assert_eq!(entry["omitted"], true, "{command}");
+    }
+    for command in plain {
+        let entry = tools.next().unwrap();
+        assert_eq!(entry["command"], command);
+        assert!(entry.get("omitted").is_none(), "{command}");
+    }
+}
+
+// policy: trail.heredoc
+#[test]
+fn a_command_stops_where_a_heredoc_begins() {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    let cases = [
+        ("cat > x <<EOF\nPRIVATE\nEOF", "cat > x <<EOF"),
+        ("cat <<'EOF' > x\nPRIVATE\nEOF", "cat <<'EOF'"),
+        ("cat <<-\"END\" | sh\nPRIVATE\nEND", "cat <<-\"END\""),
+        ("cat << \\EOF\nPRIVATE\nEOF\nPRIVATE", "cat << \\EOF"),
+        (
+            "cd x\npython3 - <<'PY'\nPRIVATE\nPY",
+            "cd x python3 - <<'PY'",
+        ),
+        // The text of the file is not a command, whatever it holds.
+        (
+            "cat > x <<EOF\nPRIVATE\nbrain resume y\nEOF",
+            "cat > x <<EOF",
+        ),
+        ("cat > x <<EOF\nA_TOKEN=PRIVATE\nEOF", "cat > x <<EOF"),
+        (
+            "brain checkpoint x --next \"$(cat <<EOF\nPRIVATE\nEOF\n)\"",
+            "brain checkpoint",
+        ),
+        (
+            "apply_patch <<'EOF'\n*** Begin Patch\n+PRIVATE",
+            "apply_patch <<'EOF'",
+        ),
+    ];
+    for (command, _) in cases {
+        f.shell(1, command);
+    }
+    let whole = "cat a\necho $((1 << 3))";
+    f.shell(1, whole);
+    assert!(
+        !fs::read_to_string(&f.trails()[0])
+            .unwrap()
+            .contains("PRIVATE")
+    );
+    let story = f.timeline();
+    let mut tools = story.iter().filter(|e| e["type"] == "tool");
+    for (command, shown) in cases {
+        let entry = tools.next().unwrap();
+        assert_eq!(entry["command"], shown, "{command}");
+        assert_eq!(entry["shortened"], true, "{command}");
+        assert!(entry.get("omitted").is_none(), "{command}");
+    }
+    let last = tools.next().unwrap();
+    assert_eq!(last["command"], whole.replace('\n', " "));
+    assert!(last.get("shortened").is_none());
+}
+
+// policy: trail.review
+#[test]
+fn a_reader_sees_the_edits_and_the_command_that_never_ended() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Saved");
+    let mut before = read(&f.store, &f.p, "retries", None)?;
+    for i in 0..policy::MAX_FILES + 2 {
+        f.edit(1, &[&format!("f{i}")]);
+    }
+    f.edit(1, &["f5"]);
+    f.shell(1, "make");
+    let mut after = read(&f.store, &f.p, "retries", None)?;
+    let files = after["files_edited"].take();
+    let files: Vec<_> = files
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["f5", "f9", "f8", "f7", "f6", "f4", "f3", "f2"]);
+    assert_eq!(after["files_edited_more"], 2);
+    for key in [
+        "files_edited",
+        "files_edited_more",
+        "last_command",
+        "history",
+    ] {
+        after.as_object_mut().unwrap().remove(key);
+        before.as_object_mut().unwrap().remove(key);
+    }
+    assert_eq!(after, before, "the decision is the same");
+    assert_eq!(after["next_step"], "Roll out");
+
+    f.submit(2, "Check the rollout");
+    assert!(
+        read(&f.store, &f.p, "retries", None)?
+            .get("last_command")
+            .is_none()
+    );
+    f.tool("sender", "PreToolUse", 2, "k", "Bash", "make deploy");
+    let seen = f.open("reader");
+    assert_eq!(
+        seen["last_command"],
+        json!({"command":"make deploy","phase":"started"})
+    );
+    assert_eq!(seen["reason"], "newer_unanswered_request");
+    assert!(seen["next_step"].is_null() && seen["history"].is_string());
+    Ok(())
+}
+
+impl Fixture {
+    /// Save as the sender, whose latest turn it covers.
+    fn plan(&self, expect: i64, files: Option<&[&str]>) -> Result<Checkpoint> {
+        let edit = Save {
+            task: "retries".into(),
+            expect,
+            goal: (expect == 0).then(|| "Fix retries".into()),
+            progress: "Edited".into(),
+            next_step: Some("Deploy".into()),
+            files: files.map(|all| all.iter().map(PathBuf::from).collect()),
+            ..Save::default()
+        };
+        let turn = self.get("sender")["turn"].as_str().map(str::to_owned);
+        checkpoint(&self.store, &self.p, edit, turn.as_deref())
+    }
+    fn look(&self, task: &str) -> Value {
+        read(&self.store, &self.p, task, None).unwrap()
+    }
+    fn finish_task(&self, expect: i64) -> Result<Checkpoint> {
+        let edit = Save {
+            task: "retries".into(),
+            expect,
+            status: "done".into(),
+            progress: "Fixed".into(),
+            evidence: Some("test passed".into()),
+            source: Some("codex:sender".into()),
+            ..Save::default()
+        };
+        checkpoint(&self.store, &self.p, edit, None)
+    }
+    /// Everything on disk beside the journal that belongs to a trail.
+    fn traces(&self) -> String {
+        let files = self.trails().into_iter();
+        files.map(|p| fs::read_to_string(p).unwrap()).collect()
+    }
+    /// Let a week pass for everything on record.
+    fn age_all(&self) -> Result<()> {
+        let old = now() - policy::NOTE_LIFETIME - 1;
+        let db = self.store.init()?;
+        db.execute("UPDATE session_links SET updated=?1", [old])?;
+        db.execute(
+            "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
+            [old],
+        )?;
+        Ok(())
+    }
+}
+
+// policy: trail.checkpoint-files, files.inherit
+#[test]
+fn edited_files_never_unlock_a_next_step() -> Result<()> {
+    let f = Fixture::new(true);
+    f.submit(1, "Refactor");
+    let names: Vec<_> = (1..=10).map(|i| format!("f{i}")).collect();
+    for name in &names {
+        fs::write(f.p.top.join(name), "1")?;
+        f.edit(1, &[name]);
+    }
+    let saved = f.plan(0, None)?;
+    assert!(saved.files.is_empty());
+    f.event("sender", "Stop", 1, "Saved");
+    // With or without a change to them, nobody said what the step depends on.
+    for changed in [&[][..], &["f1", "f2"], &["f9"]] {
+        for name in changed {
+            fs::write(f.p.top.join(name), "2")?;
+        }
+        for seen in [
+            f.look("retries"),
+            f.open(&format!("reader{changed:?}").replace(['[', ']', '"', ',', ' '], "")),
+        ] {
+            assert_eq!(seen["kind"], "review");
+            assert_eq!(seen["reason"], "no_files_tracked");
+            assert!(seen["next_step"].is_null());
+        }
+    }
+    let edited = f.look("retries")["files_from_trail"].take();
+    let latest = ["f10", "f9", "f8", "f7", "f6", "f5", "f4", "f3"];
+    assert_eq!(edited, json!({"files":latest,"changed":["f9"],"more":2}));
+
+    // A named file decides alone, whatever became of the others.
+    f.submit(2, "Go on");
+    f.plan(1, Some(&["input"]))?;
+    f.edit(2, &["f1"]);
+    fs::write(f.p.top.join("f1"), "3")?;
+    let seen = f.look("retries");
+    assert_eq!(
+        (&seen["kind"], &seen["next_step"]),
+        (&json!("checkpoint"), &json!("Deploy"))
+    );
+    assert!(seen.get("files_from_trail").is_none());
+    let saved = f.plan(2, None)?;
+    assert_eq!(saved.files, ["input"], "only named files are inherited");
+    fs::write(f.p.top.join("f1"), "4")?;
+    let seen = f.look("retries");
+    assert_eq!(
+        (&seen["kind"], &seen["next_step"]),
+        (&json!("checkpoint"), &json!("Deploy"))
+    );
+    assert_eq!(seen["files_from_trail"]["changed"], json!(["f1"]));
+    fs::write(f.p.top.join("input"), "2")?;
+    assert_eq!(f.look("retries")["reason"], "files_changed");
+    Ok(())
+}
+
+// policy: trail.files-source, trail.checkpoint-files
+#[test]
+fn a_reader_sees_which_edited_files_nobody_named() -> Result<()> {
+    let f = Fixture::new(true);
+    f.submit(1, "Fix the timer");
+    fs::create_dir(f.p.top.join("sub"))?;
+    fs::create_dir_all(f.p.top.join("nested/.git"))?;
+    std::os::unix::fs::symlink("input", f.p.top.join("link"))?;
+    // A shell command may change files, but the trail cannot name them.
+    f.shell(1, "sed -i s/1/2/ input");
+    assert!(f.plan(0, None)?.files_from_trail.is_none());
+
+    // Work in another worktree is not in this checkout.
+    let linked = f._dir.path().join("linked");
+    git(
+        &f.p.top,
+        &["worktree", "add", "-q", linked.to_str().unwrap()],
+    );
+    let patch = "*** Begin Patch\n*** Add File: elsewhere\n*** End Patch";
+    let call = json!({"hook_event_name":"PostToolUse","cwd":linked,"session_id":"sender",
+        "turn_id":"t1","tool_use_id":"w","tool_name":"apply_patch","tool_input":{"command":patch}});
+    record(&f.store, "codex", call.to_string().as_bytes());
+    assert_eq!(f.look("retries")["files_edited"], json!(["elsewhere"]));
+    assert!(f.plan(1, None)?.files_from_trail.is_none());
+
+    f.edit(
+        1,
+        &["sub/new", "input", "link", "nested/file", "../outside"],
+    );
+    let seen = |rev| {
+        let all = read(&f.store, &f.p, "retries", rev).unwrap();
+        all["files_from_trail"].clone()
+    };
+    f.plan(2, None)?;
+    // The link and the nested checkout cannot be tracked.
+    let all = |changed: &[&str]| json!({"files":["input","sub/new"],"changed":changed,"more":2});
+    assert_eq!(seen(None), all(&[]));
+    fs::write(f.p.top.join("sub/new"), "1")?;
+    assert_eq!(seen(None), all(&["sub/new"]));
+    assert_eq!(seen(Some(3)), all(&["sub/new"]));
+    assert!(seen(Some(2)).is_null());
+    assert_eq!(f.open("reader")["files_from_trail"], all(&["sub/new"]));
+
+    // It describes the checkpoint, which outlives later requests and the text of
+    // the note, but not the next save.
+    f.submit(2, "Go on");
+    assert_eq!(seen(None), all(&["sub/new"]));
+    f.age_all()?;
+    assert_eq!(seen(None), all(&["sub/new"]));
+    f.submit(3, "Something else");
+    assert_eq!(seen(None), all(&["sub/new"]));
+    f.plan(3, Some(&["input"]))?;
+    assert!(seen(None).is_null());
+    // Another task has nothing to do with these edits.
+    let docs = Save {
+        task: "docs".into(),
+        goal: Some("Docs".into()),
+        progress: "Begun".into(),
+        next_step: Some("Write".into()),
+        source: Some("codex:sender".into()),
+        ..Save::default()
+    };
+    assert!(
+        checkpoint(&f.store, &f.p, docs, None)?
+            .files_from_trail
+            .is_none()
+    );
+    Ok(())
+}
+
+// policy: trail.edited
+#[test]
+fn an_edit_outlives_any_number_of_commands() -> Result<()> {
+    let f = Fixture::new(true);
+    f.submit(1, "Fix the timer");
+    f.edit(1, &["first.rs"]);
+    let busy = |n: usize| {
+        for i in 0..n {
+            f.shell(1, &format!("call {i} {}", "x".repeat(200)));
+        }
+    };
+    busy(400);
+    let task = f.only_task();
+    assert!(
+        !f.did(&task).iter().any(|e| e.contains("first.rs")),
+        "the entry is gone"
+    );
+    assert_eq!(f.look(&task)["files_edited"], json!(["first.rs"]));
+    assert!(f.look(&task).get("files_edited_more").is_none());
+    let mine = f.get("sender");
+    assert_eq!(mine["files_edited"], json!(["first.rs"]));
+    assert!(mine["dropped_tools"].as_u64() > Some(200));
+    assert!(f.plan(0, None)?.files_from_trail.is_some());
+
+    // More files than are kept. The newest stay and the rest are counted.
+    let total = policy::EDITED_FILES + 20;
+    for i in 0..total {
+        f.edit(1, &[&format!("f{i}")]);
+    }
+    busy(400);
+    let seen = f.look("retries");
+    let newest: Vec<_> = (0..policy::MAX_FILES)
+        .map(|i| format!("f{}", total - 1 - i))
+        .collect();
+    assert_eq!(seen["files_edited"], json!(newest));
+    assert_eq!(seen["files_edited_more"], total + 1 - policy::MAX_FILES);
+    let size: u64 = f.trails().iter().map(|p| p.metadata().unwrap().len()).sum();
+    assert!(size <= (policy::TRAIL_LIMIT + 2 * policy::TRAIL_LINE_LIMIT) as u64);
+
+    // Names as long as they get fill the head long before that many.
+    let part = "é".repeat(policy::FILE_NAME_LIMIT / 2 - 2);
+    for i in 0..policy::EDITED_FILES {
+        f.edit(1, &[&format!("{part}/{i:02}{}", &part[4..])]);
+    }
+    busy(400);
+    let longest = f.trails().iter().map(|p| p.metadata().unwrap().len()).max();
+    assert!(longest.unwrap() <= (policy::TRAIL_LIMIT / 2 + policy::TRAIL_LINE_LIMIT) as u64);
+    for path in f.trails() {
+        let text = fs::read_to_string(path)?;
+        let head = text.lines().map(str::len).max().unwrap();
+        let allowed = policy::TRAIL_LINE_LIMIT..=policy::TRAIL_HEAD_LIMIT;
+        assert!(allowed.contains(&head), "{head}");
+    }
+    let seen = f.look("retries");
+    let more = seen["files_edited_more"].as_u64().unwrap() as usize;
+    assert_eq!(more + policy::MAX_FILES, total + 1 + policy::EDITED_FILES);
+    // One patch can hold more files than one entry.
+    let many: Vec<_> = (0..12).map(|i| format!("p{i}")).collect();
+    f.edit(1, &many.iter().map(String::as_str).collect::<Vec<_>>());
+    let now = f.look("retries")["files_edited_more"].as_u64().unwrap() as usize;
+    assert_eq!(now, more + 12);
+    Ok(())
+}
+
+// policy: trail.lifetime
+#[test]
+fn completing_a_task_reaches_every_session_that_was_on_it() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Saved");
+    // One only looks, one works and moves on, one is left behind by a correction.
+    f.open("looker");
+    f.tool("looker", "PreToolUse", 1, "a", "Bash", "LOOKED");
+    f.open("mover");
+    f.tool("mover", "PreToolUse", 1, "b", "Bash", "MOVED");
+    f.event("mover", "UserPromptSubmit", 2, "Go on");
+    f.event("mover", "Stop", 2, "Done");
+    f.submit(2, "Do not ship");
+    f.shell(2, "LEFT");
+    // Sessions start other work, and the log forgets the turns they had here.
+    for id in ["looker", "mover"] {
+        let docs = Save {
+            task: format!("docs-{id}"),
+            goal: Some("Docs".into()),
+            progress: "Begun".into(),
+            next_step: Some("Write".into()),
+            source: Some(format!("codex:{id}")),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, docs, None)?;
+        f.tool(id, "PreToolUse", 2, "c", "Bash", &format!("other-{id}"));
+    }
+    let db = f.store.init()?;
+    db.execute(
+        "UPDATE handoffs SET data=json_set(data,'$.log',json('[]'),'$.source','codex:x','$.requested_by',NULL) WHERE handle='retries'",
+        [],
+    )?;
+    let all = f.did("retries").join(" ");
+    assert!(all.contains("LOOKED") && all.contains("MOVED"), "{all}");
+    let sender = f.look("retries")["revision"].as_i64().unwrap();
+    db.execute(
+        "UPDATE handoffs SET data=json_set(data,'$.covered_revision',?1,'$.conflict',json('false')) WHERE handle='retries'",
+        [sender],
+    )?;
+    f.finish_task(sender)?;
+    let left = f.traces();
+    for gone in ["LOOKED", "MOVED", "Bash\",\"at\":0"] {
+        assert!(!left.contains(gone), "{gone}: {left}");
+    }
+    assert!(left.contains("other-looker") && left.contains("other-mover"));
+    Ok(())
+}
+
+// policy: trail.lifetime
+#[test]
+fn a_finished_or_renewed_task_starts_without_old_calls() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.shell(1, "PRIVATE");
+    f.open("reader");
+    f.tool("reader", "PreToolUse", 1, "a", "Bash", "PRIVATE");
+    f.event("sender", "Stop", 1, "Saved");
+    f.finish_task(1)?;
+    assert!(!f.traces().contains("PRIVATE"));
+
+    // A prompt on an expired task renews its note but not what it did before.
+    let f = Fixture::new(true);
+    f.first();
+    f.shell(1, "PRIVATE");
+    f.age_all()?;
+    f.submit(2, "Go on");
+    f.shell(2, "newer");
+    assert_eq!(f.did("retries"), ["newer ended"]);
+    assert!(!f.traces().contains("PRIVATE"));
+    Ok(())
+}
+
+// policy: trail.lifetime, trail.limit
+#[test]
+fn a_rotation_leaves_two_files_and_forgetting_leaves_none() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    let long = format!("PRIVATE {}", "x".repeat(200));
+    let rotate = || (0..200).for_each(|_| f.shell(1, &long));
+    rotate();
+    let mut files = f.trails();
+    files.sort();
+    let [path, old] = &files[..] else {
+        panic!("{files:?}")
+    };
+    assert!(old.to_str().unwrap().ends_with(".old"));
+    // A hook was killed after it linked the older half, and one before that.
+    fs::remove_file(old)?;
+    fs::hard_link(path, old)?;
+    fs::hard_link(path, store::suffix(path, ".12345"))?;
+    rotate();
+    assert_eq!(f.trails().len(), 3, "a rotation removes the link it made");
+    f.event("sender", "Stop", 1, "Saved");
+    // The session is on another task by now, whose calls stay.
+    let clear = json!({"hook_event_name":"SessionStart","cwd":f.p.cwd,"session_id":"sender",
+        "source":"clear"});
+    hook(&f.store, "codex", clear.to_string().as_bytes());
+    f.submit(2, "Something else");
+    f.shell(2, "theirs");
+    f.finish_task(1)?;
+    assert!(!f.traces().contains("PRIVATE"), "{:?}", f.trails());
+    assert!(f.traces().contains("theirs"));
+
+    // Opting out does the same, and two at once do not trip over each other.
+    f.submit(3, "Again");
+    let rotate = || (0..200).for_each(|_| f.shell(3, &long));
+    rotate();
+    thread::scope(|s| {
+        let all: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| forget_project(&f.store, &f.p)))
+            .collect();
+        all.into_iter().for_each(|t| t.join().unwrap().unwrap());
+    });
+    assert!(f.trails().is_empty());
+    Ok(())
+}
+
+// policy: transcript.lifetime
+#[test]
+fn a_pointer_never_outlives_its_task_in_a_session() -> Result<()> {
+    let f = Fixture::new(true);
+    f.store.allow_transcripts(&f.p, true)?;
+    let send = |id: &str, name: &str, turn, text: &str| {
+        let path = json!(format!("/tmp/{id}.jsonl"));
+        f.event_with(id, name, turn, text, path);
+    };
+    let save = |id: &str, status: &str, expect| {
+        let edit = Save {
+            task: "retries".into(),
+            expect,
+            status: status.into(),
+            goal: (expect == 0).then(|| "Fix retries".into()),
+            progress: "Checked".into(),
+            next_step: (status != "done").then(|| "Roll out".into()),
+            evidence: Some("passed".into()),
+            ..Save::default()
+        };
+        let turn = f.get_as(&format!("claude:{id}"))["turn"]
+            .as_str()
+            .map(str::to_owned);
+        checkpoint(&f.store, &f.p, edit, turn.as_deref())
+    };
+    send("a", "UserPromptSubmit", 1, "Fix it");
+    save("a", "active", 0)?;
+    assert!(f.stored().contains("a.jsonl"));
+    save("a", "done", 1)?;
+    assert!(!f.stored().contains(".jsonl"), "{}", f.stored());
+    // The turn that closed the task still ends, with nothing to put a path on.
+    send("a", "Stop", 1, "Closed");
+    send("a", "SessionStart", 0, "");
+    assert!(!f.stored().contains(".jsonl"), "{}", f.stored());
+    send("a", "UserPromptSubmit", 2, "Next");
+    assert!(f.stored().contains("a.jsonl"));
+
+    // An expired note leaves none behind in a session seen since.
+    f.age_all()?;
+    f.store
+        .init()?
+        .execute("UPDATE session_links SET updated=?1", [now()])?;
+    f.event("other", "UserPromptSubmit", 1, "Something else");
+    assert!(!f.stored().contains(".jsonl"), "{}", f.stored());
+    Ok(())
+}
+
+// policy: transcript.opt-out
+#[test]
+fn turning_pointers_off_beats_a_hook_that_already_asked() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    // The hook has looked at the file and waits for the journal.
+    let mut db = f.store.init()?;
+    let lock = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    thread::scope(|s| -> Result<()> {
+        let path = json!("/tmp/late.jsonl");
+        let hook = s.spawn(|| f.event_with("s", "UserPromptSubmit", 1, "Fix it", path));
+        thread::sleep(std::time::Duration::from_millis(150));
+        let marker = fs::read_dir(f._dir.path())?
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains(".transcripts-"))
+            .unwrap();
+        fs::remove_file(marker.path())?;
+        lock.commit()?;
+        hook.join().unwrap();
+        Ok(())
+    })?;
+    assert!(!f.store.gap(&f.p), "the hook got its turn");
+    f.only_task();
+    assert!(!f.stored().contains("late.jsonl"), "{}", f.stored());
+    Ok(())
+}
+
+// policy: trail.turn
+#[test]
+fn a_late_end_comes_before_the_request_that_followed() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    f.event("sender", "Interrupt", 1, "");
+    f.submit(2, "Also the docs");
+    // Its start was never seen, so only the turn says where it belongs.
+    f.tool("sender", "PostToolUse", 1, "late", "Bash", "late");
+    f.edit(1, &["late.rs"]);
+    f.tool("sender", "PostToolUse", 2, "mine", "Bash", "mine");
+    let all = f.timeline();
+    let at = |find: &str| {
+        all.iter()
+            .position(|e| e.to_string().contains(find))
+            .unwrap()
+    };
+    assert!(at("Fix the timer") < at("late\""), "{all:#?}");
+    assert!(at("late\"") < at("Also the docs") && at("late.rs") < at("Also the docs"));
+    assert!(at("Also the docs") < at("mine"));
+    Ok(())
+}
+
+// policy: trail.review
+#[test]
+fn an_answered_turn_has_no_last_command_and_a_failed_edit_no_file() -> Result<()> {
+    let f = Fixture::new(false);
+    let edit = |event: &str, id: &str, name: &str| {
+        let call = json!({"hook_event_name":event,"cwd":f.p.cwd,"session_id":"s","prompt_id":"t1",
+            "tool_use_id":id,"tool_name":"Edit","tool_input":{"file_path":f.p.cwd.join(name)}});
+        record(&f.store, "claude", call.to_string().as_bytes());
+    };
+    let shell = json!({"hook_event_name":"PreToolUse","cwd":f.p.cwd,"session_id":"s",
+        "prompt_id":"t1","tool_use_id":"c","tool_name":"Bash","tool_input":{"command":"make"}});
+    f.event_with("s", "UserPromptSubmit", 1, "Fix it", Value::Null);
+    record(&f.store, "claude", shell.to_string().as_bytes());
+    edit("PostToolUse", "a", "good.rs");
+    edit("PostToolUseFailure", "b", "bad.rs");
+    let task = f.only_task();
+    let seen = f.look(&task);
+    assert_eq!(seen["files_edited"], json!(["good.rs"]));
+    assert_eq!(seen["last_command"]["command"], "make");
+    thread::sleep(std::time::Duration::from_millis(3));
+    f.event_with("s", "Stop", 1, "Fixed", Value::Null);
+    let seen = f.look(&task);
+    assert_eq!(seen["status"], "answered");
+    assert!(seen.get("last_command").is_none(), "{seen}");
+    assert_eq!(seen["files_edited"], json!(["good.rs"]));
+    Ok(())
+}
+
+// policy: trail.review
+#[test]
+fn a_record_says_who_acted_last() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event_with("author", "UserPromptSubmit", 1, "Fix it", Value::Null);
+    f.event_with("author", "Stop", 1, "Fixed", Value::Null);
+    thread::sleep(std::time::Duration::from_millis(3));
+    f.open("second");
+    f.tool("second", "PreToolUse", 1, "a", "Bash", "make deploy");
+    // It was killed before it could report.
+    let seen = f.open("third");
+    assert_eq!(seen["last_command"]["command"], "make deploy");
+    assert_eq!(
+        (&seen["source"], &seen["latest_source"]),
+        (&json!("claude"), &json!("codex"))
+    );
+    let full = f.look(&f.only_task());
+    assert_eq!(
+        (&full["source"], &full["latest_source"]),
+        (&json!("claude:author"), &json!("codex:second"))
+    );
+    // Without a trail there is nothing to attribute.
+    let f = Fixture::new(true);
+    f.first();
+    assert!(f.open("reader").get("latest_source").is_none());
+    Ok(())
+}
+
+// policy: timeline.shortened
+#[test]
+fn a_shortened_first_request_says_so_wherever_it_is_shown() -> Result<()> {
+    let f = Fixture::new(true);
+    f.submit(1, &"x".repeat(policy::REQUEST_LIMIT + 10));
+    f.event("sender", "Stop", 1, "Done");
+    f.submit(2, "Now the tests");
+    f.event("sender", "Stop", 2, "Done");
+    let task = f.only_task();
+    for seen in [
+        f.look(&task),
+        f.get("sender"),
+        f.open("reader"),
+        timeline(&f.store, &f.p, &task)?,
+    ] {
+        assert_eq!(
+            seen["first_request"].as_str().unwrap().len(),
+            policy::REQUEST_LIMIT
+        );
+        assert_eq!(seen["first_request_shortened"], true);
+        assert!(seen.get("excerpts_only").is_none());
+    }
+    let f = Fixture::new(true);
+    f.submit(1, "Fix it");
+    f.submit(2, "Now the tests");
+    assert!(f.get("sender").get("first_request_shortened").is_none());
+    Ok(())
+}
+
+// policy: lookup.history
+#[test]
+fn a_manual_read_names_the_command_for_the_history() {
+    let f = Fixture::new(true);
+    f.submit(1, "Fix it");
+    let task = f.only_task();
+    assert!(
+        f.look(&task).get("history").is_none(),
+        "it shows everything"
+    );
+    f.submit(2, "Now the tests");
+    let command = f.look(&task)["history"].as_str().unwrap().to_owned();
+    assert!(
+        command.ends_with(&format!("resume {task} --timeline --json")),
+        "{command}"
+    );
+    assert_eq!(f.open("reader")["history"], json!(command));
+}
+
+// policy: trail.own-commands, trail.session-files, transcript.explicit-read
+#[test]
+fn no_spelling_of_a_checkpoint_or_a_session_file_is_kept() -> Result<()> {
+    let f = Fixture::new(true);
+    f.submit(1, "Fix the timer");
+    let own = [
+        "\"$HOME/.local/bin/brain\" checkpoint x --next 'SECRETSTEP'",
+        "brain \\\n  checkpoint x --next SECRETSTEP",
+        "\"brain\" --db '/my db' checkpoint x --next SECRETSTEP",
+    ];
+    let reduced = [
+        ("$B checkpoint x --next SECRETSTEP", policy::OMITTED),
+        ("cargo run -- checkpoint x --progress SECRETSTEP", "cargo"),
+        ("nix run . -- checkpoint x --next=SECRETSTEP", "nix"),
+        (
+            "B=brain; $B checkpoint \\\n x --next SECRETSTEP && brain resume",
+            "B",
+        ),
+        (
+            "tail -5 /home/me/.claude/projects/SECRETSTEP/a.jsonl",
+            "tail",
+        ),
+        ("jq . ~/.codex/sessions/2026/SECRETSTEP", "jq"),
+        ("ls $CODEX_HOME/sessions/SECRETSTEP", "ls"),
+        ("wc .pi/agent/sessions/SECRETSTEP", "wc"),
+        ("cd /x && rg SECRETSTEP own-session.jsonl", "cd"),
+    ];
+    let send = |command: &str| {
+        let call = json!({"hook_event_name":"PreToolUse","cwd":f.p.cwd,"session_id":"sender",
+            "turn_id":"t1","tool_use_id":command,"tool_name":"Bash",
+            "transcript_path":"/moved/own-session.jsonl","tool_input":{"command":command}});
+        record(&f.store, "codex", call.to_string().as_bytes());
+    };
+    own.iter().for_each(|c| send(c));
+    assert!(f.did(&f.only_task()).is_empty(), "{}", f.traces());
+    reduced.iter().for_each(|(c, _)| send(c));
+    assert!(!f.traces().contains("SECRETSTEP"), "{}", f.traces());
+    let story = f.timeline();
+    let tools: Vec<_> = story.iter().filter(|e| e["type"] == "tool").collect();
+    assert_eq!(tools.len(), reduced.len());
+    for (entry, (command, program)) in tools.iter().zip(reduced) {
+        if program != "B" {
+            assert_eq!(entry["command"], program, "{command}");
+        }
+        assert_eq!(entry["omitted"], true, "{command}");
+    }
+    // A path with a space is cut after the verb, like a command among others.
+    send("'/my dir/brain' checkpoint x --progress SECRETSTEP");
+    let all = f.did(&f.only_task()).join("\n") + &f.open("reader").to_string();
+    assert!(!all.contains("SECRETSTEP"), "{all}");
+    Ok(())
+}
+
+impl Fixture {
+    /// What a session sees that asks to continue while several tasks are open.
+    fn menu(&self, id: &str) -> Value {
+        let menu = self.open(id);
+        assert_eq!(menu["kind"], "choose", "{menu}");
+        menu
+    }
+    /// Run the command of one menu entry, as this session.
+    fn pick(&self, id: &str, menu: &Value, task: &str) -> Option<Value> {
+        let options = menu["options"].as_array().unwrap();
+        let entry = options.iter().find(|o| o["task"] == task).unwrap();
+        let command = entry["open"].as_str().unwrap();
+        let reference = command.split(' ').find(|w| w.starts_with("h.")).unwrap();
+        open(
+            &self.store,
+            &self.p,
+            reference,
+            Some(&format!("codex:{id}")),
+        )
+        .unwrap()
+    }
+    fn tasks(&self) -> Vec<String> {
+        let rows = list(&self.store, &self.p).unwrap();
+        let names = rows.iter().map(|r| r["task"].as_str().unwrap().to_owned());
+        names.collect()
+    }
+    /// A checkpointed task and an unrelated question, both by earlier sessions.
+    fn two(&self) -> String {
+        self.first();
+        self.event("sender", "Stop", 1, "Saved");
+        self.event(
+            "other",
+            "UserPromptSubmit",
+            1,
+            "quick q: what is a tombstone?",
+        );
+        self.event("other", "Stop", 1, "A marker.");
+        self.get("other")["task"].as_str().unwrap().into()
+    }
+}
+
+// policy: select.menu-facts
+#[test]
+fn a_menu_tells_tasks_apart_whatever_their_first_words_were() -> Result<()> {
+    let f = Fixture::new(true);
+    let question = f.two();
+    f.event("other", "UserPromptSubmit", 2, "Now fix the retry timer");
+    let menu = f.menu("reader");
+    let options = menu["options"].as_array().unwrap();
+    let named = options.iter().find(|o| o["task"] == "retries").unwrap();
+    assert_eq!(named["goal"], "Fix retries");
+    assert_eq!(named["first_request"], "Run the retry test");
+    assert!(named.get("latest_request").is_none(), "it is the first one");
+    assert_eq!(named["last_turn"], "answered");
+    let other = options.iter().find(|o| o["task"] == *question).unwrap();
+    assert_eq!(other["goal"], "quick q: what is a tombstone?");
+    assert_eq!(other["latest_request"], "Now fix the retry timer");
+    assert_eq!(other["last_turn"], "pending", "it was killed");
+    for option in options {
+        assert_eq!(option["client"], "codex");
+        assert_eq!(option["age"], "just now");
+    }
+    assert!(menu.get("more").is_none() && menu.get("list").is_none());
+
+    // The list says the same, and the same again a little later.
+    let rows = list(&f.store, &f.p)?;
+    for (row, option) in rows.iter().zip(options) {
+        for key in [
+            "goal",
+            "first_request",
+            "latest_request",
+            "last_turn",
+            "client",
+        ] {
+            assert_eq!(row.get(key), option.get(key), "{key}");
+        }
+        assert!(row["updated_at"].is_i64() && row.get("age").is_none());
+    }
+    thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(list(&f.store, &f.p)?, rows);
+    Ok(())
+}
+
+// policy: select.menu-size, lookup.size
+#[test]
+fn a_crowded_menu_shortens_every_label_and_counts_the_rest() -> Result<()> {
+    let mut f = Fixture::new(false);
+    // A long journal path crowds the menu. Its whole length is fixed, so the
+    // lookup still fits a hook's output wherever the temporary directory is.
+    // The store names its journal by the real path, which macOS prefixes.
+    let root = fs::canonicalize(f._dir.path())?;
+    let base = root.to_str().unwrap().len();
+    let deep = root.join("d".repeat(224usize.saturating_sub(base).max(1)));
+    fs::create_dir_all(&deep)?;
+    let db = deep.join("journal");
+    f.store = Store::resolve(Some(db.to_str().unwrap()))?;
+    f.store.enroll(&f.p, true)?;
+    let wide = |word: &str| format!("{word} {}", "\u{1f34f}".repeat(180));
+    for i in 0..policy::MENU_SIZE + 3 {
+        let id = format!("s{i}");
+        f.event(&id, "UserPromptSubmit", 1, &wide("first"));
+        let edit = Save {
+            task: format!("{i}{}", "t".repeat(60)),
+            goal: Some(wide("goal")),
+            progress: "Begun".into(),
+            next_step: Some("Finish".into()),
+            status: "active".into(),
+            source: Some(format!("codex:{id}")),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, edit, None)?;
+        f.event(&id, "UserPromptSubmit", 2, &wide("then"));
+    }
+    let menu = f.menu("reader");
+    assert!(menu.to_string().len() < policy::LOOKUP_LIMIT);
+    let options = menu["options"].as_array().unwrap();
+    assert_eq!(options.len(), policy::MENU_SIZE);
+    let length = |v: &Value| v.as_str().unwrap().chars().count();
+    let width = length(&options[0]["goal"]);
+    assert!((80..policy::MENU_LABEL).contains(&width), "{width}");
+    for option in options {
+        for key in ["goal", "first_request", "latest_request"] {
+            assert_eq!(length(&option[key]), width, "{key}");
+        }
+    }
+    assert_eq!(menu["count"], policy::MENU_SIZE + 3);
+    assert_eq!(menu["more"], 3);
+    let list = shell_words::split(menu["list"].as_str().unwrap())?;
+    assert_eq!(
+        list,
+        ["brain", "--db", db.to_str().unwrap(), "resume", "--json"]
+    );
+    Ok(())
+}
+
+// policy: pick.binds, pick.joins, trail.lifetime
+#[test]
+fn the_answer_to_a_menu_and_its_work_land_on_the_chosen_task() -> Result<()> {
+    let f = Fixture::new(true);
+    f.store.allow_transcripts(&f.p, true)?;
+    let question = f.two();
+    let menu = f.menu("reader");
+    f.event("reader", "Stop", 1, "Which one?");
+    let path = json!("/tmp/reader.jsonl");
+    let send = |name: &str, turn: u8, text: &str| {
+        let e = json!({"hook_event_name":name,"cwd":f.p.cwd,"session_id":"reader",
+            "turn_id":format!("t{turn}"),"prompt":text,"last_assistant_message":text,
+            "transcript_path":path});
+        hook(&f.store, "codex", e.to_string().as_bytes());
+    };
+    send("UserPromptSubmit", 2, "What was the first about?");
+    f.tool("reader", "PostToolUse", 2, "a", "Bash", "git log");
+    send("Stop", 2, "The retry test");
+    send(
+        "UserPromptSubmit",
+        3,
+        "That one, and leave the scheduler alone",
+    );
+    f.tool("reader", "PostToolUse", 3, "b", "Bash", "ls src");
+    assert_eq!(f.tasks().len(), 3, "the answer is a note of its own");
+    let stale = f.get("reader")["turn"].as_str().unwrap().to_owned();
+
+    let seen = f.pick("reader", &menu, "retries").unwrap();
+    assert_eq!(seen["task"], "retries");
+    assert_eq!(seen["latest_request"], "Run the retry test");
+    assert_eq!(f.tasks(), ["retries".to_owned(), question.clone()]);
+    f.tool("reader", "PostToolUse", 3, "c", "Bash", "make");
+    send("Stop", 3, "Fixed it");
+    let now = f.look("retries");
+    assert_eq!(now["turns"], 3);
+    assert_eq!(now["first_request"], "Run the retry test");
+    assert_eq!(
+        now["latest_request"],
+        "That one, and leave the scheduler alone"
+    );
+    assert_eq!(now["reported_reply"], "Fixed it");
+    assert_eq!(
+        now["reason"], "newer_request",
+        "the step is older than the answer"
+    );
+    assert!(now["next_step"].is_null());
+    assert_eq!(
+        f.did("retries"),
+        ["git log ended", "ls src ended", "make ended"]
+    );
+    assert_eq!(f.pointers("retries")[0]["path"], path);
+
+    // Each entry is an offer of its own, but only one of them can be taken.
+    assert!(f.pick("reader", &menu, "retries").is_none());
+    assert!(f.pick("reader", &menu, &question).is_none());
+    assert!(f.save(1, Some(&stale)).is_err());
+    let token = f.get("reader")["turn"].as_str().unwrap().to_owned();
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        status: "done".into(),
+        progress: "Fixed".into(),
+        evidence: Some("test passed".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, Some(&token))?;
+    let left = f.traces();
+    assert!(
+        !left.contains("git log") && !left.contains("make"),
+        "{left}"
+    );
+    assert!(!f.stored().contains("reader.jsonl"));
+    Ok(())
+}
+
+// policy: pick.untouched
+#[test]
+fn a_menu_without_a_choice_changes_nothing() -> Result<()> {
+    let f = Fixture::new(true);
+    f.two();
+    let before: Vec<_> = f.tasks().iter().map(|t| f.look(t)).collect();
+    let menu = f.menu("reader");
+    let options = menu["options"].as_array().unwrap();
+    assert_eq!(options.len(), 2);
+    let after: Vec<_> = f.tasks().iter().map(|t| f.look(t)).collect();
+    assert_eq!(before, after);
+    f.event("reader", "UserPromptSubmit", 2, "Neither. Write the docs");
+    f.event("reader", "Stop", 2, "Written");
+    assert_eq!(f.tasks().len(), 3);
+    assert_eq!(f.get("reader")["latest_request"], "Neither. Write the docs");
+    for old in &before {
+        assert_eq!(f.look(old["task"].as_str().unwrap()), *old);
+    }
+    Ok(())
+}
+
+// policy: pick.same-checks, open.rechecks, open.same-session, lookup.null
+#[test]
+fn a_choice_passes_the_same_checks_as_a_direct_offer() -> Result<()> {
+    let same = |f: &Fixture| {
+        let menu = f.menu("reader");
+        f.event("reader", "UserPromptSubmit", 2, "The retry one");
+        f.event("direct", "SessionStart", 0, "");
+        let hint = f.event("direct", "UserPromptSubmit", 1, "Resume task retries");
+        let hint = hint.unwrap();
+        let reference = hint.split("--open ").nth(1).unwrap()[..34].to_owned();
+        let direct = open(&f.store, &f.p, &reference, Some("codex:direct"));
+        let mut direct = direct.unwrap().unwrap();
+        let mut picked = f.pick("reader", &menu, "retries").unwrap();
+        for out in [&mut direct, &mut picked] {
+            assert!(out["turn"].take().is_string());
+        }
+        assert_eq!(picked, direct);
+        picked
+    };
+    let f = Fixture::new(true);
+    f.two();
+    assert_eq!(same(&f)["next_step"], "Roll out");
+
+    let f = Fixture::new(true);
+    f.two();
+    f.submit(2, "Stop. Do not touch the clock");
+    let seen = same(&f);
+    assert_eq!(seen["reason"], "newer_unanswered_request");
+    assert!(seen["next_step"].is_null());
+
+    // Work on the task after the menu was shown makes its entry stale. The
+    // other entries are still what the user saw.
+    let f = Fixture::new(true);
+    let question = f.two();
+    let menu = f.menu("reader");
+    assert!(
+        f.pick("other", &menu, "retries").is_none(),
+        "another session"
+    );
+    f.event("reader", "UserPromptSubmit", 2, "The retry one");
+    f.submit(2, "Stop. Do not touch the clock");
+    assert!(f.pick("reader", &menu, "retries").is_none());
+    assert_eq!(f.tasks().len(), 3);
+    assert!(f.pick("reader", &menu, &question).is_some());
+    Ok(())
+}
+
+// policy: pick.lifetime
+#[test]
+fn a_menu_waits_for_the_answer_but_not_for_long_after_it() -> Result<()> {
+    let f = Fixture::new(true);
+    f.two();
+    let menu = f.menu("reader");
+    let wait = |ms: i64| {
+        let db = f.store.init().unwrap();
+        db.execute(
+            "UPDATE session_links SET data=json_set(data,'$.menu.asked',?1) WHERE source='codex:reader'",
+            [now() - ms],
+        )
+        .unwrap();
+    };
+    wait(policy::OFFER_LIFETIME);
+    assert!(f.pick("reader", &menu, "retries").is_none());
+    let late = "Sorry, I was away. The retry one";
+    f.event("reader", "UserPromptSubmit", 2, late);
+    let question = f.tasks().pop().unwrap();
+    wait(policy::OFFER_LIFETIME);
+    assert!(f.pick("reader", &menu, &question).is_none());
+    f.event("reader", "UserPromptSubmit", 3, late);
+    assert!(f.pick("reader", &menu, "retries").is_some());
+
+    // A checkpoint or a new lookup says what the session works on instead.
+    for end in ["save", "lookup"] {
+        let f = Fixture::new(true);
+        let question = f.two();
+        let menu = f.menu("reader");
+        if end == "save" {
+            let edit = Save {
+                task: "docs".into(),
+                goal: Some("Write the docs".into()),
+                progress: "Begun".into(),
+                next_step: Some("Finish".into()),
+                status: "active".into(),
+                source: Some("codex:reader".into()),
+                ..Save::default()
+            };
+            checkpoint(&f.store, &f.p, edit, None)?;
+        } else {
+            let text = "Resume task retries";
+            assert!(f.event("reader", "UserPromptSubmit", 2, text).is_some());
+            // This prompt drops the new offer. The menu must not come back.
+            f.event("reader", "UserPromptSubmit", 3, "Look at the logs first");
+        }
+        assert!(f.pick("reader", &menu, &question).is_none(), "{end}");
+    }
+    Ok(())
+}
+
+// policy: pick.own-turns
+#[test]
+fn a_choice_moves_only_what_this_session_did_since_the_menu() -> Result<()> {
+    // Another session took the answer up as a task of its own.
+    let f = Fixture::new(true);
+    f.two();
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "Something about retries");
+    let answer = f.get("reader")["task"].as_str().unwrap().to_owned();
+    let ask = format!("Resume task {answer}");
+    let hint = f.event("third", "UserPromptSubmit", 1, &ask).unwrap();
+    let reference = hint.split("--open ").nth(1).unwrap()[..34].to_owned();
+    assert!(open(&f.store, &f.p, &reference, Some("codex:third"))?.is_some());
+    let before = f.look(&answer);
+    assert!(f.pick("reader", &menu, "retries").is_some());
+    assert_eq!(f.look(&answer), before);
+    assert_eq!(f.look("retries")["turns"], 1);
+
+    // The user can answer within the turn, when there is no note to move.
+    let f = Fixture::new(true);
+    let question = f.two();
+    let menu = f.menu("reader");
+    assert!(f.pick("reader", &menu, &question).is_some());
+    f.event("reader", "Stop", 1, "It is a marker, as I said");
+    assert_eq!(f.tasks().len(), 2);
+    assert_eq!(f.look(&question)["turns"], 2);
+
+    // Turns from before the menu are not an answer to it.
+    let f = Fixture::new(true);
+    f.two();
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "The retry one");
+    let db = f.store.init()?;
+    db.execute(
+        "UPDATE session_links SET data=json_set(data,'$.menu.shown',?1) WHERE source='codex:reader'",
+        [now() + 60_000],
+    )?;
+    assert!(f.pick("reader", &menu, "retries").is_some());
+    assert_eq!(f.tasks().len(), 3);
+    Ok(())
+}
+
+// policy: pick.joins, note.previous
+#[test]
+fn an_answer_keeps_the_open_request_it_follows() -> Result<()> {
+    let f = Fixture::new(true);
+    f.two();
+    f.submit(2, "Stop. Do not touch the clock");
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "The retry one");
+    f.pick("reader", &menu, "retries").unwrap();
+    let seen = f.look("retries");
+    assert_eq!(seen["previous_request"], "Stop. Do not touch the clock");
+    assert_eq!(seen["reason"], "incomplete_capture");
+    assert!(seen["next_step"].is_null());
+
+    // An answered one stays too, or only the history would have the real work.
+    let f = Fixture::new(true);
+    let question = f.two();
+    f.event("other", "UserPromptSubmit", 2, "Now fix the retry timer");
+    f.event("other", "Stop", 2, "Found the cause");
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "The second one");
+    f.pick("reader", &menu, &question).unwrap();
+    f.event("reader", "Stop", 2, "Fixed");
+    let seen = f.look(&question);
+    assert_eq!(seen["previous_request"], "Now fix the retry timer");
+    assert_eq!(seen["latest_request"], "The second one");
+    assert_eq!(seen["kind"], "draft");
     Ok(())
 }

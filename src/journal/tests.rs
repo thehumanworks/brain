@@ -33,6 +33,7 @@ fn an_unrecognized_journal_is_left_untouched() -> Result<()> {
     Ok(())
 }
 
+// policy: record.revisions, files.fingerprint, files.inherit, files.missing
 #[test]
 fn python_journal_round_trips_without_rewriting_existing_rows() -> Result<()> {
     let tmp = tempdir()?;
@@ -78,6 +79,8 @@ fn python_journal_round_trips_without_rewriting_existing_rows() -> Result<()> {
     Ok(())
 }
 
+// policy: project.worktrees, project.no-merge, continue.case
+// policy: verify.receiver, files.missing
 #[test]
 fn linked_worktrees_share_tasks_but_check_their_own_files_and_head() -> Result<()> {
     let tmp = tempdir()?;
@@ -147,6 +150,7 @@ fn linked_worktrees_share_tasks_but_check_their_own_files_and_head() -> Result<(
     Ok(())
 }
 
+// policy: files.limits, files.excluded
 #[test]
 fn unsafe_paths_are_rejected_on_save_and_reported_as_changed_on_verification() -> Result<()> {
     use rustix::fs::{CWD, Mode, mkfifoat};
@@ -202,6 +206,7 @@ fn unsafe_paths_are_rejected_on_save_and_reported_as_changed_on_verification() -
     Ok(())
 }
 
+// policy: task.id, task.goal, save.limits, save.source
 #[test]
 fn exact_ids_text_bounds_and_immutable_goals() -> Result<()> {
     let tmp = tempdir()?;
@@ -315,6 +320,7 @@ fn proposal(task: &str, status: &str, expect: i64) -> Save {
     }
 }
 
+// policy: save.next, save.expect, done.terminal, task.first-revision
 #[test]
 fn all_96_checkpoint_transitions() -> Result<()> {
     let tmp = tempdir()?;
@@ -370,6 +376,7 @@ fn all_96_checkpoint_transitions() -> Result<()> {
     Ok(())
 }
 
+// policy: save.expect
 #[test]
 fn six_writers_have_one_winner_per_revision() -> Result<()> {
     use std::{sync::Barrier, thread, time::Duration};
@@ -417,6 +424,7 @@ fn six_writers_have_one_winner_per_revision() -> Result<()> {
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+    // policy: record.revisions, save.replaces
     #[test]
     fn interleaved_histories_are_append_only(
         actions in proptest::collection::vec((0..2usize, 0..3usize, proptest::bool::ANY), 1..20)
@@ -459,6 +467,22 @@ fn check_interleavings(actions: Vec<(usize, usize, bool)>) -> Result<()> {
             let row = read(&db, &project, &key.to_string(), Some(index as i64 + 1))?.unwrap();
             assert_eq!((row.status.as_str(), row.progress), pair);
         }
+    }
+    Ok(())
+}
+
+// policy: files.inherit
+#[test]
+fn supplying_files_replaces_the_tracked_set() -> Result<()> {
+    let tmp = tempdir()?;
+    let project = Project::discover(tmp.path())?;
+    let mut db = Connection::open_in_memory()?;
+    init(&db)?;
+    let mut write = edit("retry");
+    for (expect, files, tracked) in [(0, Some("a"), "a"), (1, None, "a"), (2, Some("b"), "b")] {
+        write.expect = expect;
+        write.files = files.map(|f| vec![f.into()]);
+        assert_eq!(append(&mut db, &project, &write)?.files, [tracked]);
     }
     Ok(())
 }

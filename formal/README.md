@@ -15,7 +15,10 @@ The [model](Handover.tla) starts with one active task at revision 1.
 The [configuration](Handover.cfg) allows two sessions, each preparing
 and committing at most one save, and up to two prompts in total. A reply
 or interruption can arrive for any previous turn. Two processes in the
-same receiving session can race to open one offered reference. TLC
+same receiving session can race to open one offered reference. The
+reference can also be an entry of a menu. Then the user's answer is a
+prompt of the receiving session in a note of its own, and `Pick` opens the
+task and moves that prompt to it in one transaction. TLC
 explores the reachable state graph within these bounds. A failed guard
 leaves the state unchanged. The model allows work to stop at any point,
 so deadlock checking is off.
@@ -34,7 +37,8 @@ In the [store](../src/store.rs), the current prompt and result belong to
 successful save appends to `revisions`. The model also records the inputs
 to each save and the state at each successful open for checking. Use the
 following interleavings as regression cases against the real journal and
-hook entry points.
+hook entry points. Comments in the model name the [clauses](../docs/contracts.md)
+each invariant covers.
 
 | Invariant | Interleaving and required observation |
 | --- | --- |
@@ -46,9 +50,10 @@ hook entry points.
 | `FreshOpen` | Between the initial read and final transaction, submit, finish or save. Reject the old reference. |
 | `SingleUse` | Let two readers verify the same live reference. At most one can consume it. |
 | `ActionCovered` | Capture a newer request, then deliver a reply or save with no turn token. Withhold the old step until a checkpoint covers that generation and verification succeeds. |
+| `OwnTurns` | Show a menu, submit the answer, and let another session open the note this began. A choice then leaves the note alone. Without the other session, the choice moves the answer. |
 
 The runner first checks the intact model. It then omits one safeguard at
-a time in a scratch configuration. Each of nine runs must produce the
+a time in a scratch configuration. Each of ten runs must produce the
 specified invariant violation and TLC exit code 12. Two cases target
 `FreshOpen` by dropping the final version comparison or skipping the
 version increment on a reply.

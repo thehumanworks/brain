@@ -15,10 +15,12 @@ for prerequisites and the pre-commit hook.
 | [Journal tests](../src/journal/tests.rs) | Old SQLite rows are lost, stale writers win, a task reopens, or a second edit to a dirty file goes undetected. |
 | [Store tests](../src/store.rs) | A read creates an archive, an upgrade clobbers a snapshot or an incompatible journal gets migrated. |
 | [Project tests](../src/project.rs) | A stale worktree pointer links projects or inherited Git variables redirect a check. |
-| [Turn tests](../src/handoff/tests.rs) | An old reply wins over a correction, two readers consume the same offer, an expired draft revives an action or a late completion drops a pending request. |
+| [Turn tests](../src/handoff/tests.rs) | An old reply wins over a correction, two readers consume the same offer, an expired draft revives an action, a late completion drops a pending request, the history loses the first request or credits a reply to the wrong session, or Brain opens a client's session file. |
 | [Installer tests](../tests/install.rs) | Install, check or removal rewrites unrelated settings, edited files or custom database pins. |
+| [Policy tests](../tests/policy.rs) | The [contract](contracts.md) differs from the code that uses it, or a checked clause names no test. |
 | [Pi callback tests](../tests/pi-hook.mjs) | A retry ends too early, a queued instruction gets lost or the extension responds to its own output. |
-| [CLI replays](../tests/transfer.rs) | An actual command returns the wrong handover, a stale next step or an out-of-scope result. |
+| [Tool hook tests](../tests/trail.rs) | A hook on a tool call prints, fails, waits for the journal, or stores output or a guessed result. |
+| [CLI replays](../tests/transfer.rs) | An actual command returns the wrong handover, a stale next step, an out-of-scope result, a record without the first request or a session file's path where nobody asked for it. |
 
 The journal and event tests include property-based histories. Tests also
 exercise real SQLite transactions, Git worktrees, a legacy SQL fixture and
@@ -60,16 +62,23 @@ BRAIN_BIN="$PWD/target/release/brain" scripts/test-clients
 ```
 
 The suite runs the six ordinary transfers above through real client shells.
-It also verifies that three batch modes leave no new notes and that a real
-killed source process preserves its unanswered correction. The test provider
+In two
+more, the user picks a task from a menu and the work lands on it.
+It also verifies that three batch modes leave no new notes, that a real edit
+and real commands of each client reach the timeline, and that a killed source
+process preserves its unanswered correction and the command it was running. In
+three of the transfers the project lets Brain record session files, and the
+suite checks that the client's file is where Brain says. The test provider
 scripts the tool decision. The suite does not measure how often a model will
 choose the right action or how much time users will save.
+
+[The handover evaluation](../eval/README.md) asks a real model what it knows after a transfer.
 
 ## Check the protocol
 
 [Handover.tla](../formal/Handover.tla) models two writers, two request
 generations and two readers of one offered reference. `scripts/formal`
-checks eight safety invariants and then removes individual safeguards to
+checks nine safety invariants and then removes individual safeguards to
 require counterexamples. Use `scripts/formal --traces` to inspect them.
 
 [Model assumptions and mapping](../formal/README.md) explain the scope. This
@@ -85,7 +94,9 @@ node scripts/bench.mjs
 ```
 
 The benchmark creates a temporary Git project with one small named file.
-It times 60 fresh processes per operation after three warmups. It checks each
+It times 60 fresh processes per operation after three warmups. `request` is a
+prompt that saves a note. `PreToolUse` and `PostToolUse` are the hooks that run
+on every tool call. It checks each
 lookup, then prints the median and p95 in milliseconds. The filesystem cache
 is warm. Model latency, client startup, sandbox approvals and user time are
 excluded. It never reads your agent history.

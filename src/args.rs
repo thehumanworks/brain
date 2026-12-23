@@ -1,4 +1,5 @@
 //! Parse with the embedded Usage specification. No runtime file or subprocess lookup.
+use crate::policy;
 use anyhow::{Result, anyhow, bail, ensure};
 use std::path::PathBuf;
 use usage::{
@@ -64,6 +65,10 @@ impl Args {
         if args.has("usage-spec") {
             println!("version \"{}\"", env!("CARGO_PKG_VERSION"));
             print!("{SPEC}");
+            return Ok(None);
+        }
+        if args.has("policy") {
+            println!("{}", serde_json::to_string_pretty(&policy::json())?);
             return Ok(None);
         }
         Ok(Some(args))
@@ -163,6 +168,17 @@ fn help(spec: &Spec, cmd: &SpecCommand) {
         println!("\nSupply --goal on creation, --expect on updates, and --progress on every save.");
         println!(
             "Use --next while active or blocked. Completion requires --evidence and is final."
+        );
+        println!(
+            "Without --file, a save tracks the previous files and those this session edited, up to {}.",
+            policy::count(policy::MAX_FILES)
+        );
+        println!(
+            "Longest text in characters: --goal {}, --progress {}, --next {}, --evidence {}.",
+            policy::GOAL_LIMIT,
+            policy::PROGRESS_LIMIT,
+            policy::NEXT_LIMIT,
+            policy::EVIDENCE_LIMIT
         );
     }
     if root {

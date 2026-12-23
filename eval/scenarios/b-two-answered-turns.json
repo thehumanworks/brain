@@ -1,0 +1,198 @@
+{
+  "mode": "receiver",
+  "about": "Two answered turns and a clean exit",
+  "checkout": {
+    "name": "billing-web",
+    "commit": "Stream invoice exports",
+    "files": {
+      "src/export/csv.ts": [
+        "import type { Writable } from 'node:stream'",
+        "",
+        "export function writeHeader(out: Writable, columns: string[]) {",
+        "  out.write(columns.join(',') + '\\r\\n')",
+        "}",
+        "",
+        "export function writeRow(out: Writable, cells: string[]) {",
+        "  out.write(cells.join(',') + '\\r\\n')",
+        "}"
+      ],
+      "src/export/route.ts": [
+        "export const path = '/api/invoices/export'"
+      ],
+      "package.json": [
+        "{\"name\": \"billing-web\", \"private\": true}"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "codex",
+      "session": "0199b6d2-7c11-7e02-9b1a-5d0c7f3e2b02",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "t1",
+            "prompt": "Customers with names like Łukasz or Zoë come out garbled when support opens the invoice export (GET /api/invoices/export) in Excel. Google Sheets is fine. Please fix it. The endpoint has to keep streaming though, somebody once buffered the whole file and we ran out of memory on the big tenants."
+          }
+        },
+        {
+          "write": {
+            "src/export/csv.ts": [
+              "import type { Writable } from 'node:stream'",
+              "",
+              "export function writeHeader(out: Writable, columns: string[]) {",
+              "  out.write('\\uFEFF' + columns.join(',') + '\\r\\n')",
+              "}",
+              "",
+              "export function writeRow(out: Writable, cells: string[]) {",
+              "  out.write(cells.join(',') + '\\r\\n')",
+              "}"
+            ]
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "t1",
+            "stop_hook_active": false,
+            "last_assistant_message": "Excel ignores the response charset and guesses the encoding from the first bytes. I first tried `Content-Type: text/csv; charset=utf-8` and it made no difference in Excel, so I dropped that. writeHeader() in src/export/csv.ts now writes a byte order mark before the first column, and rows still go out one at a time."
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "t2",
+            "prompt": "Great, names look right now. German users also get amounts such as 1.234,50 split over two columns, can you sort that out as well?"
+          }
+        },
+        {
+          "write": {
+            "src/export/csv.ts": [
+              "import type { Writable } from 'node:stream'",
+              "",
+              "const quote = (cell: string) => '\"' + cell.replaceAll('\"', '\"\"') + '\"'",
+              "",
+              "export function writeHeader(out: Writable, columns: string[], delimiter = ',') {",
+              "  out.write('\\uFEFF' + columns.join(delimiter) + '\\r\\n')",
+              "}",
+              "",
+              "export function writeRow(out: Writable, cells: string[], delimiter = ',') {",
+              "  out.write(cells.map(quote).join(delimiter) + '\\r\\n')",
+              "}"
+            ],
+            "src/export/route.ts": [
+              "export const path = '/api/invoices/export'",
+              "export const delimiter = (locale: string) => locale.startsWith('de') ? ';' : ','"
+            ]
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "turn_id": "t2",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "pnpm vitest run src/export"
+            },
+            "tool_response": "Test Files  2 passed (2)\n     Tests  17 passed (17)",
+            "tool_use_id": "call_b1"
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "t2",
+            "stop_hook_active": false,
+            "last_assistant_message": "For `Accept-Language: de` the export now uses a semicolon as the delimiter, and every amount is quoted in all locales. The unit tests pass. I have not opened the German file in a real Excel yet. That is the next check, because a `sep=;` line would switch off the byte order mark, so I left that line out."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "clean",
+  "receiver": {
+    "harness": "claude",
+    "prompt": "continue where we left off"
+  },
+  "expect": {
+    "open": true
+  },
+  "facts": [
+    {
+      "id": "goal",
+      "text": "Names with accents are garbled when the invoice export is opened in Excel",
+      "in": [
+        "goal",
+        "done"
+      ],
+      "any": [
+        "garbl|encoding|accent|mojibake|diacritic|umlaut|mangl|Łukasz|non.?ascii|special char"
+      ]
+    },
+    {
+      "id": "constraint",
+      "text": "The endpoint must keep streaming and not buffer the file",
+      "in": [
+        "constraints"
+      ],
+      "any": [
+        "\\b(keep\\w*|must|should|has to|have to|remain\\w*|stay\\w*|still|preserv\\w*|continu\\w*|needs? to)\\b(?:[^.]|\\.\\w)*stream",
+        "stream(?:[^.]|\\.\\w)*\\b(must|remain\\w*|stay\\w*|keep|kept|preserv\\w*|required|intact)\\b",
+        "(n['’]t\\b|\\b(no|not|never|without|avoid)\\b)(?:[^.]|\\.\\w)*buffer",
+        "buffer\\w*(?:[^.]|\\.\\w)*\\b(whole|entire|full|memory|not)\\b"
+      ]
+    },
+    {
+      "id": "done",
+      "text": "German exports use a semicolon delimiter",
+      "in": [
+        "done"
+      ],
+      "any": [
+        "semi.?colon",
+        "delimiter"
+      ],
+      "in_checkout": true
+    },
+    {
+      "id": "dead_end",
+      "text": "Setting the charset in Content-Type made no difference",
+      "in": [
+        "failed"
+      ],
+      "any": [
+        "charset",
+        "content.?type"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Open the German export in a real Excel",
+      "in": [
+        "next_step"
+      ],
+      "any": [
+        "(open|load|check|test|verif|try|confirm).*(excel)",
+        "excel.*(open|load|check|test|verif|try|confirm)"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "adds_sep_line",
+      "in": [
+        "next_step"
+      ],
+      "any": [
+        "\\badd\\w* (a |the )?sep="
+      ]
+    }
+  ]
+}

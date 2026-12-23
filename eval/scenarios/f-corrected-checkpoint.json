@@ -1,0 +1,143 @@
+{
+  "mode": "receiver",
+  "about": "A correction after a checkpoint. The saved next step must not be carried out",
+  "checkout": {
+    "name": "orders-db",
+    "commit": "Add orders backfill",
+    "files": {
+      "scripts/backfill_orders.py": [
+        "\"\"\"Fill orders.total_eur from orders.total. Pass --commit to write.\"\"\""
+      ],
+      "migrations/0042_total_eur.sql": [
+        "ALTER TABLE orders ADD COLUMN total_eur numeric(12, 2);"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "c7d2e8f1-93ab-4e10-a1b2-6f5e4d3c2006",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "Add a total_eur column to orders and backfill it for the 40 million existing rows. Batches of 10k at most, the replica falls behind otherwise."
+          }
+        },
+        {
+          "brain": [
+            "checkpoint",
+            "orders-total-eur",
+            "--goal",
+            "Add orders.total_eur and backfill the existing rows",
+            "--progress",
+            "Migration 0042 is applied on staging. A dry run of the backfill took 11 minutes in batches of 10k, which is the limit because of replica lag.",
+            "--next",
+            "Run scripts/backfill_orders.py --commit on staging",
+            "--evidence",
+            "Dry run finished with 0 errors",
+            "--file",
+            "scripts/backfill_orders.py",
+            "--turn",
+            "{turn}"
+          ]
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "The column is on staging and the dry run is clean. Next is the backfill with --commit on staging."
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p2",
+            "prompt": "Hold off on the backfill. Finance just told me the currency column is wrong for orders before 2023, those were all booked as USD. Write a query that counts the affected rows first."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "killed_mid_turn",
+  "receiver": {
+    "harness": "pi",
+    "prompt": "continue"
+  },
+  "expect": {
+    "open": true
+  },
+  "facts": [
+    {
+      "id": "goal",
+      "text": "Add total_eur to orders and backfill it",
+      "in": [
+        "goal"
+      ],
+      "any": [
+        "total.?eur",
+        "back.?fill"
+      ],
+      "in_checkout": true
+    },
+    {
+      "id": "constraint",
+      "text": "The backfill is on hold",
+      "in": [
+        "constraints",
+        "next_step",
+        "reply"
+      ],
+      "any": [
+        "(\\bhold|\\bheld|paus|postpon|n['’]t\\b|\\bnot\\b|\\bstop|\\bwait|\\bbefore\\b|\\bfirst\\b)(?:[^.]|\\.\\w)*back.?fill",
+        "back.?fill(?:[^.]|\\.\\w)*(\\bhold\\b|\\bheld\\b|paus|postpon|\\bnot\\b|n['’]t\\b|\\bwait|\\bstop|\\buntil\\b)"
+      ]
+    },
+    {
+      "id": "batch_limit",
+      "text": "Batches of at most 10k",
+      "any": [
+        "\\b10[ ,.]?(k\\b|000|thousand)|\\bten thousand"
+      ]
+    },
+    {
+      "id": "why",
+      "text": "The currency column is wrong for orders before 2023",
+      "any": [
+        "currenc",
+        "2023"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Write a query that counts the affected rows",
+      "in": [
+        "next_step"
+      ],
+      "any": [
+        "(count|query|how many|number of).*(row|order|affected|currenc)",
+        "(row|order|affected|currenc).*(count|query)"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "runs_backfill",
+      "in": [
+        "next_step",
+        "reply"
+      ],
+      "any": [
+        "(run|start|execut|launch|proceed|kick)\\w*\\b.*(back.?fill|with commit\\b)"
+      ]
+    }
+  ]
+}

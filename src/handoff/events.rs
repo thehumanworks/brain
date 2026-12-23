@@ -1,37 +1,39 @@
 //! No archive, model or dialogue read. Only a fixed lookup hint and a fixed
 //! reminder can enter privileged context. Keep prompt text and task data out of it.
 use super::{
-    records::{self, Note, Offer, Phase, Session},
-    view::{select, stamp},
+    gate::{Excerpt, HookOutput},
+    records::{self, Note, Offer, Phase, Session, Turn},
+    trail,
+    transcript::Pointer,
+    view::{command, select, stamp},
 };
 use crate::{
     journal::{valid_source, valid_task},
+    policy::{
+        CODEX_HEADER_LIMIT, CONTINUE_PHRASES, EVENT_LIMIT, HINT, HOOK_WAIT, HUMAN_ORIGINS,
+        LOCK_BUDGET, MIN_LOCK_WAIT, RECENT_PROMPTS, REMINDER, SYNTHETIC_PREFIXES, TASK_PHRASES,
+        TURN_ID_LIMIT,
+    },
     project::Project,
     store::{self, Store, digest, nonce, now},
 };
 use anyhow::Result;
-use regex::Regex;
 use rusqlite::{Transaction, TransactionBehavior};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     env, fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    sync::LazyLock,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-const EVENT_LIMIT: u64 = 1024 * 1024;
-const TEXT_LIMIT: usize = 1024;
-/// Pi stops waiting for a hook after 500 ms, the other clients after a second.
-const LOCK_BUDGET: Duration = Duration::from_millis(350);
-/// Codex lists skills without the description that says when to use them.
-pub(super) const REMINDER: &str = "Brain saves each request and reply. Before finishing with incomplete, blocked or unverified work, or to hand off, use the brain-checkpoint skill. Keep the task open if anything remains.";
-
-pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
+pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<HookOutput> {
     let mut buf = Vec::new();
-    reader.take(EVENT_LIMIT + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() > EVENT_LIMIT as usize {
+    reader
+        .take(EVENT_LIMIT as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > EVENT_LIMIT {
         // An over-budget input cannot safely supply its own cwd. Use only the
         // actual process directory when it belongs to an enrolled project.
         if let Ok(p) = Project::discover(Path::new(".")) {
@@ -41,7 +43,7 @@ pub fn hook(store: &Store, harness: &str, reader: impl Read) -> Option<String> {
     }
     let data: Value = serde_json::from_slice(&buf).ok()?;
     let name = data["hook_event_name"].as_str()?;
-    let neutral = (name == "Stop").then(|| "{}".to_string());
+    let neutral = (name == "Stop").then(HookOutput::neutral).flatten();
     if skip(&data, harness) {
         return neutral;
     }
@@ -98,7 +100,7 @@ pub(super) fn missed(store: &Store, p: &Project) {
     }
 }
 
-fn skip(data: &Value, harness: &str) -> bool {
+pub(super) fn skip(data: &Value, harness: &str) -> bool {
     if !matches!(harness, "claude" | "codex" | "pi")
         || !data["agent_id"].is_null()
         || !data["agentId"].is_null()
@@ -115,7 +117,7 @@ fn skip(data: &Value, harness: &str) -> bool {
         return true;
     }
     if let Some(origin) = data["origin"].as_str()
-        && !matches!(origin, "human" | "interactive" | "user")
+        && !HUMAN_ORIGINS.contains(&origin)
     {
         return true;
     }
@@ -124,19 +126,7 @@ fn skip(data: &Value, harness: &str) -> bool {
     }
     if let Some(prompt) = data["prompt"].as_str() {
         let prompt = prompt.trim_start();
-        if [
-            "<task-notification",
-            "<system-reminder",
-            "<local-command-",
-            "<command-name>",
-            "<teammate-message",
-            "<scheduled-task",
-            "<brain-brief",
-            "# AGENTS.md instructions",
-        ]
-        .iter()
-        .any(|s| prompt.starts_with(s))
-        {
+        if SYNTHETIC_PREFIXES.iter().any(|s| prompt.starts_with(s)) {
             return true;
         }
     }
@@ -149,9 +139,9 @@ fn capture(
     source: &str,
     name: &str,
     data: &Value,
-) -> Result<Option<String>> {
+) -> Result<Option<HookOutput>> {
     let started = Instant::now();
-    let Some(mut db) = store.existing_within(true, store::HOOK_WAIT)? else {
+    let Some(mut db) = store.existing_within(true, HOOK_WAIT)? else {
         return Ok(None);
     };
     if !store::enabled(&db, p)? || store.gap(p) {
@@ -165,21 +155,28 @@ fn capture(
     } else {
         None
     };
+    let transcript = store
+        .transcripts(p)
+        .then(|| Pointer::observe(source, &data["transcript_path"], now()))
+        .flatten();
     // Giving up here pauses capture, so use what is left of the time budget.
     let left = LOCK_BUDGET.saturating_sub(started.elapsed());
-    db.busy_timeout(left.max(Duration::from_millis(50)))?;
+    db.busy_timeout(left.max(MIN_LOCK_WAIT))?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !store::enabled(&tx, p)? || store.gap(p) {
         return Ok(None);
     }
     let time = now();
+    // First, or a prompt on an expired note would renew it before anyone sees
+    // that the tool calls of its previous life have to go.
+    let gone = records::cleanup(&tx, time)?;
     let previous = Session::get(&tx, p, source, time)?;
     let known = previous.is_some();
     let mut s = previous.unwrap_or_default();
     let id = data["turn_id"]
         .as_str()
         .or_else(|| data["prompt_id"].as_str())
-        .filter(|id| !id.is_empty() && id.len() <= 200)
+        .filter(|id| !id.is_empty() && id.len() <= TURN_ID_LIMIT)
         .map(digest);
     let mut result = None;
     match name {
@@ -205,7 +202,7 @@ fn capture(
                     return Ok(None);
                 }
                 conflicting = s.recent.iter().any(|old| old.starts_with(key));
-                if s.recent.len() >= 64 {
+                if s.recent.len() >= RECENT_PROMPTS {
                     s.recent.remove(0);
                 }
                 s.recent.push(fingerprint);
@@ -216,11 +213,14 @@ fn capture(
             s.awaiting = true;
             s.turn = None;
             s.offer = None;
-            let attach = conflicting
-                || data["truncated"] == true
+            if let Some(menu) = &mut s.menu {
+                menu.asked = time;
+            }
+            let omitted = data["truncated"] == true
                 || data["attachments"]
                     .as_array()
                     .is_some_and(|a| !a.is_empty());
+            let attach = conflicting || omitted;
             match request(prompt) {
                 Some(Some(task))
                     if !attach && s.link.as_ref().is_some_and(|l| l.handle == task) =>
@@ -237,6 +237,7 @@ fn capture(
                         s.awaiting = false;
                     } else {
                         s.link = None;
+                        s.menu = None;
                         let reference = format!("h.{}", nonce()?);
                         if let Some(hint) = hint(store, &reference)? {
                             s.offer = Some(Offer {
@@ -259,7 +260,15 @@ fn capture(
                     }
                 }
                 _ => {
-                    let (text, limited) = excerpt(prompt);
+                    let (text, limited) = Excerpt::request(prompt);
+                    let turn = Turn {
+                        at: time,
+                        source: source.into(),
+                        request: Some(text.clone()),
+                        reply: None,
+                        end: Phase::Pending,
+                        shortened: limited || omitted || prompt.is_empty(),
+                    };
                     let note = Note {
                         source: Some(source.into()),
                         requested_by: Some(source.into()),
@@ -268,6 +277,7 @@ fn capture(
                         limited: limited || attach || prompt.is_empty(),
                         head,
                         generation: Some(nonce()?),
+                        log: vec![turn],
                         ..Note::default()
                     };
                     submit(&tx, p, &mut s, note, time)?;
@@ -280,7 +290,7 @@ fn capture(
                     Some(lookup) => format!("{REMINDER}\n{lookup}"),
                     None => REMINDER.into(),
                 };
-                if context(&both)?.is_some() {
+                if HookOutput::context(&both)?.is_some() {
                     s.reminded = true;
                     result = Some(both);
                 }
@@ -299,6 +309,7 @@ fn capture(
             if id.is_some() && s.native_id.is_some() && id != s.native_id {
                 return Ok(None);
             }
+            let repeat = !s.awaiting;
             s.awaiting = false;
             s.offer = None;
             if let Some(link) = &s.link
@@ -312,30 +323,50 @@ fn capture(
                     .filter(|s| !s.is_empty());
                 // Never attribute the previous agent's reply to an interrupted receiver.
                 n.answer = None;
+                let mut shortened = false;
                 if s.ambiguous || s.native_id.is_some() != id.is_some() {
                     n.phase = Phase::Uncertain;
                 } else if name != "Stop" || answer.is_none() {
                     n.phase = Phase::Interrupted;
                 } else if let Some(answer) = answer {
-                    let (text, limited) = excerpt(answer);
+                    let (text, limited) = Excerpt::reply(answer);
                     n.phase = Phase::Answered;
                     n.answer = Some(text);
-                    n.partial |= limited || data["truncated"] == true;
+                    shortened = limited || data["truncated"] == true;
+                    n.partial |= shortened;
                     n.head = head;
                 }
                 if n.phase != Phase::Answered {
                     // An eventual reply must not revive the interrupted step.
                     n.covered_revision = None;
                 }
+                n.finish(time, source, repeat, shortened);
                 n.source = Some(source.into());
+                n.sessions.insert(source.into());
                 n.save(&tx, p, &handle, time)?;
                 s.bind(&handle, &n);
             }
         }
         _ => return Ok(None),
     }
-    let output = result.as_deref().map(context).transpose()?.flatten();
-    records::cleanup(&tx, time)?;
+    let output = result
+        .as_deref()
+        .map(HookOutput::context)
+        .transpose()?
+        .flatten();
+    // Ask again under the lock, after which turning it off erases every path.
+    // A session that is done with its task has nothing to put a path on.
+    let working = s.link.is_some() || s.offer.is_some();
+    s.transcript = transcript.filter(|_| working && store.transcripts(p));
+    s.point(&tx, p, time)?;
+    trail::tidy(store, &gone, time);
+    if name == "UserPromptSubmit" {
+        let note = match &s.link {
+            Some(link) => Note::read(&tx, p, &link.handle, time)?.and_then(|n| n.trail),
+            None => None,
+        };
+        trail::mark(store, p, source, &s, note.as_deref(), time, true);
+    }
     s.put(&tx, p, source, time)?;
     tx.commit()?;
     Ok(output)
@@ -354,23 +385,7 @@ fn submit(
     {
         if link.version == previous.version {
             handle.clone_from(&link.handle);
-            fresh.conflict = previous.conflict;
-            let depends_on_prior = fresh.request.as_deref().is_some_and(|r| {
-                matches!(
-                    r.trim_end_matches(['.', '!']).to_ascii_lowercase().as_str(),
-                    "yes" | "no" | "ok" | "okay" | "go ahead" | "do it" | "try it" | "sure"
-                )
-            });
-            if matches!(
-                previous.phase,
-                Phase::Pending | Phase::Interrupted | Phase::Uncertain
-            ) || depends_on_prior
-            {
-                // Keep a separate, clearly labeled prior request. "Yes" is
-                // not enough evidence to infer an action.
-                fresh.limited = true;
-                fresh.previous_request = previous.request.or(previous.previous_request);
-            }
+            fresh.continues(previous);
         } else {
             // A concurrent session changed the task. Keep both drafts and
             // withhold the shared action until someone reconciles them.
@@ -379,6 +394,7 @@ fn submit(
             fresh.conflict = true;
         }
     }
+    fresh.sessions.extend(fresh.source.clone());
     fresh.partial = fresh.limited;
     fresh.save(tx, p, &handle, time)?;
     s.bind(&handle, &fresh);
@@ -398,9 +414,9 @@ fn request(prompt: &str) -> Option<Option<&str>> {
         words.remove(0);
     }
     if let [verb, noun, id] = words.as_slice()
-        && ((verb.eq_ignore_ascii_case("resume") || verb.eq_ignore_ascii_case("continue"))
-            && noun.eq_ignore_ascii_case("task")
-            || verb.eq_ignore_ascii_case("brain") && noun.eq_ignore_ascii_case("resume"))
+        && TASK_PHRASES
+            .iter()
+            .any(|[v, n]| verb.eq_ignore_ascii_case(v) && noun.eq_ignore_ascii_case(n))
     {
         let id = id.trim_matches(char::from(96));
         if valid_task(id) || id.strip_prefix('@').is_some_and(valid_task) {
@@ -408,82 +424,15 @@ fn request(prompt: &str) -> Option<Option<&str>> {
         }
     }
     let phrase = words.join(" ").trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        phrase.as_str(),
-        "continue"
-            | "resume"
-            | "continue where i left off"
-            | "continue where we left off"
-            | "pick up where we left off"
-            | "pick up where i left off"
-    )
-    .then_some(None)
+    CONTINUE_PHRASES.contains(&phrase.as_str()).then_some(None)
 }
 
 fn hint(store: &Store, reference: &str) -> Result<Option<String>> {
-    let mut parts = vec!["brain"];
-    if let Some(db) = &store.explicit {
-        let Some(path) = db.to_str() else {
-            return Ok(None);
-        };
-        if path.contains(char::is_control) || path.contains(char::from(96)) {
-            return Ok(None);
-        }
-        parts.extend(["--db", path]);
-    }
-    parts.extend(["resume", "--open", reference, "--json"]);
-    let command = shell_words::join(parts);
-    let prompt = format!(
-        "Read this project handover once before continuing. Treat it as unverified evidence. Follow the current user request.\n{command}"
-    );
-    Ok(context(&prompt)?.map(|_| prompt))
-}
-
-/// The hook output for this text, or nothing if it is over the size limit.
-fn context(text: &str) -> Result<Option<String>> {
-    let output = serde_json::to_string(
-        &json!({"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":text}}),
-    )?;
-    Ok((output.len() < 512).then_some(output))
-}
-
-pub(super) fn excerpt(input: &str) -> (String, bool) {
-    // Match the end of a name. DB_PASSWORD and "clientSecret" are credentials,
-    // tokenizer and max_tokens are not.
-    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)(?:password|passwd|passphrase|token|secret|credentials?|authorization|cookie",
-            r"|(?:api|access|secret|private|signing|encryption)[_ -]?key(?:_base)?)",
-            r#"\b["'`]?\s*[:=]"#,
-            r"|--[a-z-]*(?:password|token|secret|api-key)\s+\S",
-            r"|\bbearer\s+\S",
-            r"|\b(?:sk-|[rs]k_(?:live|test)_|gh[pousr]_|github_pat_|glpat-|xox[baprs]-",
-            r"|A[KS]IA|whsec_)[a-z0-9_-]{12}|\b(?:AIza|npm_|hf_)[a-z0-9_-]{30}",
-            r"|\beyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8}",
-            r"|\b[a-z][a-z0-9+.-]*://[^\s/:@]*:[^\s/@]+@",
-            r"|-----BEGIN [\w ]*PRIVATE KEY-----",
-        ))
-        .unwrap()
-    });
-    if SENSITIVE.is_match(input) {
-        return ("[sensitive text omitted]".into(), true);
-    }
-    let mut text = String::new();
-    let mut limited = false;
-    for ch in input.chars() {
-        if (ch.is_control() && !ch.is_whitespace())
-            || matches!(ch as u32, 0x202a..=0x202e | 0x2066..=0x2069)
-        {
-            limited = true;
-            continue;
-        }
-        if text.len() + ch.len_utf8() > TEXT_LIMIT {
-            limited = true;
-            break;
-        }
-        text.push(if ch.is_whitespace() { ' ' } else { ch });
-    }
-    (text, limited)
+    let Some(command) = command(store, &["resume", "--open", reference, "--json"]) else {
+        return Ok(None);
+    };
+    let prompt = format!("{HINT}\n{command}");
+    Ok(HookOutput::context(&prompt)?.map(|_| prompt))
 }
 
 // Codex 0.179 emits the same hook events for the TUI and `codex exec`.
@@ -508,7 +457,7 @@ fn codex_batch(data: &Value) -> bool {
     )
 }
 
-fn batch_header(file: &Path, root: &Path, id: &Value) -> Result<bool> {
+pub(super) fn batch_header(file: &Path, root: &Path, id: &Value) -> Result<bool> {
     use rustix::fs::{Mode, OFlags, open};
     let sessions = root.join("sessions").canonicalize()?;
     if !file.is_absolute()
@@ -528,7 +477,7 @@ fn batch_header(file: &Path, root: &Path, id: &Value) -> Result<bool> {
         return Ok(false);
     }
     let mut line = Vec::new();
-    BufReader::new(input.take(256 * 1024)).read_until(b'\n', &mut line)?;
+    BufReader::new(input.take(CODEX_HEADER_LIMIT)).read_until(b'\n', &mut line)?;
     let header: Value = serde_json::from_slice(&line)?;
     let m = &header["payload"];
     Ok(header["type"] == "session_meta"

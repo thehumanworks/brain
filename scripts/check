@@ -12,6 +12,7 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 node --test tests/pi-hook.mjs
+node --test eval/selftest.mjs
 if [ "$formal" = yes ]; then
     scripts/formal
 fi

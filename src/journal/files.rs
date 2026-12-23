@@ -1,8 +1,11 @@
 //! Bounded checkout-relative file observations. Never store file contents.
 use super::printable;
-use crate::project::Project;
+use crate::{
+    policy::{FILE_LIMIT, FILE_NAME_LIMIT, Fingerprint, MAX_FILES, bytes, count},
+    project::Project,
+};
 use anyhow::{Context, Result, ensure};
-use blake2::{Blake2b, Digest, digest::consts::U16};
+use blake2::Digest;
 use rustix::{
     fs::{AtFlags, Mode, OFlags, open, openat, statat},
     io::Errno,
@@ -13,9 +16,6 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
 };
-
-pub(super) const MAX_FILES: usize = 8;
-const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 
 pub(super) fn capture(
     project: &Project,
@@ -35,7 +35,8 @@ pub(super) fn capture(
             hashes.insert(name.to_owned(), Value::Null);
             ensure!(
                 hashes.len() <= MAX_FILES,
-                "track at most eight files per checkpoint"
+                "track at most {} files per checkpoint",
+                count(MAX_FILES)
             );
         }
     } else {
@@ -50,11 +51,27 @@ pub(super) fn capture(
     Ok(hashes)
 }
 
+/// The first edited files that can be tracked. Nobody vouched for them, so a
+/// failure only counts.
+pub(super) fn evidence(top: &Path, edited: &[String]) -> (Map<String, Value>, usize) {
+    let mut hashes = Map::new();
+    for name in edited {
+        if hashes.len() == MAX_FILES {
+            break;
+        }
+        if let Ok(hash) = fingerprint(top, name) {
+            hashes.insert(name.clone(), hash);
+        }
+    }
+    let more = edited.len() - hashes.len();
+    (hashes, more)
+}
+
 /// A missing path is a valid baseline, distinct from an unreadable one. Validate
 /// every component before walking, even if an earlier component is missing.
 pub(super) fn fingerprint(top: &Path, name: &str) -> Result<Value> {
     ensure!(
-        printable(name, 240)
+        printable(name, FILE_NAME_LIMIT)
             && name
                 .split('/')
                 .all(|c| !matches!(c, "" | "." | "..") && !c.eq_ignore_ascii_case(".git")),
@@ -81,12 +98,13 @@ pub(super) fn fingerprint(top: &Path, name: &str) -> Result<Value> {
     };
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected a regular file");
-    ensure!(meta.len() <= FILE_LIMIT, "file exceeds 4 MiB");
+    let too_large = || format!("file exceeds {}", bytes(FILE_LIMIT));
+    ensure!(meta.len() <= FILE_LIMIT, too_large());
 
     // Equivalent to Python hashlib.blake2b(data, digest_size=16). The digest
     // length is a parameter to BLAKE2, so truncating a 64-byte hash would differ.
-    let mut hash = Blake2b::<U16>::new();
-    let bytes = io::copy(&mut file.take(FILE_LIMIT + 1), &mut hash)?;
-    ensure!(bytes <= FILE_LIMIT, "file exceeds 4 MiB");
+    let mut hash = Fingerprint::new();
+    let size = io::copy(&mut file.take(FILE_LIMIT + 1), &mut hash)?;
+    ensure!(size <= FILE_LIMIT, too_large());
     Ok(Value::String(format!("{:x}", hash.finalize())))
 }

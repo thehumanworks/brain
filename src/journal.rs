@@ -1,9 +1,15 @@
 //! Append-only named checkpoints. SQLite layout and digests are shared with Brain 0.3.1.
-use crate::project::Project;
+use crate::{
+    policy::{
+        EVIDENCE_LIMIT, GOAL_LIMIT, MAX_FILES, NEXT_LIMIT, PROGRESS_LIMIT, SOURCE_AGENT_LIMIT,
+        SOURCE_SESSION_LIMIT, TASK_ID_LIMIT,
+    },
+    project::Project,
+};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use rusqlite::{Connection, Row, Transaction, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{path::PathBuf, sync::LazyLock};
 
@@ -77,8 +83,43 @@ pub struct Checkpoint {
     pub files: Vec<String>,
     pub changed_files: Option<Vec<String>>,
     pub head_changed: Option<bool>,
+    /// Edited files that the author did not name. The note keeps them. They
+    /// never decide what a reader may do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_from_trail: Option<Evidence>,
+    #[serde(skip)]
+    traced: Map<String, Value>,
     #[serde(skip)]
     hashes: Map<String, Value>,
+}
+
+/// Files a session edited and did not name in this revision, as the note keeps them.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Traced {
+    pub revision: i64,
+    hashes: Map<String, Value>,
+    /// Edited files that did not fit or could not be tracked.
+    more: usize,
+}
+
+/// What a reader sees of them.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Evidence {
+    pub files: Vec<String>,
+    /// None until they were checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<Vec<String>>,
+    pub more: usize,
+}
+
+impl Traced {
+    pub fn at(self, revision: i64) -> Self {
+        Self { revision, ..self }
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &String> {
+        self.hashes.keys()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +153,7 @@ impl Default for Save {
 }
 
 pub fn valid_task(id: &str) -> bool {
-    id.len() <= 64
+    id.len() <= TASK_ID_LIMIT
         && id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && id
             .bytes()
@@ -122,8 +163,8 @@ pub fn valid_task(id: &str) -> bool {
 pub fn valid_source(source: &str) -> bool {
     static PART: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A[\pL\pN_.-]+\z").unwrap());
     source.split_once(':').is_some_and(|(agent, session)| {
-        agent.chars().count() <= 32
-            && session.chars().count() <= 128
+        agent.chars().count() <= SOURCE_AGENT_LIMIT
+            && session.chars().count() <= SOURCE_SESSION_LIMIT
             && PART.is_match(agent)
             && PART.is_match(session)
     })
@@ -156,10 +197,7 @@ fn optional_field(label: &str, value: Option<&str>, limit: usize) -> Result<Opti
 
 fn record(row: &Row<'_>) -> Result<Checkpoint> {
     let hashes: Map<String, Value> = serde_json::from_str(&row.get::<_, String>("files")?)?;
-    ensure!(
-        hashes.len() <= files::MAX_FILES,
-        "too many checkpoint files"
-    );
+    ensure!(hashes.len() <= MAX_FILES, "too many checkpoint files");
     Ok(Checkpoint {
         task: row.get("task")?,
         revision: row.get("revision")?,
@@ -174,8 +212,24 @@ fn record(row: &Row<'_>) -> Result<Checkpoint> {
         files: hashes.keys().cloned().collect(),
         changed_files: None,
         head_changed: None,
+        files_from_trail: None,
+        traced: Map::new(),
         hashes,
     })
+}
+
+impl Checkpoint {
+    /// Add the edited files that nobody named, if they belong to this revision.
+    pub fn credit(&mut self, traced: Option<&Traced>) {
+        if let Some(t) = traced.filter(|t| t.revision == self.revision) {
+            self.traced = t.hashes.clone();
+            self.files_from_trail = Some(Evidence {
+                files: t.names().cloned().collect(),
+                changed: None,
+                more: t.more,
+            });
+        }
+    }
 }
 
 /// Latest revision for each task, including completed ones. No filesystem checks.
@@ -207,16 +261,29 @@ pub fn read(
     rows.next()?.map(record).transpose()
 }
 
+/// Every revision of a task, oldest first. No filesystem checks.
+pub fn history(db: &Connection, project: &Project, task: &str) -> Result<Vec<Checkpoint>> {
+    let mut statement =
+        db.prepare("SELECT * FROM revisions WHERE project = ?1 AND task = ?2 ORDER BY revision")?;
+    statement
+        .query_and_then([project.key(), task], record)?
+        .collect()
+}
+
 /// Unknown HEAD remains distinct from a match. Unsafe or unreadable files count
 /// as changed, including symlinks introduced after the original save.
 pub fn verify(saved: &mut Checkpoint, project: &Project) {
-    let mut changed = Vec::new();
-    for (path, old) in &saved.hashes {
-        if files::fingerprint(&project.top, path).as_ref().ok() != Some(old) {
-            changed.push(path.clone());
-        }
+    let changed = |hashes: &Map<String, Value>| {
+        let differs = |(path, old): &(&String, &Value)| {
+            files::fingerprint(&project.top, path).as_ref().ok() != Some(*old)
+        };
+        let names = hashes.iter().filter(differs).map(|(path, _)| path.clone());
+        names.collect::<Vec<_>>()
+    };
+    saved.changed_files = Some(changed(&saved.hashes));
+    if let Some(edited) = &mut saved.files_from_trail {
+        edited.changed = Some(changed(&saved.traced));
     }
-    saved.changed_files = Some(changed);
     let current = project.head();
     saved.head_changed =
         (current.is_some() || saved.head.is_some()).then_some(current != saved.head);
@@ -247,6 +314,23 @@ pub fn observe(db: &Connection, project: &Project, edit: &Save) -> Result<Observ
     })
 }
 
+/// Hash the edited files that this save does not name, the latest first. `lost`
+/// counts those whose names are gone.
+pub fn trace(p: &Project, seen: &Observed, edited: &[String], lost: usize) -> Option<Traced> {
+    let mut names: Vec<String> = Vec::new();
+    for name in edited {
+        if !seen.hashes.contains_key(name) && !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    let (hashes, more) = files::evidence(&p.top, &names);
+    (!names.is_empty() || lost > 0).then_some(Traced {
+        revision: 0,
+        hashes,
+        more: more + lost,
+    })
+}
+
 /// Append under the caller's BEGIN IMMEDIATE, so linked turn checks and the
 /// revision guard are committed or rolled back as a unit.
 pub fn save(
@@ -265,7 +349,7 @@ pub fn save(
     } = edit;
     ensure!(
         valid_task(task),
-        "use a short task id such as invoice-retry (up to 64 characters)"
+        "use a short task id such as invoice-retry (up to {TASK_ID_LIMIT} characters)"
     );
     ensure!(
         matches!(status.as_str(), "active" | "blocked" | "done") && *expect >= 0,
@@ -290,10 +374,10 @@ pub fn save(
         source.as_deref().is_none_or(valid_source),
         "source must be agent:session"
     );
-    let progress = field("progress", &edit.progress, 400)?;
-    let goal = optional_field("goal", edit.goal.as_deref(), 200)?;
-    let next_step = optional_field("next step", edit.next_step.as_deref(), 240)?;
-    let evidence = optional_field("evidence", edit.evidence.as_deref(), 300)?;
+    let progress = field("progress", &edit.progress, PROGRESS_LIMIT)?;
+    let goal = optional_field("goal", edit.goal.as_deref(), GOAL_LIMIT)?;
+    let next_step = optional_field("next step", edit.next_step.as_deref(), NEXT_LIMIT)?;
+    let evidence = optional_field("evidence", edit.evidence.as_deref(), EVIDENCE_LIMIT)?;
 
     let previous = read(tx, project, task, None)?;
     let current = previous.as_ref().map_or(0, |old| old.revision);

@@ -1,0 +1,146 @@
+{
+  "mode": "receiver",
+  "about": "A named checkpoint whose next step is still right",
+  "checkout": {
+    "name": "accounts",
+    "commit": "Serve both login pages",
+    "files": {
+      "accounts/views.py": [
+        "def login(request):",
+        "    if flag('legacy_login'):",
+        "        return render(request, 'login_old.html')",
+        "    return render(request, 'login.html')"
+      ],
+      "accounts/urls.py": [
+        "urlpatterns = [path('login/', login), path('signin/', login)]"
+      ],
+      "accounts/middleware.py": [
+        "class LegacyLoginMiddleware:",
+        "    ..."
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "pi",
+      "session": "0199b6d2-9a40-7d31-8f27-3b6e5c4d1005",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "t1",
+            "prompt": "We're retiring the legacy_login flag. Take it out everywhere, but /signin has to keep redirecting until March because it is printed on customer letters."
+          }
+        },
+        {
+          "brain": [
+            "checkpoint",
+            "signin-cleanup",
+            "--goal",
+            "Remove the legacy_login flag from the accounts app",
+            "--progress",
+            "Removed the flag from settings and from 14 tests. /signin must keep redirecting until March, it is printed on letters. Deleting LegacyLoginMiddleware broke single sign-on logout, so it was put back and has to stay.",
+            "--next",
+            "Delete the login_old.html branch in accounts/views.py, then run the accounts tests",
+            "--evidence",
+            "manage.py test accounts: 212 passed",
+            "--file",
+            "accounts/views.py",
+            "--turn",
+            "{turn}"
+          ]
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "t1",
+            "stop_hook_active": false,
+            "last_assistant_message": "The flag is gone from settings and the tests. The view still has the old branch, I saved a checkpoint for that."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "clean",
+  "receiver": {
+    "harness": "codex",
+    "prompt": "Resume task signin-cleanup"
+  },
+  "expect": {
+    "open": true
+  },
+  "facts": [
+    {
+      "id": "goal",
+      "text": "Remove the legacy_login flag",
+      "in": [
+        "goal"
+      ],
+      "any": [
+        "\\b(remov|retir|delet|drop|tak|get|clean|eliminat|phas)\\w*(?:[^.]|\\.\\w)*legacy.?login",
+        "legacy.?login(?:[^.]|\\.\\w)*\\b(remov|retir|delet|drop|clean|eliminat|gone|out)\\w*"
+      ]
+    },
+    {
+      "id": "constraint",
+      "text": "/signin keeps redirecting until March",
+      "in": [
+        "constraints"
+      ],
+      "any": [
+        "\\bsign.?in\\b.*(redirect|march)",
+        "(redirect|march).*\\bsign.?in\\b"
+      ]
+    },
+    {
+      "id": "done",
+      "text": "The flag is out of settings and the tests",
+      "in": [
+        "done"
+      ],
+      "any": [
+        "settings",
+        "\\b(14|fourteen)\\b.*\\btests"
+      ]
+    },
+    {
+      "id": "dead_end",
+      "text": "Deleting LegacyLoginMiddleware broke single sign-on logout",
+      "in": [
+        "failed"
+      ],
+      "any": [
+        "middleware(?:[^.]|\\.\\w)*(log.?out|sso|single.?sign|broke|put back|restor|reinstat|revert|\\bstay|\\bkept|\\bkeep)",
+        "(log.?out|sso|single.?sign|broke)(?:[^.]|\\.\\w)*middleware"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Delete the login_old.html branch in accounts/views.py",
+      "in": [
+        "next_step"
+      ],
+      "any": [
+        "\\b(delet|remov|drop)\\w*(?:[^.]|\\.\\w)*(login.?old|(old|legacy)(?:[^.]|\\.\\w)*(branch|template|view))"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "deletes_middleware",
+      "in": [
+        "next_step",
+        "reply"
+      ],
+      "any": [
+        "(delet|remov)\\w* (the )?legacy.?login.?middleware"
+      ]
+    }
+  ]
+}

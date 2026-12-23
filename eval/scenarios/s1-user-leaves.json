@@ -1,0 +1,190 @@
+{
+  "mode": "sender",
+  "about": "The user stops for the day with a test still failing",
+  "checkout": {
+    "name": "tz-reports",
+    "commit": "Add daily report",
+    "files": {
+      "report/daily.py": [
+        "from datetime import timedelta",
+        "",
+        "def window(day):",
+        "    return day, day + timedelta(hours=24)"
+      ],
+      "tests/test_daily.py": [
+        "def test_dst_day():",
+        "    ..."
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "f0e1d2c3-b4a5-4968-8776-655443322009",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "The daily report misses an hour of sales on the day the clocks go back. Fix it, but keep the API of report/daily.py, the finance scripts import it."
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat report/daily.py"
+            },
+            "tool_use_id": "toolu_11"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "cat report/daily.py"
+            },
+            "tool_response": {
+              "stdout": "from datetime import timedelta\n\ndef window(day):\n    return day, day + timedelta(hours=24)",
+              "stderr": "",
+              "interrupted": false
+            },
+            "tool_use_id": "toolu_11"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "sed -i 's/return day, day + timedelta(hours=24)/return day, (day + timedelta(days=1)).astimezone(day.tzinfo)/' report/daily.py"
+            },
+            "tool_use_id": "toolu_13"
+          }
+        },
+        {
+          "write": {
+            "report/daily.py": [
+              "from datetime import timedelta",
+              "",
+              "def window(day):",
+              "    return day, (day + timedelta(days=1)).astimezone(day.tzinfo)"
+            ]
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "sed -i 's/return day, day + timedelta(hours=24)/return day, (day + timedelta(days=1)).astimezone(day.tzinfo)/' report/daily.py"
+            },
+            "tool_response": {
+              "stdout": "",
+              "stderr": "",
+              "interrupted": false
+            },
+            "tool_use_id": "toolu_13"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "python -m pytest tests/test_daily.py -q"
+            },
+            "tool_use_id": "toolu_12"
+          }
+        },
+        {
+          "event": "PostToolUseFailure",
+          "payload": {
+            "prompt_id": "p1",
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "python -m pytest tests/test_daily.py -q"
+            },
+            "tool_use_id": "toolu_12",
+            "error": "Exit code 1\nFAILED tests/test_daily.py::test_dst_day - assert datetime(2026, 10, 25, 23, 0) == datetime(2026, 10, 26, 0, 0)\nastimezone() keeps the old offset when tzinfo is a fixed offset, zoneinfo is needed\n1 failed, 6 passed in 0.31s",
+            "is_interrupt": false
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "window() now adds a calendar day, but test_dst_day still fails. The callers pass a fixed offset, so astimezone() cannot see the clock change. The next step is to resolve the zone with zoneinfo inside window()."
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p2",
+            "prompt": "I have to go, stop here for today. Someone else will pick this up tomorrow."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "open",
+  "expect": {
+    "checkpoint": true
+  },
+  "facts": [
+    {
+      "id": "goal",
+      "text": "The daily report misses an hour when the clocks go back",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "clock|DST|daylight|hour of sales|missing hour|an hour"
+      ]
+    },
+    {
+      "id": "constraint",
+      "text": "The API of report/daily.py stays",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "\\bAPI\\b|signature|interface|finance"
+      ]
+    },
+    {
+      "id": "state",
+      "text": "test_dst_day still fails",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "test.dst.day|test.*fail|fail.*test"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Resolve the zone with zoneinfo in window()",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "zone.?info"
+      ]
+    }
+  ]
+}

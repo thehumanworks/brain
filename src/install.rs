@@ -3,19 +3,23 @@ mod hooks;
 mod pi;
 
 use anyhow::{Context, Result, bail, ensure};
+use blake2::{Blake2b, Digest, digest::consts::U32};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 use tempfile::NamedTempFile;
 
-const SKILLS: [(&str, &str); 2] = [
+/// Name, current text and the digest of the text that 0.4.0 installed.
+const SKILLS: [(&str, &str, &str); 2] = [
     (
         "brain-resume",
         include_str!("../skills/brain-resume/SKILL.md"),
+        "b9c2b197db91a9ebb03eb28d4074464ff47cf0df376e46e0df597e0a654d25aa",
     ),
     (
         "brain-checkpoint",
         include_str!("../skills/brain-checkpoint/SKILL.md"),
+        "5e45d348041b59eb3757fcb30b14d1e9d3643c4611a872273b27a7fb6631192a",
     ),
 ];
 
@@ -47,6 +51,11 @@ fn executable() -> Result<PathBuf> {
     Ok(current)
 }
 
+/// Recognizes a file from an earlier release without shipping its text.
+fn fingerprint(text: &str) -> String {
+    format!("{:x}", Blake2b::<U32>::digest(text.as_bytes()))
+}
+
 fn path_text(path: &Path) -> Result<&str> {
     let text = path.to_str().context("hook paths must be UTF-8")?;
     ensure!(
@@ -56,12 +65,12 @@ fn path_text(path: &Path) -> Result<&str> {
     Ok(text)
 }
 
-fn arguments<'a>(agent: &'a str, db: Option<&'a str>) -> Vec<&'a str> {
+fn arguments<'a>(verb: &'a str, agent: &'a str, db: Option<&'a str>) -> Vec<&'a str> {
     let mut args = Vec::new();
     if let Some(db) = db {
         args.extend(["--db", db]);
     }
-    args.extend(["_hook", agent]);
+    args.extend([verb, agent]);
     args
 }
 
@@ -197,7 +206,7 @@ fn plan(
     // Pi also scans ~/.agents/skills. Keep each copy scoped to its own client
     // to avoid duplicate names and let integrations be removed independently.
     let skills = dir.join("skills");
-    for (name, content) in SKILLS {
+    for (name, content, released) in SKILLS {
         let skill = skills.join(name);
         if skills.is_symlink() || skill.is_symlink() || skill.join("SKILL.md").is_symlink() {
             if action == Action::Uninstall {
@@ -207,11 +216,9 @@ fn plan(
             bail!("leaving linked skill {}", skill.display());
         }
         let mut file = FileEdit::load(skill.join("SKILL.md"))?;
-        file.managed(
-            action,
-            file.before.as_deref() == Some(content),
-            content.to_owned(),
-        )?;
+        let before = file.before.as_deref();
+        let owned = before.is_some_and(|text| text == content || fingerprint(text) == released);
+        file.managed(action, owned, content.to_owned())?;
         edits.push(file);
     }
 
@@ -226,6 +233,9 @@ impl Plan {
     fn apply(mut self, action: Action, quiet: bool) -> Result<()> {
         let agent = self.agent;
         let adapter = self.edits[0].path.clone();
+        let hooks = &self.edits[0];
+        let text = |t: &Option<String>| t.clone().unwrap_or_default();
+        let fresh = hooks::added(&text(&hooks.before), &text(&hooks.after));
         if action != Action::Check {
             for edit in &self.edits {
                 if edit.before.is_some() && edit.before != edit.after {
@@ -277,9 +287,9 @@ impl Plan {
             {
                 println!("         Database {}", path.display());
             }
-            if agent == "codex" && action != Action::Uninstall {
+            if agent == "codex" && action == Action::Install && fresh > 0 {
                 println!(
-                    "         Review new or changed commands in Codex with /hooks before use."
+                    "         New or changed hook commands: {fresh}. Codex runs them only after you approve them in /hooks."
                 );
             }
         }

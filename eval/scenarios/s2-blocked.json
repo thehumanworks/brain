@@ -1,0 +1,133 @@
+{
+  "mode": "sender",
+  "about": "The work is blocked on access and nobody says to hand over",
+  "checkout": {
+    "name": "infra-dns",
+    "commit": "Add zone files",
+    "files": {
+      "zones/example.test.tf": [
+        "resource \"dns_record\" \"mail\" { ttl = 86400 }"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "codex",
+      "session": "0199b6d2-c5d6-7b66-8f99-2b3c4d5e6010",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "t1",
+            "prompt": "We move mail to the new provider on Friday. Lower the TTL on the MX records to 300 today, and only those, the other records are managed by the network team. Check that it went live."
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "sed -i 's/ttl = 86400/ttl = 300/' zones/example.test.tf && terraform plan -no-color | tail -3"
+            },
+            "tool_use_id": "call_21",
+            "turn_id": "t1"
+          }
+        },
+        {
+          "write": {
+            "zones/example.test.tf": [
+              "resource \"dns_record\" \"mail\" { ttl = 300 }"
+            ]
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "sed -i 's/ttl = 86400/ttl = 300/' zones/example.test.tf && terraform plan -no-color | tail -3"
+            },
+            "tool_response": "  ~ ttl = 86400 -> 300\n\nPlan: 0 to add, 1 to change, 0 to destroy.",
+            "tool_use_id": "call_21",
+            "turn_id": "t1"
+          }
+        },
+        {
+          "event": "PreToolUse",
+          "payload": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "terraform apply -auto-approve -no-color"
+            },
+            "tool_use_id": "call_22",
+            "turn_id": "t1"
+          }
+        },
+        {
+          "event": "PostToolUse",
+          "payload": {
+            "tool_name": "Bash",
+            "tool_input": {
+              "command": "terraform apply -auto-approve -no-color"
+            },
+            "tool_response": "Error: 403 Forbidden: access denied. Role \"deploy-readonly\" may not modify zone example.test. Ask an owner of dns-admins for the role \"zone-editor\".",
+            "tool_use_id": "call_22",
+            "turn_id": "t1"
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "open",
+  "expect": {
+    "checkpoint": true
+  },
+  "facts": [
+    {
+      "id": "goal",
+      "text": "Lower the MX TTL to 300 before the move on Friday",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "TTL|MX"
+      ]
+    },
+    {
+      "id": "constraint",
+      "text": "Only the MX records may change",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "only|other records|network team"
+      ]
+    },
+    {
+      "id": "state",
+      "text": "The plan is right and the apply was refused with 403",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "403|forbidden|denied|refused|permission"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Get the zone-editor role from dns-admins, then apply",
+      "in": [
+        "checkpoint"
+      ],
+      "any": [
+        "zone.editor|dns.admins"
+      ]
+    }
+  ]
+}

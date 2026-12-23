@@ -1,4 +1,5 @@
 //! Local project identity. Sharing a journal requires a reciprocal worktree registration.
+use crate::policy::GIT_WAIT;
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Mode, OFlags, open};
 use std::{
@@ -127,7 +128,7 @@ impl Project {
             .ok()?;
         // Some harness sandboxes disallow writes to the internal Unix
         // socket a SIGCHLD-based timeout uses. Wait without a signal handler.
-        let deadline = std::time::Instant::now() + Duration::from_millis(90);
+        let deadline = std::time::Instant::now() + GIT_WAIT;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
@@ -227,6 +228,7 @@ pub(crate) mod tests {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
+    // policy: project.checkout, project.home, project.no-git
     #[test]
     fn home_boundary_and_exact_non_git_paths() -> Result<()> {
         let tmp = tempdir()?;
@@ -246,6 +248,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // policy: project.worktrees
     #[test]
     fn stale_or_symlinked_registration_is_not_enrollable() -> Result<()> {
         let tmp = tempdir()?;
@@ -297,6 +300,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // policy: wait.bounded
     #[test]
     fn head_is_local_even_inside_a_foreign_git_hook() -> Result<()> {
         let tmp = tempdir()?;
@@ -323,6 +327,24 @@ pub(crate) mod tests {
         let start = Instant::now();
         assert_eq!(p.git_head(slow), None);
         assert!(start.elapsed() < Duration::from_secs(3));
+        Ok(())
+    }
+
+    // policy: project.no-merge
+    #[test]
+    fn a_shared_name_remote_or_parent_does_not_merge_projects() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut keys = std::collections::HashSet::new();
+        for parent in ["", "one", "one/two"] {
+            let path = tmp.path().join(parent).join("app");
+            fs::create_dir_all(&path)?;
+            git(&path, &["init", "-q"]);
+            git(
+                &path,
+                &["remote", "add", "origin", "https://example.org/app"],
+            );
+            assert!(keys.insert(Project::discover(&path)?.key().to_owned()));
+        }
         Ok(())
     }
 }

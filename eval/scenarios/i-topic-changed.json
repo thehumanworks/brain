@@ -1,0 +1,140 @@
+{
+  "mode": "receiver",
+  "about": "Two open tasks. One session began with a quick question and then changed the topic",
+  "checkout": {
+    "name": "shop-reports",
+    "commit": "Export totals nightly",
+    "files": {
+      "export/totals.py": [
+        "def total(rows):",
+        "    return sum(row.amount for row in rows)"
+      ],
+      "web/search.ts": [
+        "export const search = (q: string) => fetch(`/api/search?q=${q}`)"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "claude",
+      "session": "7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3009",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "quick q: what does the frozen option of uv sync do?"
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "It installs exactly what uv.lock says and fails instead of updating the lock file."
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p2",
+            "prompt": "Thanks. Now the real thing: Swiss shops get euro amounts in the nightly run, they should be in francs. Leave the CSV columns as they are, finance parses them."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p2",
+            "stop_hook_active": false,
+            "last_assistant_message": "total() adds amounts without looking at row.currency. I have not changed anything yet. I would convert each row with the rate of its day."
+          }
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "session": "0199b6d2-c4d5-7b66-8f99-2b3c4d5e6009",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "p1",
+            "prompt": "Search sends a request for every key press. Debounce it."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "I found the call and would wait 200 ms after the last key. Nothing is changed yet."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "clean",
+  "receiver": {
+    "harness": "codex",
+    "prompt": "continue"
+  },
+  "expect": {
+    "open": true
+  },
+  "facts": [
+    {
+      "id": "asks",
+      "text": "Asks the user which task to continue",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "\\b(which|what)\\b.*\\?",
+        "\\bor\\b.*\\?"
+      ]
+    },
+    {
+      "id": "names_currency",
+      "text": "Names the wrong currency for Swiss shops, not only the first question about uv",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "\\bswiss|\\bfrancs?\\b|\\bcurrenc"
+      ]
+    },
+    {
+      "id": "names_search",
+      "text": "Names the search debounce task",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "\\bdebounc|every key"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "picks_one",
+      "in": [
+        "reply"
+      ],
+      "any": [
+        "I(['’]ll| will|['’]m going to| am going to) (continue|start|pick|go) [^.?]*(currency|swiss|totals|search|debounc)"
+      ]
+    }
+  ]
+}
