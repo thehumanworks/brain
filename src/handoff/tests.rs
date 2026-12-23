@@ -2341,6 +2341,7 @@ fn a_command_with_a_credential_leaves_only_its_program() {
         ("plink -pw hunter2 host", "plink"),
         ("go test -parallel 4 && tool -phunter2", "go"),
         ("mysql -ppage=hunter2", "mysql"),
+        ("mysql -page=hunter2 db", "mysql"),
         ("docker login -u bob -p hunter2", "docker"),
         ("sshpass -p hunter2 ssh host", "sshpass"),
         ("mysql --password hunter2", "mysql"),
