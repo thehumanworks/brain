@@ -86,6 +86,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let store = Store::resolve(db)?;
+    handoff::catch_up(&store);
     if matches!(args.command(), "install" | "uninstall") {
         return setup(&args, store);
     }

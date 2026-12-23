@@ -143,6 +143,8 @@ assumption, a disclosure, a known limit or advice.
 - Checkpoints, exported Markdown and text passed as command arguments are your responsibility. Review the destination before opening context in another model. `user.exports` *declared*
 - SQLite is local plaintext. `record.plaintext` *declared*
 - The journal is private by default on Unix. `record.private` *checked*
+- If a writer is killed during its commit, the next command or event undoes that commit, also if it only reads. No other read changes the journal, except to finish a deletion that was committed. `record.interrupted` *checked*
+- SQLite overwrites what it deletes, but not what a killed commit had already written to a free part of the file. After a kill, the journal can keep the text of such a request or reply, also once its task is completed or capture is turned off. No read shows it. To be rid of it, delete the journal or run `VACUUM` on it. `record.leftovers` *declared*
 
 ## The client's own transcript
 
@@ -203,7 +205,8 @@ assumption, a disclosure, a known limit or advice.
 - The answer to a menu moves to the chosen task with its turns and their summaries. `history.joined` *checked*
 - The journal decides. If the file is missing, damaged or cannot be written, capture goes on, no gap is marked and readers see the turns the journal still has. The next event adds those to the file. A turn that only the file has is not shown. `history.fallback` *checked*
 - The file goes with its note: when the task is completed, when the note has expired and is cleaned up, and when capture is turned off or reset. No request or reply stays behind. `history.lifetime` *checked*
-- A file is only deleted after the change that lets go of it is committed. If Brain is killed in between, or before the first turn of a task is committed, the next event in any project deletes the file. `history.commit` *checked*
+- A file is only deleted after the change that lets go of it is committed. If that fails, the command fails and every turn and tool call stays. If Brain is killed in between, or before the first turn of a task is committed, the next event in any project deletes the file. `history.commit` *checked*
+- Turning capture off, resetting it after a missed event and turning transcript pointers off follow the same order. The journal remembers what they still have to delete, and the next `brain` command with this journal or the next event in a project with capture on does it, whichever is first. Until then the files stay on disk. The permission for transcript pointers goes first and stays off if the change fails. `history.erased` *checked*
 - The time of a read grows in proportion to the turns, the checkpoints and the recorded calls. `history.time` *checked*
 - The file takes disk space that the journal also needs. On a disk that is almost full, capture pauses earlier than with Brain 0.5.0. `history.space` *declared*
 - Turning transcript pointers off also erases the summaries of what was done, for the same reason as the tool calls. The turns stay. `history.transcripts` *checked*

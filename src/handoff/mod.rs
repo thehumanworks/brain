@@ -29,20 +29,9 @@ use trail::Trail;
 use view::{Candidate, select, stamp};
 
 pub use events::hook;
+pub use files::{Erase, catch_up, settle};
 pub use outline::Range;
 pub use trail::record;
-
-/// What a project keeps beside the journal, deleted together with its notes.
-pub fn forget_project(store: &Store, p: &Project) -> std::io::Result<()> {
-    trail::forget_all(store, p)?;
-    history::forget_all(store, p)
-}
-
-/// What the agents did in a project. The turns stay.
-pub fn forget_calls(store: &Store, p: &Project) -> std::io::Result<()> {
-    trail::forget_all(store, p)?;
-    history::forget_digests(store, p)
-}
 
 pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
     let Some(db) = store.existing(false)? else {

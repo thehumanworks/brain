@@ -630,6 +630,13 @@ pub fn clauses() -> Vec<Clause> {
             responsibility. Review the destination before opening context in another model.";
         "record.plaintext" Declared "SQLite is local plaintext.";
         "record.private" Checked "The journal is private by default on Unix.";
+        "record.interrupted" Checked "If a writer is killed during its commit, the next command or event undoes that \
+            commit, also if it only reads. No other read changes the journal, except to finish a deletion that was \
+            committed.";
+        "record.leftovers" Declared "SQLite overwrites what it deletes, but not what a killed commit had \
+            already written to a free part of the file. After a kill, the journal can keep the text of such a \
+            request or reply, also once its task is completed or capture is turned off. No read shows it. To be rid of it, delete \
+            the journal or run `VACUUM` on it.";
     }
 
     let path_limit = bytes(TRANSCRIPT_PATH_LIMIT as u64);
@@ -781,8 +788,13 @@ pub fn clauses() -> Vec<Clause> {
             to the file. A turn that only the file has is not shown.";
         "history.lifetime" Checked "The file goes with its note: when the task is completed, when the note has \
             expired and is cleaned up, and when capture is turned off or reset. No request or reply stays behind.";
-        "history.commit" Checked "A file is only deleted after the change that lets go of it is committed. If Brain is \
-            killed in between, or before the first turn of a task is committed, the next event in any project deletes the file.";
+        "history.commit" Checked "A file is only deleted after the change that lets go of it is committed. If that fails, \
+            the command fails and every turn and tool call stays. If Brain is killed in between, or before the first turn of a task is \
+            committed, the next event in any project deletes the file.";
+        "history.erased" Checked "Turning capture off, resetting it after a missed event and turning transcript pointers off \
+            follow the same order. The journal remembers what they still have to delete, and the next `brain` command with \
+            this journal or the next event in a project with capture on does it, whichever is first. Until then the files stay on disk. \
+            The permission for transcript pointers goes first and stays off if the change fails.";
         "history.time" Checked "The time of a read grows in proportion to the turns, the checkpoints and the recorded calls.";
         "history.space" Declared "The file takes disk space that the journal also needs. On a disk that is almost full, \
             capture pauses earlier than with Brain 0.5.0.";

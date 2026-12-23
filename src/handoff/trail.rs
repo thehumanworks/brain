@@ -913,6 +913,6 @@ fn rename(path: &Path, from: &str, to: &str) {
 }
 
 /// Every trail of a project. The notes stay.
-pub(super) fn forget_all(store: &Store, p: &Project) -> io::Result<()> {
-    sidecar::remove_all(&store.trail_prefix(p.key()))
+pub(super) fn forget_all(store: &Store, project: &str) -> io::Result<()> {
+    sidecar::remove_all(&store.trail_prefix(project))
 }

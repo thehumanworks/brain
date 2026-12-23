@@ -543,13 +543,13 @@ pub(super) fn turns(store: &Store, p: &Project, note: &Note) -> Vec<Told> {
 }
 
 /// Every history of a project, deleted together with its notes.
-pub(super) fn forget_all(store: &Store, p: &Project) -> io::Result<()> {
-    sidecar::remove_all(&store.history_prefix(p.key()))
+pub(super) fn forget_all(store: &Store, project: &str) -> io::Result<()> {
+    sidecar::remove_all(&store.history_prefix(project))
 }
 
 /// Keep the turns of a project but not what was done in them.
-pub(super) fn forget_digests(store: &Store, p: &Project) -> io::Result<()> {
-    let prefix = store.history_prefix(p.key());
+pub(super) fn forget_digests(store: &Store, project: &str) -> io::Result<()> {
+    let prefix = store.history_prefix(project);
     let Some(dir) = prefix.parent() else {
         return Ok(());
     };

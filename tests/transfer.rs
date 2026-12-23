@@ -251,6 +251,23 @@ fn default_manual_workflow_without_install_and_private_disable() {
     t.run(&["uninstall", "--here"]);
     assert_eq!(t.json(&["resume", "--json"]).as_array().unwrap().len(), 1);
     assert!(t.prompt("codex", "source", "two", "Other work").is_empty());
+    // Brain was killed before it had deleted everything. Any command will do it.
+    let tasks = t.db.with_extension("tasks");
+    let db = rusqlite::Connection::open(&tasks).unwrap();
+    let project: String = db
+        .query_row("SELECT project FROM projects", [], |r| r.get(0))
+        .unwrap();
+    let project = brain::store::digest(&project);
+    let left = format!("{}.trail-{project}-left", tasks.display());
+    fs::write(&left, "PLANTED").unwrap();
+    db.execute(
+        "INSERT INTO session_links(project,source,updated,data)
+            SELECT project,'erase:all',9223372036854775807,'{}' FROM projects",
+        [],
+    )
+    .unwrap();
+    t.run(&["resume"]);
+    assert!(!fs::exists(&left).unwrap());
     let kept = t.json(&["resume", "test", "--revision", "1", "--json"]);
     assert_eq!(kept["goal"], "Demonstrate a save");
     t.run(&["uninstall", "--claude", "--codex", "--pi"]);

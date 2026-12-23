@@ -2933,7 +2933,7 @@ fn a_rotation_leaves_two_files_and_forgetting_leaves_none() -> Result<()> {
     rotate();
     thread::scope(|s| {
         let all: Vec<_> = (0..4)
-            .map(|_| s.spawn(|| forget_project(&f.store, &f.p)))
+            .map(|_| s.spawn(|| Erase::All.files(&f.store, f.p.key())))
             .collect();
         all.into_iter().for_each(|t| t.join().unwrap().unwrap());
     });
@@ -4798,6 +4798,18 @@ impl Fixture {
     fn elsewhere(&self) {
         self.event("someone", "UserPromptSubmit", 1, "Unrelated work");
     }
+    /// An event in another project, which captures as well.
+    fn away(&self) {
+        let root = self._dir.path().join("away");
+        if !root.exists() {
+            fs::create_dir(&root).unwrap();
+            let other = Project::discover(&root).unwrap();
+            self.store.enroll(&other, true).unwrap();
+        }
+        let body = json!({"hook_event_name":"UserPromptSubmit","cwd":root,"session_id":"away",
+            "turn_id":now().to_string(),"prompt":"Unrelated work"});
+        hook(&self.store, "codex", body.to_string().as_bytes());
+    }
     fn age(&self, days: i64) -> Result<()> {
         self.lock().execute(
             "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
@@ -4840,6 +4852,97 @@ fn a_completion_that_fails_deletes_nothing() -> Result<()> {
             .all(|p| !fs::read_to_string(p).unwrap().contains("ask40"))
     );
     assert_eq!(lists(), 0);
+    Ok(())
+}
+
+type Change = fn(&Fixture) -> Result<()>;
+
+const RESETS: [(&str, Change); 3] = [
+    ("off", |f| f.store.enroll(&f.p, false)),
+    ("reset", |f| {
+        f.store.mark_gap(&f.p);
+        f.store.enroll(&f.p, true)
+    }),
+    ("transcripts", |f| f.store.allow_transcripts(&f.p, false)),
+];
+
+// policy: history.commit, history.erased
+#[test]
+fn a_reset_that_fails_deletes_nothing() {
+    thread::scope(|s| {
+        for (name, change) in RESETS {
+            s.spawn(move || {
+                let f = Fixture::new(true);
+                f.store.allow_transcripts(&f.p, true).unwrap();
+                f.long();
+                let before = (f.histories(), f.trails(), f.disk());
+                // A reader keeps the commit from getting through.
+                let reader = f.lock();
+                let tx = reader.unchecked_transaction().unwrap();
+                let rows = "SELECT count(*) FROM handoffs";
+                tx.query_row(rows, [], |r| r.get::<_, i64>(0)).unwrap();
+                assert!(change(&f).is_err(), "{name}");
+                drop(tx);
+                assert!(f.store.enrolled(&f.p).unwrap());
+                assert_eq!(f.store.transcripts(&f.p), name == "reset");
+                assert!(before == (f.histories(), f.trails(), f.disk()), "{name}");
+                // Nothing is owed either.
+                catch_up(&f.store);
+                f.elsewhere();
+                assert_eq!(f.readable("retries"), 40, "{name}");
+                assert!(f.did("retries").contains(&"make part40 ended".into()));
+                change(&f).unwrap();
+                assert!(!f.disk().contains("make part"), "{name}");
+                assert_eq!(f.disk().contains("ask40"), name == "transcripts");
+            });
+        }
+    });
+}
+
+// policy: history.erased, history.lifetime
+#[test]
+fn a_crash_after_a_reset_is_made_up_for() -> Result<()> {
+    let ways: [(&str, Change); 2] = [
+        ("command", |f| {
+            catch_up(&f.store);
+            Ok(())
+        }),
+        ("event", |f| {
+            f.away();
+            Ok(())
+        }),
+    ];
+    for (way, next) in ways {
+        for (name, _) in RESETS {
+            let f = Fixture::new(true);
+            f.away();
+            f.long();
+            match name {
+                "off" => drop(f.store.commit_enrollment(&f.p, false)?),
+                "reset" => {
+                    f.store.mark_gap(&f.p);
+                    drop(f.store.commit_enrollment(&f.p, true)?);
+                }
+                _ => {
+                    let mut db = f.lock();
+                    let tx = db.transaction()?;
+                    Erase::Calls.owe(&tx, f.p.key())?;
+                    tx.commit()?;
+                }
+            }
+            assert!(f.disk().contains("make part40"), "{name}");
+            next(&f)?;
+            assert!(!f.disk().contains("make part"), "{way} {name}");
+            assert_eq!(f.disk().contains("ask40"), name == "transcripts");
+            // It is owed once, and a new task keeps what it gets.
+            f.store.enroll(&f.p, true)?;
+            f.submit(41, "Another goal");
+            f.shell(41, "make more");
+            catch_up(&f.store);
+            f.elsewhere();
+            assert!(f.traces().contains("make more"), "{way} {name}");
+        }
+    }
     Ok(())
 }
 

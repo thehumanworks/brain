@@ -2,7 +2,10 @@
 //! commit can fail. A crash in between must not leave them for a week, so a list
 //! of what to delete is written first. The next event compares it with the
 //! journal. The same list covers a history whose note is not committed yet.
+//! What a whole project has to lose is a row in the journal instead, so that it is
+//! owed exactly if the change was committed.
 use super::{
+    history,
     records::Gone,
     sidecar::{self, beside, idle},
     trail,
@@ -12,15 +15,94 @@ use crate::{
     store::{Store, suffix},
 };
 use anyhow::Result;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use std::{
     collections::HashSet,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 const LIST: &str = ".gone";
+
+/// The time in a row that says what is owed. No session has it, so the index
+/// finds these rows, and no version of Brain takes one for expired.
+const OWED: i64 = i64::MAX;
+
+/// What a project loses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Erase {
+    All,
+    /// What the agents did. The turns stay.
+    Calls,
+}
+
+impl Erase {
+    fn row(self) -> &'static str {
+        match self {
+            Self::All => "erase:all",
+            Self::Calls => "erase:calls",
+        }
+    }
+
+    /// Delete these files of a project now.
+    pub fn files(self, store: &Store, project: &str) -> io::Result<()> {
+        trail::forget_all(store, project)?;
+        match self {
+            Self::All => history::forget_all(store, project),
+            Self::Calls => history::forget_digests(store, project),
+        }
+    }
+
+    /// Have it done once this is committed. Follow the commit with `settle`.
+    pub fn owe(self, tx: &Transaction, project: &str) -> rusqlite::Result<usize> {
+        tx.execute(
+            "INSERT OR REPLACE INTO session_links(project,source,updated,data) VALUES(?1,?2,?3,'{}')",
+            params![project, self.row(), OWED],
+        )
+    }
+}
+
+fn owed(db: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    db.prepare("SELECT project,source FROM session_links WHERE updated=?1")?
+        .query_map([OWED], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect()
+}
+
+/// Delete what committed changes still owe. Call it under the journal lock.
+fn erase(store: &Store, tx: &Transaction) -> Result<()> {
+    for (project, row) in owed(tx)? {
+        let all = [Erase::All, Erase::Calls];
+        if let Some(what) = all.into_iter().find(|e| e.row() == row) {
+            what.files(store, &project)?;
+        }
+        tx.execute(
+            "DELETE FROM session_links WHERE project=?1 AND source=?2",
+            [project, row],
+        )?;
+    }
+    Ok(())
+}
+
+/// The same for a command that just committed such a change.
+pub fn settle(store: &Store, db: &mut Connection) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    erase(store, &tx)?;
+    Ok(tx.commit()?)
+}
+
+/// The same for any command. A project that is no longer captured has no event
+/// that would do it. Only writes if something is owed.
+pub fn catch_up(store: &Store) {
+    let owes = |db: Connection| owed(&db).is_ok_and(|rows| !rows.is_empty());
+    if store
+        .existing_within(false, MIN_LOCK_WAIT)
+        .is_ok_and(|db| db.is_some_and(owes))
+        && let Ok(Some(mut db)) = store.existing_within(true, MIN_LOCK_WAIT)
+    {
+        let _ = settle(store, &mut db);
+    }
+}
 
 /// What one transaction leaves to be done once it is committed.
 #[derive(Default)]
@@ -33,6 +115,7 @@ impl Files {
     /// Finish what a crash or a failed commit left. Call it under the journal lock
     /// and before any change, so that only what is committed counts.
     pub fn open(store: &Store, tx: &Transaction, now: i64) -> Self {
+        let _ = erase(store, tx);
         let _ = sweep(store, tx, now);
         Self::default()
     }
