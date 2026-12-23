@@ -109,7 +109,7 @@ export function scripted({ cwd } = {}) {
     const answer = asked > 0 && messages.slice(asked, schema ? -1 : undefined)
       .find(m => m.role === 'user' && m.content[0].type === 'text')?.content[0].text
     const choose = menu && !answer
-    const wanted = lookup(first)
+    const wanted = lookup(first), pages = []
     for (const d of read) {
       const value = key => d.leaves.find(l => l.key === key)?.text
       if (d.command.includes('--open') && d.output.trim() === 'null') wanted.push('brain resume --json')
@@ -119,14 +119,16 @@ export function scripted({ cwd } = {}) {
         continue
       }
       for (const l of d.leaves) {
-        wanted.push(...lookup(l.text))
+        // The pages of a history come before its single turns.
+        const next = /^(pages\.\d+|rest|full)$/.test(l.key) ? pages : wanted
+        next.push(...lookup(l.text))
         // Files of the checkout, such as those the last agent edited.
         if (/^(files|files_edited|changed_files|files_from_trail\.files)\.\d+$/.test(l.key) && cwd && existsSync(join(cwd, l.text))) wanted.push('cat ' + l.text)
         for (const [path] of l.text.matchAll(/(?:~|(?<![\w.]))\/[^\s"'`]+\.(?:jsonl|json|md|txt)\b/g)) wanted.push('cat ' + path)
       }
     }
     for (const [name] of prompt.matchAll(/[\w./-]+\.\w+/g)) if (cwd && existsSync(join(cwd, name))) wanted.push('cat ' + name)
-    const next = wanted.find(c => !ran.has(c))
+    const next = [...pages, ...wanted].find(c => !ran.has(c))
     if (next && !schema) return { content: [{ type: 'tool_use', id: `scripted_${done.length}`, name: 'shell', input: { command: next } }] }
 
     const known = done.filter(d => !d.failed && d.command !== menu?.command).flatMap(d => leaves(d.output)).filter(l => !ACTION.test(l.key)).map(l => l.text).join('\n')
