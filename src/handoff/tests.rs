@@ -4148,9 +4148,9 @@ fn a_search_has_one_hit_for_each_turn() -> Result<()> {
 
     // A search text longer than a snippet has no hits inside a hit.
     let f = Fixture::new(false);
-    f.submit(1, &"ab".repeat(200));
-    let found = f.search(&f.draft(), &"ab".repeat(100));
-    assert_eq!(found["hits"][0]["places"], 2);
+    f.submit(1, &"ab".repeat(600));
+    let found = f.search(&f.draft(), &"ab".repeat(150));
+    assert_eq!(found["hits"][0]["places"], 4);
     Ok(())
 }
 

@@ -259,7 +259,7 @@ trust_level = "trusted"
     assert.equal(first.reply, answer)
     assert.deepEqual(first.did.files, ['made.txt'])
     assert.equal(first.did.commands, did[from].filter(line => /bash/i.test(line)).length)
-    assert(did[from].some(line => line.includes(first.did.ran[0].command)), JSON.stringify(first.did))
+    assert(did[from].some(line => line.includes(first.did.last[0].command)), JSON.stringify(first.did))
     if (!testedBatch.has(from)) console.log(`PASS ${from}  saved what it did with its turn`)
     // Run batch mode only after trusting this client's hooks interactively.
     if (!testedBatch.has(from)) {
@@ -296,7 +296,7 @@ trust_level = "trusted"
     server.close()
     server.closeAllConnections()
     // A fresh Codex home can contain hundreds of MB of local runtime files.
-    rmSync(home, { recursive: true, force: true })
+    rmSync(home, { recursive: true, force: true, maxRetries: 9 })
   }
 }
 
