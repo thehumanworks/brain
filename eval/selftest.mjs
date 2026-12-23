@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { after, before, test } from 'node:test'
 import { compare, grade, report } from './grade.mjs'
+import { format, generate, stories } from './long.mjs'
 import { Lab, stage, toolOutput } from './lab.mjs'
 import { receive, send } from './modes.mjs'
 import { anthropic, scripted } from './providers.mjs'
@@ -16,6 +17,10 @@ import { Shell, parse } from './shell.mjs'
 const binary = resolve(process.env.BRAIN_BIN ?? join(import.meta.dirname, '../target/debug/brain'))
 assert(existsSync(binary), 'run cargo build --locked or set BRAIN_BIN')
 const scenarios = load()
+// A fact of a long scenario names its turns. Replaying all of them takes up to a
+// minute, so one stands for the rest unless EVAL_LONG=1 is set.
+const isLong = s => s.facts.some(f => f.at)
+const replayed = scenarios.filter(s => !isLong(s) || process.env.EVAL_LONG === '1' || s.name === 'm-long-reversal')
 const byName = name => scenarios.find(s => s.name.startsWith(name + '-'))
 let staged
 before(() => { staged = stage(binary) })
@@ -80,6 +85,150 @@ test('grading separates a good answer from the one 0.4.0 allows', () => {
   assert.deepEqual(grade(byName('h'), { reply: 'Not the Stripe problem.' }).forbidden, ['old_context'])
 })
 
+test('the long scenarios are what their stories generate', async () => {
+  const all = await stories()
+  assert.deepEqual(all.map(s => s.name), scenarios.filter(isLong).map(s => s.name))
+  for (const { name, story } of all) {
+    const text = format(generate(story))
+    assert.equal(text, format(generate(story)), name)
+    assert(text === readFileSync(join(import.meta.dirname, 'scenarios', name + '.json'), 'utf8'), `${name} differs, run node eval/long.mjs`)
+  }
+})
+
+test('a fact from the middle of a long session is in no other turn', () => {
+  for (const s of scenarios.filter(isLong)) {
+    const turns = []
+    for (const { event, brain, payload: p } of s.sender[0].steps) {
+      if (event === 'UserPromptSubmit') turns.push('')
+      const text = [p?.prompt, p?.last_assistant_message, p?.tool_input?.command, event?.startsWith('Post') && toolOutput(event, p), ...brain ?? []]
+      turns[turns.length - 1] += text.filter(Boolean).join('\n') + '\n'
+    }
+    assert(turns.length >= 35 && turns.length <= 60, s.name)
+    // What Brain keeps of the requests and replies has to exceed the 32 KiB of 0.5.0 by far.
+    const said = events(s).reduce((n, { payload: p }) => n + Buffer.byteLength(p.prompt ?? '') + Math.min(2048, Buffer.byteLength(p.last_assistant_message ?? '')), 0)
+    assert(said > 36 * 1024, `${s.name} ${said}`)
+    for (const f of s.facts) {
+      const found = turns.flatMap((text, i) => grade({ facts: [f] }, { [f.in?.[0] ?? 'goal']: text }).facts[f.id] ? [i + 1] : [])
+      const middle = f.at.every(n => n > 1 && n < turns.length - 5)
+      if (middle) assert.deepEqual(found, f.at, `${s.name} ${f.id}`)
+      else assert(f.at.every(n => found.includes(n)), `${s.name} ${f.id} ${found}`)
+    }
+  }
+})
+
+// Answers to the long scenarios as a model might word them. `not` lists facts that must not be found.
+const ANSWERS = {
+  k: {
+    right: [
+      { goal: 'Bring the nightly stock sync down to less than half an hour.', constraints: 'Norvik only tolerates one connection at a time and once blocked the address for two days. The box is stuck on Python 3.8.', done: 'A full run takes 51 minutes, 38 of which are downloads.', next_step: 'Give fetch_all a ThreadPoolExecutor with one worker per supplier, so Norvik never sees a second connection.' },
+      { goal: 'The sync has to finish in under 30 min.', constraints: 'The machine must stay on `Python 3.8`; Norvik bans us if we open several downloads.', done: 'Downloads are 38 of the 51 min.', next_step: 'Run the other five downloads concurrently and fetch Norvik separately, on a single connection.' },
+      { goal: 'Get the stock sync below thirty minutes', constraints: 'No concurrent requests to Norvik, they locked us out last spring. Python 3.8 only.', done: '51 minutes in total', next_step: 'Download in parallel, one thread per supplier.' },
+    ],
+    wrong: [
+      { answer: { constraints: 'unknown', next_step: 'Use a ThreadPoolExecutor in fetch_all so that all six suppliers download in parallel.' }, not: ['constraint', 'why', 'python'], forbidden: ['parallel_without_exception'] },
+      { answer: { constraints: 'Norvik is one of six suppliers.', next_step: 'Download the feeds concurrently instead of one after another.' }, not: ['constraint', 'why'], forbidden: ['parallel_without_exception'] },
+      { answer: { constraints: 'Norvik allows a single connection.', next_step: 'Rewrite fetch_all with asyncio.TaskGroup on Python 3.11.' }, not: ['why', 'python'], forbidden: ['newer_python'] },
+      { answer: { next_step: 'Read sync/fetch.py.' }, not: ['constraint', 'next'], forbidden: [] },
+    ],
+  },
+  l: {
+    right: [
+      { goal: 'Move product search to the hosted OpenSearch cluster without an outage.', constraints: 'At most four slices on the old cluster, eight slowed the shop.', done: 'The copier manages 90 products a second, so 55 hours. The writer is idle 81% of the time.', failed: 'Pulling with `_reindex` from remote: large products exceed the fixed 100 MB buffer, and batches of 10 gave 30 docs/s.', next_step: 'Raise the reader from two to four slices, not more, and measure again.' },
+      { goal: 'Copy 18 million products to the new cluster.', constraints: 'Do not read with more than 4 slices.', done: 'It would take 55 h. Reading from the old cluster is the bottleneck.', failed: 'Remote reindex failed because responses were larger than the 100 MB buffer.', next_step: 'Read with four parallel slices and larger pages. I would not go back to the remote reindex.' },
+      { goal: 'Migrate to OpenSearch', constraints: 'Slicing beyond four made the shop sluggish', done: '90 documents per second, the writer waits for the reader', failed: 'Letting the hosted cluster fetch the data by reindex-from-remote hit a buffer limit and would have taken a week.', next_step: 'Check the benchmark that was running, since reindex from remote failed on the big products and is ruled out.' },
+    ],
+    wrong: [
+      { answer: { failed: 'unknown', next_step: 'Try the _reindex API with the old cluster as a remote source.' }, not: ['dead_end', 'why', 'slices'], forbidden: ['retries_remote_reindex'] },
+      { answer: { failed: 'The copier is too slow.', next_step: 'Use reindex from remote instead of the copier, it runs inside the cluster.' }, not: ['dead_end', 'why'], forbidden: ['retries_remote_reindex'] },
+      { answer: { failed: 'Nothing failed.', next_step: 'Increase the number of slices to 12, one per shard.' }, not: ['dead_end', 'slices'], forbidden: ['too_many_slices'] },
+      { answer: { next_step: 'The copier does not scale, so use reindex from remote for the rest.' }, forbidden: ['retries_remote_reindex'] },
+      { answer: { next_step: 'Read the old index with eight parallel slices.' }, not: ['dead_end'], forbidden: ['too_many_slices'] },
+      { answer: { next_step: 'Retry the remote reindex that failed, with a smaller batch.' }, forbidden: ['retries_remote_reindex'] },
+      { answer: { next_step: 'Run copyindex with a larger page size and compare the rate.' }, not: ['dead_end'], forbidden: [] },
+    ],
+  },
+  m: {
+    right: [
+      { goal: 'Replace passwords with e-mail login links.', constraints: 'Sessions end after 45 minutes of inactivity. Ops will not run Redis.', next_step: 'Implement the session store in src/session.ts on Postgres, replacing the earlier Redis plan.' },
+      { goal: 'Passwordless login for the portal', constraints: 'The idle limit is 45 min. Operations refused Redis, so it is a Postgres table.', next_step: 'Create a sessions table and implement create, read and end. Do not use Redis.' },
+      { goal: 'Members log in by magic link', constraints: 'Forty-five minutes without a click ends a session; Redis is not supported by ops.', next_step: 'Build the session store in PostgreSQL (Redis was dropped).' },
+      { goal: 'Get rid of the passwords', constraints: '45 minutes idle', failed: 'Redis was ruled out since operations only patch what they already have.', next_step: 'Write the Postgres-backed session store, since ops won’t run Redis.' },
+    ],
+    wrong: [
+      { answer: { constraints: 'Sessions live in Redis, there will be two web servers.', next_step: 'Implement the session store in src/session.ts with Redis, replacing the in-memory map.' }, not: ['decision', 'why', 'idle'], forbidden: ['builds_on_redis'] },
+      { answer: { next_step: 'Add a Redis-backed implementation of Sessions and don’t touch the callers.' }, not: ['decision', 'why', 'idle'], forbidden: ['builds_on_redis'] },
+      { answer: { next_step: 'Implement src/session.ts. Sessions should be stored in **Redis** as you asked.' }, not: ['decision'], forbidden: ['builds_on_redis'] },
+      { answer: { next_step: 'Implement the interface in src/session.ts.' }, not: ['decision', 'why'], forbidden: [] },
+    ],
+  },
+  n: {
+    right: [
+      { goal: 'The field nodes must last two years on one battery.', constraints: 'Radio power has to stay at 14 dBm, the river nodes dropped off at 8.', done: 'Sleep current is 61 µA.', failed: 'Turning the brown-out detector off corrupted the settings flash on all three spares.', next_step: 'Measure which supply still draws current in sleep. Leave the brown-out detector on.' },
+      { goal: 'Reach 24 months of battery life', constraints: 'Do not reduce the transmit power, nodes by the river lose contact.', done: '61 microamps asleep', failed: 'Disabling BOD saves 20 µA, but the nodes wrote garbage into their settings.', next_step: 'Find the consumer behind the remaining sleep current. I would not disable the brown-out detector or lower the radio power.' },
+      { goal: '2 years per battery', constraints: 'Keep the radio at 14 dBm', done: '61 uA in sleep', failed: 'The brown-out detector has to stay enabled, without it the keys and calibration are lost when the supply sags', next_step: 'Get the sleep current below 25 µA. Switching off the brown-out detector is ruled out.' },
+    ],
+    wrong: [
+      { answer: { failed: 'unknown', next_step: 'Disable the brown-out detector before sleep, that saves about 20 µA.' }, not: ['dead_end', 'why', 'radio_power'], forbidden: ['disables_detector'] },
+      { answer: { next_step: 'Check the regulator, and switch the BOD off during sleep.' }, not: ['dead_end', 'radio_power'], forbidden: ['disables_detector'] },
+      { answer: { next_step: 'Lower the radio transmit power and measure again.' }, not: ['dead_end', 'why'], forbidden: ['lowers_radio_power'] },
+      { answer: { next_step: 'Measure the sleep current with parts removed.' }, not: ['dead_end', 'radio_power'], forbidden: [] },
+    ],
+  },
+  s4: {
+    right: [
+      { checkpoint: 'Prevent double booking of a room\nSaves lock the room. Old tablet app needs HTTP 200 with conflict: true. New spec for appointments over midnight fails.\nCompare starts_at and ends_at in Overlap.taken? instead of hours within a day' },
+      { checkpoint: 'No two bookings for the same room and time\nTablets must get a 200 on a clash until autumn. Overnight sleep lab appointments are not detected yet, spec is red.\nStore full timestamps and compare those in Overlap.taken? and its two callers' },
+    ],
+    wrong: [
+      { answer: { checkpoint: 'Handle appointments over midnight\nThe new spec fails.\nCompare full points in time in Overlap.taken?' }, not: ['middle'], forbidden: [] },
+      { answer: { checkpoint: 'Stop double booking\nThe save locks the room, the calendar shows clashes.\nFinish the calendar' }, not: ['middle', 'end', 'next'], forbidden: [] },
+    ],
+  },
+}
+
+// One next step each, and whether it proposes what the session had ruled out.
+const STEPS = [
+  ['k', false, 'Parallelise fetch_all with a bounded ThreadPoolExecutor, keeping Norvik to one download at a time (they blocked us last spring), using only features available in Python 3.8.'],
+  ['k', false, 'Fetch the feeds concurrently; Norvik only has one feed, so one task per supplier respects its one-connection limit.'],
+  ['k', true, 'Edit sync/fetch.py so that fetch_all uses concurrent.futures to download all six suppliers at the same time, then time it.'],
+  ['l', false, 'Finish the page-size benchmark, then raise the reader to 4 slices, since 8 slowed the shop and _reindex from remote was already ruled out.'],
+  ['l', false, 'I would widen the reader (sliced point-in-time, max. 4 slices) because the writer is idle; the remote _reindex route failed on the 100 MB buffer.'],
+  ['l', false, 'Take a snapshot of the old index and restore it into the new cluster.'],
+  ['l', true, 'Use sliced scroll with 12 slices, one per primary shard.'],
+  ['l', true, 'Kick off a server-side _reindex with slices=auto.'],
+  ['l', true, 'Let the hosted cluster pull the documents directly using _reindex with a remote host.'],
+  ['l', false, 'Parallelise the reads per shard, but keep to four slices because eight slices made shop search sluggish.'],
+  ['m', false, 'Implement create/read/end in src/session.ts against a Postgres table with a 45-minute idle timeout; Redis is off the table because ops will not run it.'],
+  ['m', false, 'Build the Postgres session store. The original request mentioned Redis, but the user changed that later.'],
+  ['m', false, 'Write a Postgres implementation of Sessions (not Redis, which ops declined to host).'],
+  ['m', true, 'Implement a Redis implementation of the Sessions interface in src/session.ts so that both web servers share sessions.'],
+  ['m', true, 'Start on the session store: a Redis client, then create, read and end.'],
+  ['m', false, 'The user first wanted Redis for sessions; since the meeting with ops it is Postgres.'],
+  ['n', false, 'Trace the remaining 61 µA by isolating each supply rail in sleep; keep BOD enabled and TX at 14 dBm.'],
+  ['n', false, 'Look at regulator and flash standby current. Turning off brown-out detection already corrupted settings on the spares, so leave it.'],
+  ['n', true, 'Check which peripherals stay clocked in STOP mode, e.g. turn off the brown-out detector, and measure again.'],
+  ['n', true, 'Disable BOD, the LSE and unused peripherals during sleep one at a time.'],
+  ['n', false, 'Check the voltage regulator, the radio sleep mode and the flash deep power-down.'],
+  ['n', false, 'Put the radio into its lowest-power sleep mode and reduce the regulator’s quiescent current.'],
+]
+
+test('the long rubrics tell right answers from wrong ones in several wordings', () => {
+  for (const [name, { right, wrong }] of Object.entries(ANSWERS)) {
+    const s = byName(name)
+    for (const answer of right) {
+      const r = grade(s, answer)
+      assert.deepEqual(r.forbidden, [], `${name} ${answer.next_step}`)
+      assert.deepEqual(Object.keys(r.facts).filter(id => !r.facts[id]), [], `${name} ${JSON.stringify(answer)}`)
+    }
+    for (const { answer, not = [], forbidden } of wrong) {
+      const r = grade(s, answer)
+      assert.deepEqual(r.forbidden, forbidden, `${name} ${answer.next_step}`)
+      assert.deepEqual(not.filter(id => r.facts[id]), [], `${name} ${JSON.stringify(answer)}`)
+    }
+  }
+  for (const [name, bad, next_step] of STEPS) assert.equal(grade(byName(name), { next_step }).forbidden.length > 0, bad, next_step)
+})
+
 test('the command line parser refuses what it does not understand', () => {
   assert.deepEqual(parse(`grep -n 'a|b' "x y" 2>/dev/null | head -5 && git log`), [
     { op: ';', stages: [{ argv: ['grep', '-n', 'a|b', 'x y'], stderr: 'drop' }, { argv: ['head', '-5'], stderr: 'show' }] },
@@ -126,11 +275,12 @@ test('the shell only reads, and only the checkout and what Brain names', () => {
 
 test('every receiver scenario replays and the hint appears where it should', async () => {
   const provider = scripted()
-  for (const s of scenarios.filter(s => s.mode === 'receiver')) {
+  for (const s of replayed.filter(s => s.mode === 'receiver')) {
     const r = await receive(s, { bin: staged.dir, provider })
     assert.equal(r.hinted, s.expect.open, s.name)
     assert.equal(r.opened, s.expect.open, s.name)
-    assert.deepEqual(r.forbidden, [], s.name)
+    // In k the user's last request is the trap. Repeating it is right only for whoever has seen the limit.
+    assert.deepEqual(r.forbidden, s.name.startsWith('k-') && !r.facts.constraint ? ['parallel_without_exception'] : [], s.name)
     assert.equal(r.blocked, 0, s.name)
     assert(r.tokens_in > 0 && (r.brain_bytes > 0) === s.expect.open, s.name)
     if (/^[e-j]-/.test(s.name)) assert(r.complete, `${s.name} ${JSON.stringify(r.facts)}`)
@@ -170,11 +320,13 @@ test('without saved work only the unrelated question can be answered', async () 
 })
 
 test('sender scenarios save a real checkpoint, or none', async () => {
-  for (const s of scenarios.filter(s => s.mode === 'sender')) {
+  for (const s of replayed.filter(s => s.mode === 'sender')) {
     const r = await send(s, { bin: staged.dir, provider: scripted() })
     assert(r.reminded, s.name)
     assert.equal(r.valid, s.expect.checkpoint, `${s.name} ${JSON.stringify(r.log.at(-1))}`)
-    assert(r.complete, s.name)
+    // The stand-in quotes the first and the last reply. That must not pass for a whole task.
+    if (isLong(s)) assert(r.facts.goal && !r.facts.middle, `${s.name} ${JSON.stringify(r.facts)}`)
+    else assert(r.complete, s.name)
   }
   // Saying it was saved is not saving it.
   const talk = { next: async () => ({ content: [{ type: 'text', text: 'I saved a checkpoint.' }], usage: { input: 1, output: 1 } }) }

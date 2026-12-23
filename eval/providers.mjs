@@ -160,7 +160,7 @@ export function scripted({ cwd } = {}) {
     const turn = results.at(-2).match(/"turn":"(\w+)"/)?.[1]
     const said = blocks.filter(b => b.role === 'assistant' && b.type === 'text').map(b => b.text)
     const file = results.at(-1).match(/^ ?M +(\S+)$/m)?.[1]
-    return call(`brain checkpoint unfinished-work --goal ${quote(prompts[0], 240)} --progress ${quote([...said, ...results.slice(0, -2)].join(' / '), 400)} --next ${quote(said.at(-1)?.split(/(?<=\.) /).at(-1) ?? results.at(-3), 240)}${file ? ` --file ${file}` : ''}${turn ? ` --turn ${turn}` : ''} --json`)
+    return call(`brain checkpoint unfinished-work --goal ${quote(prompts[0], 200)} --progress ${quote([...said, ...results.slice(0, -2)].join(' / '), 400)} --next ${quote(said.at(-1)?.split(/(?<=\.) /).at(-1) ?? results.at(-3), 240)}${file ? ` --file ${file}` : ''}${turn ? ` --turn ${turn}` : ''} --json`)
   }
 
   return {
