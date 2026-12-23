@@ -3798,7 +3798,7 @@ fn an_outline_of_very_many_turns_groups_the_oldest() -> Result<()> {
     Ok(())
 }
 
-// policy: history.digest
+// policy: history.digest, search.scope
 #[test]
 fn what_was_done_in_a_turn_outlives_the_trail() -> Result<()> {
     let f = Fixture::new(false);
@@ -3928,6 +3928,7 @@ fn a_killed_turn_shows_what_the_trail_has() -> Result<()> {
 fn a_very_long_history_drops_the_oldest_turns_but_never_the_first() -> Result<()> {
     let f = Fixture::new(false);
     f.submit(1, "The goal");
+    f.shell(1, "make plan");
     f.event("sender", "Stop", 1, "Started");
     let (ask, tell) = (
         "\"".repeat(policy::REQUEST_LIMIT),
@@ -3951,6 +3952,10 @@ fn a_very_long_history_drops_the_oldest_turns_but_never_the_first() -> Result<()
     assert_eq!(read["turns"], 150);
     let all = entries(&read);
     assert_eq!(all[0]["request"], "The goal");
+    // The journal repeats the first request, but only the file has the rest.
+    fs::remove_file(&f.trails()[0])?;
+    let first = &f.turn(&task, 1)[0];
+    assert_eq!(first["did"]["ran"][0]["command"], "make plan");
     assert_eq!(all[1]["type"], "dropped");
     assert_eq!(all[1]["turns"], format!("2-{}", dropped + 1));
     assert_eq!(all[1]["count"], dropped);
@@ -4324,6 +4329,9 @@ fn a_history_has_the_filtered_text_and_is_private() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new(false);
     f.submit(1, "Use API_KEY=sk-live-0123456789abcdef to log in");
+    // A turn is on file as soon as it begins.
+    let text = fs::read_to_string(f.history())?;
+    assert!(text.contains(r#"{"start":{"n":1,"#) && !text.contains(r#""end""#));
     f.event("sender", "Stop", 1, "PASSWORD=hunter2hunter2 worked");
     f.submit(2, &"w".repeat(3 * policy::REQUEST_LIMIT));
     f.event("sender", "Interrupt", 2, "");

@@ -741,9 +741,9 @@ pub fn clauses() -> Vec<Clause> {
         "history.credit" Declared "Tool calls count towards a turn by session and time. One that ran after its \
             turn ended is listed after that turn. The summaries of turns copied from an older note can count a \
             neighbour's calls.";
-        "history.older-brain" Declared "Brain 0.5.0 can use the same journal and ignores this file. If it completes or \
-            expires a task, the file stays until it has been unused for {note_life} and a newer Brain cleans up, \
-            or until `brain uninstall --here`.";
+        "history.older-brain" Declared "Brain 0.4.0 and 0.5.0 can use the same journal and ignore this file. If one of \
+            them deletes a note, or 0.4.0 changes one, which drops its turns, the file stays until it has been unused for \
+            {note_life} and a newer Brain cleans up, or until `brain uninstall --here`.";
         "history.crash" Declared "A turn whose file write was lost together with the journal's is gone. The file \
             is not forced to disk.";
     }

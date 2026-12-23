@@ -208,7 +208,7 @@ assumption, a disclosure, a known limit or advice.
 - A hit has the number of its turn, up to 200 characters around the text and the command that shows the turn. After 20 hits the rest are only counted, and `rest` has the command for their turns. `search.hits` *checked*
 - The history says what was said and done. It does not permit an action, and it has no part in the decision to hand over or withhold a next step. `history.evidence` *declared*
 - Tool calls count towards a turn by session and time. One that ran after its turn ended is listed after that turn. The summaries of turns copied from an older note can count a neighbour's calls. `history.credit` *declared*
-- Brain 0.5.0 can use the same journal and ignores this file. If it completes or expires a task, the file stays until it has been unused for 7 days and a newer Brain cleans up, or until `brain uninstall --here`. `history.older-brain` *declared*
+- Brain 0.4.0 and 0.5.0 can use the same journal and ignore this file. If one of them deletes a note, or 0.4.0 changes one, which drops its turns, the file stays until it has been unused for 7 days and a newer Brain cleans up, or until `brain uninstall --here`. `history.older-brain` *declared*
 - A turn whose file write was lost together with the journal's is gone. The file is not forced to disk. `history.crash` *declared*
 
 ## Writes and checks
