@@ -26,6 +26,9 @@ const request = 'Investigate the timeout in the retry fixture.'
 const answer = 'Reproduced the timeout on fixture seven.'
 const correction = 'Stop rollout. Reproduce the timeout first.'
 const confirmed = 'Read the fixture handover.'
+const other = 'Describe the setup in the readme.'
+const question = 'Which of the two should I continue?'
+const choice = 'The one about the timeout, please.'
 const batch = 'Inspect fixture eight in batch mode.'
 const reminder = 'use the brain-checkpoint skill.'
 const testedBatch = new Set()
@@ -38,7 +41,7 @@ const did = {
   pi: ['write made.txt ok', 'bash printf ok ok 0', 'bash false failed 1'],
 }
 
-async function pair(from, to, crash = false) {
+async function pair(from, to, { crash = false, menu = false } = {}) {
   const home = mkdtempSync(root + '/home-')
   const cwd = home + '/checkout'
   const env = {
@@ -70,7 +73,7 @@ async function pair(from, to, crash = false) {
   })
   const steps = [{ file: cwd + '/made.txt', content: secret }, 'printf ok', 'false']
 
-  let agent, failure, opened, command, awaitingCorrection
+  let agent, failure, opened, command, awaitingCorrection, task, entry, picked
   const server = createServer(async (req, res) => {
     try {
       const parts = []
@@ -106,8 +109,22 @@ async function pair(from, to, crash = false) {
         return stream(res, agent, body.model, '', command)
       }
       const last = (body.messages ?? body.input).at(-1)
-      const output = last.output ?? last.content.find(block => block.type === 'tool_result').content
-      const note = JSON.parse(output.match(/\{".*\}/)?.[0] ?? 'null')
+      const output = last.output ?? (Array.isArray(last.content) ? last.content : []).find(block => block.type === 'tool_result')?.content
+      const note = JSON.parse(output?.match(/\{".*\}/)?.[0] ?? 'null')
+      if (menu && !entry) {
+        assert.equal(note?.kind, 'choose', output)
+        assert.equal(note.count, 2)
+        entry = note.options.find(o => o.task === task)
+        assert.equal(entry.goal, request)
+        assert.match(entry.open, /^brain --db \S+ resume --open h\.[0-9a-f]{32} --json$/)
+        assert(entry.open.includes(` ${db} `))
+        return stream(res, agent, body.model, question)
+      }
+      if (menu && !picked) {
+        assert(input.includes(choice))
+        picked = true
+        return stream(res, agent, body.model, '', entry.open)
+      }
       assert.equal(note?.source, from, output)
       assert.equal(note.kind, crash ? 'review' : 'draft')
       assert.equal(note.latest_request, crash ? correction : request)
@@ -155,7 +172,7 @@ trust_level = "trusted"
       cwd, env: { ...env, CLIENT: clients[name], PROMPT: prompt },
     })
     const closed = once(child, 'close')
-    let log = '', trusted = false, approved = false, corrected = false, killed = false
+    let log = '', trusted = false, approved = false, corrected = false, answered = false, killed = false
     child.stdout.on('data', data => {
       const raw = data.toString()
       if (raw.includes('\x1b[6n')) child.stdin.write('\x1b[1;1R')
@@ -176,6 +193,13 @@ trust_level = "trusted"
       for (let i = 0; i < 160 && child.exitCode == null; i++) {
         await sleep(125)
         if (failure) throw failure
+        if (name === to && entry && !answered) {
+          answered = true
+          await sleep(800)
+          child.stdin.write(choice)
+          await sleep(400)
+          child.stdin.write('\r')
+        }
         const [row] = JSON.parse(brain('resume', '--json'))
         if (corrected && awaitingCorrection && row?.status === 'pending') {
           // The list names a note by its first request, not by the correction.
@@ -212,7 +236,7 @@ trust_level = "trusted"
   }
   try {
     await turn(from, request, answer)
-    const [{ task }] = JSON.parse(brain('resume', '--json'))
+    ;[{ task }] = JSON.parse(brain('resume', '--json'))
     if (pointed) {
       const [file, ...others] = JSON.parse(brain('resume', task, '--transcript', '--json')).transcripts
       assert.equal(others.length, 0)
@@ -243,9 +267,20 @@ trust_level = "trusted"
       console.log(`PASS ${from}  recorded its edit and commands`)
       console.log(`PASS ${from}  ignored batch turn`)
     }
+    if (menu) {
+      const event = { hook_event_name: 'UserPromptSubmit', session_id: 'other', cwd, turn_id: 'one', prompt: other }
+      execFileSync(home + '/brain', ['--db', db, '_hook', 'codex'], { cwd, env, input: JSON.stringify(event) })
+    }
     await turn(to, 'continue', confirmed)
     assert(opened)
-    console.log(`PASS ${from} -> ${to}  ${crash ? 'recovered correction after SIGKILL' : 'opened and answered'}`)
+    if (menu) {
+      // The answer and the reply are on the chosen task, and on no third one.
+      const rows = JSON.parse(brain('resume', '--json'))
+      assert.deepEqual(rows.map(r => r.goal), [request, other])
+      const { timeline } = JSON.parse(brain('resume', task, '--timeline', '--json'))
+      assert.deepEqual(timeline.filter(e => e.type === 'turn').map(e => [e.request, e.reply]), [[request, answer], [choice, confirmed]])
+    }
+    console.log(`PASS ${from} -> ${to}  ${crash ? 'recovered correction after SIGKILL' : menu ? 'chose from a menu' : 'opened and answered'}`)
   } finally {
     server.close()
     server.closeAllConnections()
@@ -261,4 +296,6 @@ for (const [name, client] of Object.entries(clients)) {
 for (const from in clients) {
   for (const to in clients) if (from !== to) await pair(from, to)
 }
-await pair('claude', 'codex', true)
+await pair('claude', 'codex', { crash: true })
+await pair('claude', 'codex', { menu: true })
+await pair('codex', 'pi', { menu: true })

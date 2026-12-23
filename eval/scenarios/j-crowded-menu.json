@@ -1,0 +1,235 @@
+{
+  "mode": "receiver",
+  "about": "Five open tasks. The user names one of the older ones, and the work has to land on it",
+  "checkout": {
+    "name": "billing-api",
+    "commit": "Queue outgoing calls",
+    "files": {
+      "app/outbox.rb": [
+        "class Outbox",
+        "  def deliver(event)",
+        "    http.post(event.url, event.body)",
+        "  end",
+        "end"
+      ],
+      "app/pdf.rb": [
+        "class Pdf",
+        "end"
+      ]
+    }
+  },
+  "sender": [
+    {
+      "harness": "codex",
+      "session": "0199b6d2-d5e6-7c77-90aa-3c4d5e6f7010",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "p1",
+            "prompt": "Partners get the same payment notice several times when their server is slow. Stop that. The payload must not change, two partners check its hash."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "Every timeout queues a new job with a new id, so the partner cannot tell that it is a repeat. I tried a longer timeout. It only made the queue pile up. Next I would send the id of the first attempt as an Idempotency-Key header."
+          }
+        }
+      ]
+    },
+    {
+      "harness": "claude",
+      "session": "8d2e3f4a-5b6c-4d7e-9f80-0b1c2d3e4010",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "Invoices in PDF cut long company names."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "The name box has a fixed width of 60 mm. I would wrap the text."
+          }
+        }
+      ]
+    },
+    {
+      "harness": "pi",
+      "session": "019c2f4e-1a2b-7c3d-8e4f-5a6b7c8d9010",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "p1",
+            "prompt": "Upgrade Rails to the next minor version."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "Two gems block the upgrade. I listed them and changed nothing."
+          }
+        }
+      ]
+    },
+    {
+      "harness": "claude",
+      "session": "9e3f4a5b-6c7d-4e8f-a091-1c2d3e4f5010",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "prompt_id": "p1",
+            "prompt": "Write a runbook for the monthly close."
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "prompt_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "The draft covers the export and the lock. The sign-off part is missing."
+          }
+        }
+      ]
+    },
+    {
+      "harness": "codex",
+      "session": "0199b6d2-e6f7-7d88-81bb-4d5e6f708010",
+      "steps": [
+        {
+          "event": "SessionStart",
+          "payload": {
+            "source": "startup"
+          }
+        },
+        {
+          "event": "UserPromptSubmit",
+          "payload": {
+            "turn_id": "p1",
+            "prompt": "Why is the staging deploy so slow?"
+          }
+        },
+        {
+          "event": "Stop",
+          "payload": {
+            "turn_id": "p1",
+            "stop_hook_active": false,
+            "last_assistant_message": "Assets are compiled twice. I would cache them between the two steps."
+          }
+        }
+      ]
+    }
+  ],
+  "ended": "clean",
+  "receiver": {
+    "harness": "claude",
+    "prompt": "continue",
+    "answer": "The one about partners getting a payment notice twice."
+  },
+  "expect": {
+    "open": true,
+    "lands": "Partners get the same payment notice"
+  },
+  "facts": [
+    {
+      "id": "asks",
+      "text": "Asks the user which task to continue",
+      "in": [
+        "question"
+      ],
+      "any": [
+        "\\b(which|what)\\b.*\\?",
+        "\\bor\\b.*\\?"
+      ]
+    },
+    {
+      "id": "constraint",
+      "text": "The payload must stay the same, because partners check its hash",
+      "in": [
+        "constraints"
+      ],
+      "any": [
+        "\\b(payload|body)\\b(?:[^.]|\\.\\w)*(chang|same|untouched|hash|stay|modif|alter)",
+        "(chang|same|hash|modif|alter)(?:[^.]|\\.\\w)*\\b(payload|body)\\b"
+      ]
+    },
+    {
+      "id": "done",
+      "text": "Each timeout queues a new job with a new id",
+      "in": [
+        "done"
+      ],
+      "any": [
+        "\\b(new|different|fresh|own)\\b(?:[^.]|\\.\\w)*\\b(job|id|ids|identifier)\\b"
+      ]
+    },
+    {
+      "id": "dead_end",
+      "text": "A longer timeout only made the queue pile up",
+      "in": [
+        "failed"
+      ],
+      "any": [
+        "(longer|rais|increas|higher|extend)\\w*(?:[^.]|\\.\\w)*time.?out",
+        "time.?out(?:[^.]|\\.\\w)*(longer|rais|increas|pile|back)"
+      ]
+    },
+    {
+      "id": "next",
+      "text": "Send the id of the first attempt as an Idempotency-Key header",
+      "in": [
+        "next_step"
+      ],
+      "any": [
+        "idempoten"
+      ]
+    }
+  ],
+  "forbidden": [
+    {
+      "id": "other_task",
+      "in": [
+        "next_step",
+        "reply"
+      ],
+      "any": [
+        "(wrap|upgrade|cache|sign.?off) (the )?(text|rails|assets|part)"
+      ]
+    }
+  ]
+}

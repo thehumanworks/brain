@@ -54,7 +54,7 @@ task journal.
 
 | What you do | What Brain does |
 | --- | --- |
-| Start a fresh session with “Continue” | Offers a single-use lookup for the current project. Several open tasks produce a menu, newest first, with the age of each. |
+| Start a fresh session with “Continue” | Offers a single-use lookup for the current project. Several open tasks produce a menu, newest first, with the goal, the latest request, the client, the age and how the last turn ended. Your answer and the work after it go to the task you choose. |
 | Say “Resume task retries” | Selects that exact task. A missing task never falls back to another one. |
 | Start unrelated work | Keeps previous context out of the prompt. Saves your new request locally if capture is enabled. |
 | Switch to a linked worktree | Checks the receiving HEAD and the files named in the checkpoint. |
@@ -114,7 +114,7 @@ that exact request. Use `--expect` for updates. A new goal gets a new ID.
 | `checkpoint` | Recheck the reported evidence before acting. |
 | `draft` | Read the request and the prior agent's report. Decide which check to run. |
 | `review` | Inspect the reason, current instructions and checkout. No actionable step is returned. |
-| `choose` | Ask which task to resume. |
+| `choose` | Ask which task to resume. Then run the `open` command of that entry, so that this session continues it. |
 | `historical` | Inspect a pinned revision. It may be obsolete. |
 | `null` | The lookup no longer applies. Never substitute the newest task. |
 

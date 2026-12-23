@@ -1,14 +1,14 @@
 //! Build the same decision for a manual read and a hook. Only a historical
 //! read can expose a superseded next step.
 use super::{
-    records::{Note, Phase},
+    records::{Choice, Menu, Note, Phase},
     trail::Trail,
 };
 use crate::{
     journal::{self, Checkpoint},
     policy::{DRAFT_LABEL, LOOKUP_LIMIT, MENU_LABEL, MENU_SIZE, age},
     project::Project,
-    store::{Store, digest},
+    store::{Store, digest, nonce},
 };
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
@@ -88,17 +88,52 @@ impl Candidate {
     }
 
     pub fn summary(&self) -> Value {
+        let mut out = match &self.saved {
+            Some(c) => json!({"task":c.task,"revision":c.revision,"status":c.status,"goal":c.goal}),
+            None => {
+                let note = self.note.as_ref().expect("draft");
+                json!({"task":self.handle,"status":note.phase,"kind":"draft",
+                    "goal":cut(self.goal(),DRAFT_LABEL),"source":note.source})
+            }
+        };
+        self.outline(&mut out, DRAFT_LABEL);
+        // Not an age, or the same list would never print the same twice.
+        out["updated_at"] = json!(self.time());
+        out
+    }
+
+    fn goal(&self) -> &str {
         if let Some(c) = &self.saved {
-            return json!({"task":c.task,"revision":c.revision,"status":c.status,"goal":c.goal});
+            return &c.goal;
         }
-        let note = self.note.as_ref().expect("draft");
         // A later "try it" says nothing about the task.
+        let note = self.note.as_ref().expect("draft");
         let first = note.first_request().map(|(r, _)| r);
-        let label = first
+        first
             .or(note.request.as_ref())
-            .map_or("Unconfirmed request", |r| r);
-        json!({"task":self.handle, "status":note.phase, "kind":"draft",
-               "goal":label.chars().take(DRAFT_LABEL).collect::<String>(), "source":note.source})
+            .map_or("Unconfirmed request", |r| r)
+    }
+
+    /// What tells a task from the others when its first words do not.
+    fn outline(&self, out: &mut Value, width: usize) {
+        let note = self.note.as_ref();
+        if let Some(n) = note {
+            let first = n.first_request().map(|(r, _)| &**r);
+            if let Some(first) = first.filter(|_| self.saved.is_some()) {
+                out["first_request"] = json!(cut(first, width));
+            }
+            if let Some(latest) = n.request.as_deref().filter(|r| Some(*r) != first) {
+                out["latest_request"] = json!(cut(latest, width));
+            }
+            if n.phase != Phase::Manual {
+                out["last_turn"] = json!(n.phase);
+            }
+        }
+        let saved = self.saved.as_ref().and_then(|c| c.source.as_ref());
+        let source = note.and_then(|n| n.source.as_ref()).or(saved);
+        if let Some(client) = source.and_then(|s| s.split(':').next()) {
+            out["client"] = json!(client);
+        }
     }
 
     pub fn verify(&mut self, p: &Project) {
@@ -292,7 +327,7 @@ impl Candidate {
         note.is_some_and(|n| !n.transcripts.is_empty()) && store.transcripts(p)
     }
 
-    fn automatic(&self, store: &Store, p: &Project, turn: &str) -> Result<Value> {
+    pub fn automatic(&self, store: &Store, p: &Project, turn: &str) -> Result<Value> {
         let mut out = self.detail(false)?;
         out["turn"] = json!(turn);
         // No raw file lists, opaque session IDs or historical commands are needed
@@ -372,33 +407,51 @@ pub(super) fn stamp(entries: &[Candidate]) -> Result<String> {
     Ok(digest(&serde_json::to_string(&versions)?))
 }
 
-pub(super) fn response(
-    store: &Store,
-    p: &Project,
-    entries: &[Candidate],
-    token: &str,
-    now: i64,
-) -> Result<Value> {
-    if let [one] = entries {
-        return one.automatic(store, p, token);
-    }
+fn cut(text: &str, width: usize) -> String {
+    text.chars().take(width).collect()
+}
+
+/// Each entry has its own reference, so the choice binds like a direct offer.
+pub(super) fn menu(store: &Store, entries: &[Candidate], now: i64) -> Result<(Value, Menu)> {
     ensure!(!entries.is_empty(), "empty selection");
-    let mut menu = json!({"kind":"choose","count":entries.len(),"options":[]});
-    for c in entries.iter().take(MENU_SIZE) {
-        let label = c.summary()["goal"]
-            .as_str()
-            .unwrap_or_default()
-            .chars()
-            .take(MENU_LABEL)
-            .collect::<String>();
-        let item = json!({"task":c.handle,"goal":label,"age":age(now - c.time())});
-        menu["options"].as_array_mut().unwrap().push(item);
-        if !fits(&menu)? {
-            menu["options"].as_array_mut().unwrap().pop();
-            break;
+    let shown = &entries[..entries.len().min(MENU_SIZE)];
+    let mut choices = Vec::new();
+    let mut commands = Vec::new();
+    for c in shown {
+        let reference = format!("h.{}", nonce()?);
+        commands.push(command(store, &["resume", "--open", &reference, "--json"]));
+        choices.push(Choice {
+            digest: digest(&reference),
+            handle: c.handle.clone(),
+            selection: stamp(std::slice::from_ref(c))?,
+        });
+    }
+    let more = entries.len() - shown.len();
+    // Shorter labels for all of them rather than fewer entries.
+    for width in (0..=MENU_LABEL).rev() {
+        let options = shown.iter().zip(&commands).map(|(c, open)| {
+            let mut out = json!({"task":c.handle,"goal":cut(c.goal(), width)});
+            c.outline(&mut out, width);
+            out["age"] = json!(age(now - c.time()));
+            out["open"] = json!(open);
+            out
+        });
+        let options: Vec<_> = options.collect();
+        let mut out = json!({"kind":"choose","count":entries.len(),"options":options});
+        if more > 0 {
+            out["more"] = json!(more);
+            out["list"] = json!(command(store, &["resume", "--json"]));
+        }
+        if fits(&out)? {
+            let menu = Menu {
+                shown: now,
+                asked: now,
+                choices,
+            };
+            return Ok((out, menu));
         }
     }
-    Ok(menu)
+    anyhow::bail!("cannot fit menu safely")
 }
 
 fn fits(v: &Value) -> Result<bool> {

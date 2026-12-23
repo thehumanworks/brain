@@ -61,7 +61,9 @@ assumption, a disclosure, a known limit or advice.
 - A lookup excludes the same source session's work unless it is named exactly. `select.own-work` *checked*
 - A blocked or stale task still counts when deciding whether the choice is ambiguous. `select.ambiguous` *checked*
 - An exact unknown ID never falls back to a different one. `select.no-fallback` *checked*
-- A menu contains at most five entries. It shows up to 100 characters of each goal. A list shows up to 100 characters of a note's first request. `select.menu` *checked*
+- A menu contains at most five entries. It shows up to 100 characters of each goal and request, and a list up to 100. The goal of a named task is whole in a list. `select.menu` *checked*
+- Both show the first request, the latest one if it differs, how the last turn ended and the client. A named task also has its goal. The JSON list gives the time of the last change and not an age, so it is the same until a task changes. `select.menu-facts` *checked*
+- If a menu does not fit, all its labels get shorter together and no entry is left out. With more open tasks than entries, it says how many more there are and gives the exact command that lists all of them. `select.menu-size` *checked*
 - A menu starts with the most recent work and says how long ago each entry changed. `select.menu-order` *checked*
 - Every open handover within its lifetime counts, however old. Brain never picks the most recent one for the user. `select.no-recency` *checked*
 - The prompt hook emits at most 512 bytes of UTF-8, including the JSON envelope and the newline. `hook.output-limit` *enforced*
@@ -72,6 +74,12 @@ assumption, a disclosure, a known limit or advice.
 - Opening rechecks journal state inside a write transaction and consumes the reference once. `lookup.single-use` *checked*
 - The recipient must expose its matching native session ID. `open.same-session` *checked*
 - If that ID is missing or ambiguous, use a manual task read. `open.no-session` *declared*
+- Each entry of a menu has an exact command that opens this task for this session. One choice uses up the whole menu. `pick.binds` *checked*
+- An entry has to pass the checks of a direct offer. It gives the same record, with the same review if a request followed the checkpoint. `pick.same-checks` *checked*
+- The user's answer to a menu begins a note. The choice moves the turns and tool calls of that note to the chosen task, after its own, and removes the note. The answer is then the latest request of the task, and the one before it stays in the record as `previous_request` unless it is also the first. `pick.joins` *checked*
+- Only a note with nothing but this session's turns since the menu moves. Any other stays as it is. `pick.own-turns` *checked*
+- Without a choice, nothing changes. `pick.untouched` *checked*
+- An entry works for 15 minutes after the menu was shown or after the session's latest prompt. A new lookup or a checkpoint by this session ends the menu. `pick.lifetime` *checked*
 - Treat a reference like private data. Someone with access to the journal already has the ability to read local notes. `open.private` *declared*
 - A superseded, consumed or expired lookup yields `null`. `lookup.null` *checked*
 - The checked result fits in 8 KiB of UTF-8, including the newline. `lookup.size` *checked*
@@ -162,7 +170,7 @@ assumption, a disclosure, a known limit or advice.
 - The tool hook appends one line to a private file beside the journal. It does not open the journal or wait for its lock. `trail.lock-free` *checked*
 - The tool hook never prints, never reports an error and never marks a gap. It skips an event over 8 MiB, and a reader skips a damaged line. `trail.silent` *checked*
 - Each entry belongs to the task and the turn that the session was on, also when the client reports it late or the task gets a name. `trail.turn` *checked*
-- A session keeps up to about 64 KiB of entries. The oldest go first, and `dropped_tools` counts them for every reader. `trail.limit` *checked*
+- A session keeps up to about 64 KiB of entries. The oldest go first, and `dropped_tools` counts them for every reader. A call whose start is gone when it ends counts there and is listed too. `trail.limit` *checked*
 - The names of edited files outlast their entries. A session keeps up to 64 for each task, the latest first, while all of them fit in 16 KiB. A file whose name is gone still counts in `files_edited_more`, twice if it was edited again later. `trail.edited` *checked*
 - A note remembers every session that worked on it. Their entries for it are deleted when the task is completed and when capture is turned off or reset. If the note expires, nobody can read them any more, and the next cleanup deletes them. A file unused for 7 days is also removed, up to 32 at a time. `trail.lifetime` *checked*
 - A handover shows up to eight edited files, the latest first, how many more there were, and the last command of a turn that did not end. `started` means that Brain saw no end, so it may have been running. `latest_source` says who acted last. None of it changes the review. `trail.review` *checked*

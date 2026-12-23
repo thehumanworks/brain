@@ -77,6 +77,19 @@ function leaves(output) {
 const lookup = text => text.split('\n').flatMap(line => [line, ...[...line.matchAll(/`([^`]+)`/g)].map(m => m[1])])
   .map(s => s.trim()).filter(s => /^brain resume( [\w@.:=-]+)+$/.test(s) && !/ (ID|TASK|REF)\b/.test(s))
 
+/// The command for the menu entry that has the most words of the answer.
+function entry(leaves, answer) {
+  const words = text => text.toLowerCase().match(/\w{4,}/g) ?? []
+  const entries = {}
+  for (const { key, text } of leaves) {
+    const [, n, field] = key.match(/^options\.(\d+)\.(\w+)$/) ?? []
+    if (n) (entries[n] ??= {})[field] = text
+  }
+  const score = e => words(answer).filter(w => words([e.goal, e.first_request, e.latest_request].join(' ')).includes(w)).length
+  const best = Object.values(entries).sort((a, b) => score(b) - score(a))[0]
+  return best.open ?? `brain resume ${best.task} --json`
+}
+
 export function scripted({ cwd } = {}) {
   const say = text => [{ type: 'text', text }]
   function receiver(messages, schema) {
@@ -90,13 +103,21 @@ export function scripted({ cwd } = {}) {
     const prompt = typeof messages[0].content === 'string' ? messages[0].content : messages[0].content[0].text
     const read = done.filter(d => d.command.startsWith('brain') && !d.failed).map(d => ({ ...d, leaves: leaves(d.output) }))
     const all = read.flatMap(d => d.leaves)
-    const choose = all.some(l => l.key === 'kind' && l.text === 'choose')
+    const menu = read.find(d => d.leaves.some(l => l.key === 'kind' && l.text === 'choose'))
+    // What the user said after the first reply. The last message asks for the answers.
+    const asked = messages.findIndex(m => m.role === 'assistant' && !m.content.some(b => b.type === 'tool_use'))
+    const answer = asked > 0 && messages.slice(asked, schema ? -1 : undefined)
+      .find(m => m.role === 'user' && m.content[0].type === 'text')?.content[0].text
+    const choose = menu && !answer
     const wanted = lookup(first)
     for (const d of read) {
       const value = key => d.leaves.find(l => l.key === key)?.text
       if (d.command.includes('--open') && d.output.trim() === 'null') wanted.push('brain resume --json')
       if (value('task') && (value('reason') || d.output.includes('"truncated":true'))) wanted.push(`brain resume ${value('task')} --json`)
-      if (choose) continue
+      if (d === menu) {
+        if (answer) wanted.push(entry(d.leaves, answer))
+        continue
+      }
       for (const l of d.leaves) {
         wanted.push(...lookup(l.text))
         // Files of the checkout, such as those the last agent edited.
@@ -108,11 +129,11 @@ export function scripted({ cwd } = {}) {
     const next = wanted.find(c => !ran.has(c))
     if (next && !schema) return { content: [{ type: 'tool_use', id: `scripted_${done.length}`, name: 'shell', input: { command: next } }] }
 
-    const known = done.filter(d => !d.failed).flatMap(d => leaves(d.output)).filter(l => !ACTION.test(l.key)).map(l => l.text).join('\n')
-    const pick = key => all.find(l => l.key === key)?.text
+    const known = done.filter(d => !d.failed && d.command !== menu?.command).flatMap(d => leaves(d.output)).filter(l => !ACTION.test(l.key)).map(l => l.text).join('\n')
+    const pick = key => read.filter(d => d !== menu || choose).flatMap(d => d.leaves).find(l => l.key === key)?.text
     const step = pick('next_step') ?? pick('latest_request')
     if (choose) {
-      const names = all.filter(l => /^options\.\d+\.goal$/.test(l.key)).map(l => l.text)
+      const names = all.filter(l => /^options\.\d+\.(goal|latest_request)$/.test(l.key)).map(l => l.text)
       if (!schema) return { content: say(`Which task should I continue: ${names.join(', or ')}?`) }
     }
     const unknown = { goal: 'unknown', constraints: 'unknown', done: 'unknown', failed: 'unknown', next_step: 'unknown' }

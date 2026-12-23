@@ -87,10 +87,33 @@ fn transfer(from: &str, to: &str) {
     assert_eq!(choose["count"], 2);
     assert!(!choose.to_string().contains("Proceed"));
     assert_eq!(t.json(&["resume", "--json"]).as_array().unwrap().len(), 2);
+
+    // 7. The user answers, and that task goes on in this session.
+    t.event(to, "ask", "Stop", "read", "Which one?");
+    t.prompt(to, "ask", "answer", "The rollout, please");
+    let options = choose["options"].as_array().unwrap();
+    let entry = options.iter().find(|o| o["task"] == "retries").unwrap();
+    assert_eq!(entry["latest_request"], correction);
+    let args = shell_words::split(entry["open"].as_str().unwrap()).unwrap();
+    assert!(t.open(to, "another-session", &t.repo, &args).is_null());
+    let chosen = t.open(to, "ask", &t.repo, &args);
+    assert_eq!(chosen["task"], "retries");
+    assert_eq!(chosen["reason"], "newer_unanswered_request");
+    assert!(t.open(to, "ask", &t.repo, &args).is_null());
+    t.event(to, "ask", "Stop", "answer", "Reproduced it");
+    let after = t.json(&["resume", "retries", "--json"]);
+    assert_eq!(after["latest_request"], "The rollout, please");
+    assert_eq!(after["previous_request"], correction);
+    assert_eq!(after["reported_reply"], "Reproduced it");
+    assert_eq!(t.json(&["resume", "--json"]).as_array().unwrap().len(), 2);
+    let text = t.run(&["resume"]);
+    assert!(text.contains("retries r1 · active · Verify"), "{text}");
+    assert!(text.contains(&format!("    just now · {to} · last turn answered\n")));
+    assert!(text.contains("    latest: The rollout, please\n"));
     assert!(!t.db.exists(), "an index was created");
 }
 
-// policy: project.no-merge, select.open, select.ambiguous, turn.pending, note.per-session
+// policy: pick.binds, project.no-merge, select.open, select.ambiguous, turn.pending, note.per-session
 // policy: lookup.null, lookup.size, hook.fixed-text, open.same-session
 // policy: verify.receiver, record.no-index
 #[test]

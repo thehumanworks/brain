@@ -322,7 +322,7 @@ fn an_offer_expires_and_a_new_receiver_prompt_cancels_it() -> Result<()> {
     let mut db = f.store.init()?;
     let tx = db.transaction()?;
     let mut s = Session::get(&tx, &f.p, "codex:slow", now())?.unwrap();
-    s.offer.as_mut().unwrap().created -= OFFER_LIFETIME + 100;
+    s.offer.as_mut().unwrap().created -= policy::OFFER_LIFETIME + 100;
     s.put(&tx, &f.p, "codex:slow", now())?;
     tx.commit()?;
     assert!(open(&f.store, &f.p, &r, Some("codex:slow"))?.is_none());
@@ -2153,12 +2153,23 @@ fn a_full_trail_drops_the_oldest_calls_and_counts_them() -> Result<()> {
             s.spawn(move || (0..150).for_each(|i| f.shell(1, &format!("thread {id} call {i}"))));
         }
     });
-    let all = timeline(&f.store, &f.p, &task)?;
-    let kept = f.did(&task).len() as u64;
-    assert_eq!(
-        all["dropped_tools"].as_u64().unwrap() + kept,
-        total as u64 + 600
-    );
+    let seen = |f: &Fixture, task: &str| {
+        let all = timeline(&f.store, &f.p, task).unwrap();
+        all["dropped_tools"].as_u64().unwrap() + f.did(task).len() as u64
+    };
+    // None is lost. A thread can stall between the two hooks of a call.
+    let made = total as u64 + 600;
+    assert!((made..=made + 4).contains(&seen(&f, &task)));
+
+    // A call that outlasts the log counts as dropped and is listed at its end.
+    let f = Fixture::new(false);
+    f.submit(1, "Fix the timer");
+    f.tool("sender", "PreToolUse", 1, "long", "Bash", "make world");
+    (0..500).for_each(|i| f.shell(1, &format!("call {i} {}", "x".repeat(80))));
+    f.tool("sender", "PostToolUse", 1, "long", "Bash", "make world");
+    let task = f.tasks().remove(0);
+    assert_eq!(f.did(&task).last().unwrap(), "make world ended");
+    assert_eq!(seen(&f, &task), 502);
     Ok(())
 }
 
@@ -3125,5 +3136,401 @@ fn no_spelling_of_a_checkpoint_or_a_session_file_is_kept() -> Result<()> {
     send("'/my dir/brain' checkpoint x --progress SECRETSTEP");
     let all = f.did(&f.only_task()).join("\n") + &f.open("reader").to_string();
     assert!(!all.contains("SECRETSTEP"), "{all}");
+    Ok(())
+}
+
+impl Fixture {
+    /// What a session sees that asks to continue while several tasks are open.
+    fn menu(&self, id: &str) -> Value {
+        let menu = self.open(id);
+        assert_eq!(menu["kind"], "choose", "{menu}");
+        menu
+    }
+    /// Run the command of one menu entry, as this session.
+    fn pick(&self, id: &str, menu: &Value, task: &str) -> Option<Value> {
+        let options = menu["options"].as_array().unwrap();
+        let entry = options.iter().find(|o| o["task"] == task).unwrap();
+        let command = entry["open"].as_str().unwrap();
+        let reference = command.split(' ').find(|w| w.starts_with("h.")).unwrap();
+        open(
+            &self.store,
+            &self.p,
+            reference,
+            Some(&format!("codex:{id}")),
+        )
+        .unwrap()
+    }
+    fn tasks(&self) -> Vec<String> {
+        let rows = list(&self.store, &self.p).unwrap();
+        let names = rows.iter().map(|r| r["task"].as_str().unwrap().to_owned());
+        names.collect()
+    }
+    /// A checkpointed task and an unrelated question, both by earlier sessions.
+    fn two(&self) -> String {
+        self.first();
+        self.event("sender", "Stop", 1, "Saved");
+        self.event(
+            "other",
+            "UserPromptSubmit",
+            1,
+            "quick q: what is a tombstone?",
+        );
+        self.event("other", "Stop", 1, "A marker.");
+        self.get("other")["task"].as_str().unwrap().into()
+    }
+}
+
+// policy: select.menu-facts
+#[test]
+fn a_menu_tells_tasks_apart_whatever_their_first_words_were() -> Result<()> {
+    let f = Fixture::new(true);
+    let question = f.two();
+    f.event("other", "UserPromptSubmit", 2, "Now fix the retry timer");
+    let menu = f.menu("reader");
+    let options = menu["options"].as_array().unwrap();
+    let named = options.iter().find(|o| o["task"] == "retries").unwrap();
+    assert_eq!(named["goal"], "Fix retries");
+    assert_eq!(named["first_request"], "Run the retry test");
+    assert!(named.get("latest_request").is_none(), "it is the first one");
+    assert_eq!(named["last_turn"], "answered");
+    let other = options.iter().find(|o| o["task"] == *question).unwrap();
+    assert_eq!(other["goal"], "quick q: what is a tombstone?");
+    assert_eq!(other["latest_request"], "Now fix the retry timer");
+    assert_eq!(other["last_turn"], "pending", "it was killed");
+    for option in options {
+        assert_eq!(option["client"], "codex");
+        assert_eq!(option["age"], "just now");
+    }
+    assert!(menu.get("more").is_none() && menu.get("list").is_none());
+
+    // The list says the same, and the same again a little later.
+    let rows = list(&f.store, &f.p)?;
+    for (row, option) in rows.iter().zip(options) {
+        for key in [
+            "goal",
+            "first_request",
+            "latest_request",
+            "last_turn",
+            "client",
+        ] {
+            assert_eq!(row.get(key), option.get(key), "{key}");
+        }
+        assert!(row["updated_at"].is_i64() && row.get("age").is_none());
+    }
+    thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(list(&f.store, &f.p)?, rows);
+    Ok(())
+}
+
+// policy: select.menu-size, lookup.size
+#[test]
+fn a_crowded_menu_shortens_every_label_and_counts_the_rest() -> Result<()> {
+    let mut f = Fixture::new(false);
+    let deep = f._dir.path().join("d".repeat(210));
+    fs::create_dir_all(&deep)?;
+    let db = deep.join("journal");
+    f.store = Store::resolve(Some(db.to_str().unwrap()))?;
+    f.store.enroll(&f.p, true)?;
+    let wide = |word: &str| format!("{word} {}", "\u{1f34f}".repeat(180));
+    for i in 0..policy::MENU_SIZE + 3 {
+        let id = format!("s{i}");
+        f.event(&id, "UserPromptSubmit", 1, &wide("first"));
+        let edit = Save {
+            task: format!("{i}{}", "t".repeat(60)),
+            goal: Some(wide("goal")),
+            progress: "Begun".into(),
+            next_step: Some("Finish".into()),
+            status: "active".into(),
+            source: Some(format!("codex:{id}")),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, edit, None)?;
+        f.event(&id, "UserPromptSubmit", 2, &wide("then"));
+    }
+    let menu = f.menu("reader");
+    assert!(menu.to_string().len() < policy::LOOKUP_LIMIT);
+    let options = menu["options"].as_array().unwrap();
+    assert_eq!(options.len(), policy::MENU_SIZE);
+    let length = |v: &Value| v.as_str().unwrap().chars().count();
+    let width = length(&options[0]["goal"]);
+    assert!((80..policy::MENU_LABEL).contains(&width), "{width}");
+    for option in options {
+        for key in ["goal", "first_request", "latest_request"] {
+            assert_eq!(length(&option[key]), width, "{key}");
+        }
+    }
+    assert_eq!(menu["count"], policy::MENU_SIZE + 3);
+    assert_eq!(menu["more"], 3);
+    let list = shell_words::split(menu["list"].as_str().unwrap())?;
+    assert_eq!(
+        list,
+        ["brain", "--db", db.to_str().unwrap(), "resume", "--json"]
+    );
+    Ok(())
+}
+
+// policy: pick.binds, pick.joins, trail.lifetime
+#[test]
+fn the_answer_to_a_menu_and_its_work_land_on_the_chosen_task() -> Result<()> {
+    let f = Fixture::new(true);
+    f.store.allow_transcripts(&f.p, true)?;
+    let question = f.two();
+    let menu = f.menu("reader");
+    f.event("reader", "Stop", 1, "Which one?");
+    let path = json!("/tmp/reader.jsonl");
+    let send = |name: &str, turn: u8, text: &str| {
+        let e = json!({"hook_event_name":name,"cwd":f.p.cwd,"session_id":"reader",
+            "turn_id":format!("t{turn}"),"prompt":text,"last_assistant_message":text,
+            "transcript_path":path});
+        hook(&f.store, "codex", e.to_string().as_bytes());
+    };
+    send("UserPromptSubmit", 2, "What was the first about?");
+    f.tool("reader", "PostToolUse", 2, "a", "Bash", "git log");
+    send("Stop", 2, "The retry test");
+    send(
+        "UserPromptSubmit",
+        3,
+        "That one, and leave the scheduler alone",
+    );
+    f.tool("reader", "PostToolUse", 3, "b", "Bash", "ls src");
+    assert_eq!(f.tasks().len(), 3, "the answer is a note of its own");
+    let stale = f.get("reader")["turn"].as_str().unwrap().to_owned();
+
+    let seen = f.pick("reader", &menu, "retries").unwrap();
+    assert_eq!(seen["task"], "retries");
+    assert_eq!(seen["latest_request"], "Run the retry test");
+    assert_eq!(f.tasks(), ["retries".to_owned(), question.clone()]);
+    f.tool("reader", "PostToolUse", 3, "c", "Bash", "make");
+    send("Stop", 3, "Fixed it");
+    let now = f.look("retries");
+    assert_eq!(now["turns"], 3);
+    assert_eq!(now["first_request"], "Run the retry test");
+    assert_eq!(
+        now["latest_request"],
+        "That one, and leave the scheduler alone"
+    );
+    assert_eq!(now["reported_reply"], "Fixed it");
+    assert_eq!(
+        now["reason"], "newer_request",
+        "the step is older than the answer"
+    );
+    assert!(now["next_step"].is_null());
+    assert_eq!(
+        f.did("retries"),
+        ["git log ended", "ls src ended", "make ended"]
+    );
+    assert_eq!(f.pointers("retries")[0]["path"], path);
+
+    // Each entry is an offer of its own, but only one of them can be taken.
+    assert!(f.pick("reader", &menu, "retries").is_none());
+    assert!(f.pick("reader", &menu, &question).is_none());
+    assert!(f.save(1, Some(&stale)).is_err());
+    let token = f.get("reader")["turn"].as_str().unwrap().to_owned();
+    let edit = Save {
+        task: "retries".into(),
+        expect: 1,
+        status: "done".into(),
+        progress: "Fixed".into(),
+        evidence: Some("test passed".into()),
+        ..Save::default()
+    };
+    checkpoint(&f.store, &f.p, edit, Some(&token))?;
+    let left = f.traces();
+    assert!(
+        !left.contains("git log") && !left.contains("make"),
+        "{left}"
+    );
+    assert!(!f.stored().contains("reader.jsonl"));
+    Ok(())
+}
+
+// policy: pick.untouched
+#[test]
+fn a_menu_without_a_choice_changes_nothing() -> Result<()> {
+    let f = Fixture::new(true);
+    f.two();
+    let before: Vec<_> = f.tasks().iter().map(|t| f.look(t)).collect();
+    let menu = f.menu("reader");
+    let options = menu["options"].as_array().unwrap();
+    assert_eq!(options.len(), 2);
+    let after: Vec<_> = f.tasks().iter().map(|t| f.look(t)).collect();
+    assert_eq!(before, after);
+    f.event("reader", "UserPromptSubmit", 2, "Neither. Write the docs");
+    f.event("reader", "Stop", 2, "Written");
+    assert_eq!(f.tasks().len(), 3);
+    assert_eq!(f.get("reader")["latest_request"], "Neither. Write the docs");
+    for old in &before {
+        assert_eq!(f.look(old["task"].as_str().unwrap()), *old);
+    }
+    Ok(())
+}
+
+// policy: pick.same-checks, open.rechecks, open.same-session, lookup.null
+#[test]
+fn a_choice_passes_the_same_checks_as_a_direct_offer() -> Result<()> {
+    let same = |f: &Fixture| {
+        let menu = f.menu("reader");
+        f.event("reader", "UserPromptSubmit", 2, "The retry one");
+        f.event("direct", "SessionStart", 0, "");
+        let hint = f.event("direct", "UserPromptSubmit", 1, "Resume task retries");
+        let hint = hint.unwrap();
+        let reference = hint.split("--open ").nth(1).unwrap()[..34].to_owned();
+        let direct = open(&f.store, &f.p, &reference, Some("codex:direct"));
+        let mut direct = direct.unwrap().unwrap();
+        let mut picked = f.pick("reader", &menu, "retries").unwrap();
+        for out in [&mut direct, &mut picked] {
+            assert!(out["turn"].take().is_string());
+        }
+        assert_eq!(picked, direct);
+        picked
+    };
+    let f = Fixture::new(true);
+    f.two();
+    assert_eq!(same(&f)["next_step"], "Roll out");
+
+    let f = Fixture::new(true);
+    f.two();
+    f.submit(2, "Stop. Do not touch the clock");
+    let seen = same(&f);
+    assert_eq!(seen["reason"], "newer_unanswered_request");
+    assert!(seen["next_step"].is_null());
+
+    // Work on the task after the menu was shown makes its entry stale. The
+    // other entries are still what the user saw.
+    let f = Fixture::new(true);
+    let question = f.two();
+    let menu = f.menu("reader");
+    assert!(
+        f.pick("other", &menu, "retries").is_none(),
+        "another session"
+    );
+    f.event("reader", "UserPromptSubmit", 2, "The retry one");
+    f.submit(2, "Stop. Do not touch the clock");
+    assert!(f.pick("reader", &menu, "retries").is_none());
+    assert_eq!(f.tasks().len(), 3);
+    assert!(f.pick("reader", &menu, &question).is_some());
+    Ok(())
+}
+
+// policy: pick.lifetime
+#[test]
+fn a_menu_waits_for_the_answer_but_not_for_long_after_it() -> Result<()> {
+    let f = Fixture::new(true);
+    f.two();
+    let menu = f.menu("reader");
+    let wait = |ms: i64| {
+        let db = f.store.init().unwrap();
+        db.execute(
+            "UPDATE session_links SET data=json_set(data,'$.menu.asked',?1) WHERE source='codex:reader'",
+            [now() - ms],
+        )
+        .unwrap();
+    };
+    wait(policy::OFFER_LIFETIME);
+    assert!(f.pick("reader", &menu, "retries").is_none());
+    let late = "Sorry, I was away. The retry one";
+    f.event("reader", "UserPromptSubmit", 2, late);
+    let question = f.tasks().pop().unwrap();
+    wait(policy::OFFER_LIFETIME);
+    assert!(f.pick("reader", &menu, &question).is_none());
+    f.event("reader", "UserPromptSubmit", 3, late);
+    assert!(f.pick("reader", &menu, "retries").is_some());
+
+    // A checkpoint or a new lookup says what the session works on instead.
+    for end in ["save", "lookup"] {
+        let f = Fixture::new(true);
+        let question = f.two();
+        let menu = f.menu("reader");
+        if end == "save" {
+            let edit = Save {
+                task: "docs".into(),
+                goal: Some("Write the docs".into()),
+                progress: "Begun".into(),
+                next_step: Some("Finish".into()),
+                status: "active".into(),
+                source: Some("codex:reader".into()),
+                ..Save::default()
+            };
+            checkpoint(&f.store, &f.p, edit, None)?;
+        } else {
+            let text = "Resume task retries";
+            assert!(f.event("reader", "UserPromptSubmit", 2, text).is_some());
+            // This prompt drops the new offer. The menu must not come back.
+            f.event("reader", "UserPromptSubmit", 3, "Look at the logs first");
+        }
+        assert!(f.pick("reader", &menu, &question).is_none(), "{end}");
+    }
+    Ok(())
+}
+
+// policy: pick.own-turns
+#[test]
+fn a_choice_moves_only_what_this_session_did_since_the_menu() -> Result<()> {
+    // Another session took the answer up as a task of its own.
+    let f = Fixture::new(true);
+    f.two();
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "Something about retries");
+    let answer = f.get("reader")["task"].as_str().unwrap().to_owned();
+    let ask = format!("Resume task {answer}");
+    let hint = f.event("third", "UserPromptSubmit", 1, &ask).unwrap();
+    let reference = hint.split("--open ").nth(1).unwrap()[..34].to_owned();
+    assert!(open(&f.store, &f.p, &reference, Some("codex:third"))?.is_some());
+    let before = f.look(&answer);
+    assert!(f.pick("reader", &menu, "retries").is_some());
+    assert_eq!(f.look(&answer), before);
+    assert_eq!(f.look("retries")["turns"], 1);
+
+    // The user can answer within the turn, when there is no note to move.
+    let f = Fixture::new(true);
+    let question = f.two();
+    let menu = f.menu("reader");
+    assert!(f.pick("reader", &menu, &question).is_some());
+    f.event("reader", "Stop", 1, "It is a marker, as I said");
+    assert_eq!(f.tasks().len(), 2);
+    assert_eq!(f.look(&question)["turns"], 2);
+
+    // Turns from before the menu are not an answer to it.
+    let f = Fixture::new(true);
+    f.two();
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "The retry one");
+    let db = f.store.init()?;
+    db.execute(
+        "UPDATE session_links SET data=json_set(data,'$.menu.shown',?1) WHERE source='codex:reader'",
+        [now() + 60_000],
+    )?;
+    assert!(f.pick("reader", &menu, "retries").is_some());
+    assert_eq!(f.tasks().len(), 3);
+    Ok(())
+}
+
+// policy: pick.joins, note.previous
+#[test]
+fn an_answer_keeps_the_open_request_it_follows() -> Result<()> {
+    let f = Fixture::new(true);
+    f.two();
+    f.submit(2, "Stop. Do not touch the clock");
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "The retry one");
+    f.pick("reader", &menu, "retries").unwrap();
+    let seen = f.look("retries");
+    assert_eq!(seen["previous_request"], "Stop. Do not touch the clock");
+    assert_eq!(seen["reason"], "incomplete_capture");
+    assert!(seen["next_step"].is_null());
+
+    // An answered one stays too, or only the history would have the real work.
+    let f = Fixture::new(true);
+    let question = f.two();
+    f.event("other", "UserPromptSubmit", 2, "Now fix the retry timer");
+    f.event("other", "Stop", 2, "Found the cause");
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "The second one");
+    f.pick("reader", &menu, &question).unwrap();
+    f.event("reader", "Stop", 2, "Fixed");
+    let seen = f.look(&question);
+    assert_eq!(seen["previous_request"], "Now fix the retry timer");
+    assert_eq!(seen["latest_request"], "The second one");
+    assert_eq!(seen["kind"], "draft");
     Ok(())
 }

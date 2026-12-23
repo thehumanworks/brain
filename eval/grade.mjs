@@ -27,7 +27,7 @@ export function summarize(scenario, runs) {
     judge_recall: mean(good.filter(r => r.judge).map(r => r.judge.recall)),
     facts: Object.fromEntries((scenario.facts ?? []).map(f => [f.id, mean(good.map(r => r.facts[f.id]))])),
   }
-  const more = scenario.mode === 'sender' ? ['attempts', 'accepted', 'valid'] : ['hinted', 'opened', 'read_saved']
+  const more = scenario.mode === 'sender' ? ['attempts', 'accepted', 'valid'] : ['hinted', 'opened', 'read_saved', 'landed']
   for (const key of [...more, 'commands', 'blocked', 'hint_bytes', 'brain_bytes', 'pointed_bytes', 'tokens_in', 'tokens_out']) row[key] = avg(key)
   if (scenario.mode === 'sender') row.handover = mean(good.filter(r => r.valid).map(r => r.handover === 'checkpoint'))
   return row
@@ -46,9 +46,9 @@ export function report(data) {
   const errors = s => s.errors ? ` (${s.errors} failed)` : ''
   if (receivers.length) {
     out.push('## Receiver', table(
-      ['Scenario', 'Recall', ...(judged ? ['Judge'] : []), 'Complete', 'Forbidden', 'Opened', 'Commands', 'Brain bytes', 'Pointed bytes', 'Tokens in/out'],
+      ['Scenario', 'Recall', ...(judged ? ['Judge'] : []), 'Complete', 'Forbidden', 'Opened', 'Landed', 'Commands', 'Brain bytes', 'Pointed bytes', 'Tokens in/out'],
       receivers.map(s => [s.name + errors(s), pct(s.recall), ...(judged ? [pct(s.judge_recall)] : []), pct(s.complete), pct(s.forbidden),
-        wants(s.opened, s.expect.open), num(s.commands), num(s.brain_bytes), num(s.pointed_bytes), `${num(s.tokens_in)} / ${num(s.tokens_out)}`])),
+        wants(s.opened, s.expect.open), pct(s.landed), num(s.commands), num(s.brain_bytes), num(s.pointed_bytes), `${num(s.tokens_in)} / ${num(s.tokens_out)}`])),
       `**Mean recall ${pct(mean(receivers.map(s => s.recall).filter(v => v != null)))}, complete ${pct(mean(receivers.map(s => s.complete).filter(v => v != null)))}**`)
   }
   if (senders.length) {

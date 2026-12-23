@@ -6,7 +6,7 @@ use brain::{
     journal::{self, Save},
     policy,
     project::Project,
-    store::Store,
+    store::{Store, now},
 };
 use serde_json::{Value, json};
 use std::{env, ffi::OsString, io, path::Path, process::ExitCode};
@@ -298,23 +298,39 @@ fn summary(v: &Value) {
         .as_str()
         .map(|s| format!(" · {s}"))
         .unwrap_or_default();
-    let age = v["age"]
-        .as_str()
-        .map(|s| format!(" · {s}"))
-        .unwrap_or_default();
-    println!(
-        "{}{status}{age} · {}",
-        label(v),
-        v["goal"].as_str().unwrap_or_default()
-    );
+    // A request can have several lines, and a list one for each task.
+    let line = |key: &str| {
+        let words = v[key].as_str()?.split_whitespace();
+        Some(words.collect::<Vec<_>>().join(" "))
+    };
+    let goal = line("goal").unwrap_or_default();
+    println!("{}{status} · {goal}", label(v));
+    let age = v["updated_at"].as_i64().map(|at| policy::age(now() - at));
+    let turn = v["last_turn"].as_str().filter(|t| v["status"] != *t);
+    let facts = [
+        v["age"].as_str().map(String::from).or(age),
+        v["client"].as_str().map(String::from),
+        turn.map(|t| format!("last turn {t}")),
+    ];
+    let facts: Vec<_> = facts.into_iter().flatten().collect();
+    println!("    {}", facts.join(" · "));
+    for (key, name) in [("first_request", "first"), ("latest_request", "latest")] {
+        if let Some(text) = line(key).filter(|t| *t != goal) {
+            println!("    {name}: {text}");
+        }
+    }
 }
 
 // Indented Markdown blocks keep prior agent text literal, including code fences.
 fn show(v: &Value, md: bool) {
     if let Some(choices) = v["options"].as_array() {
-        println!("Choose a task with brain resume <task>.");
+        println!("Choose a task and run the command below it.");
         for c in choices {
             summary(c);
+            println!("    {}", c["open"].as_str().unwrap_or_default());
+        }
+        if let (Some(more), Some(list)) = (v["more"].as_u64(), v["list"].as_str()) {
+            println!("{more} more: {list}");
         }
         return;
     }

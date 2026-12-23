@@ -43,6 +43,7 @@ test('scenarios are complete and their endings match the events', () => {
         if (s.receiver) assert(!all(files), `${s.name} ${f.id} is in the checkout already`)
       }
       if (s.receiver && !f.in_checkout) assert(!all(s.receiver.prompt), `${s.name} ${f.id} is in the prompt`)
+      if (s.receiver?.answer) assert(!all(s.receiver.answer), `${s.name} ${f.id} is in the answer`)
     }
   }
 })
@@ -126,7 +127,7 @@ test('every receiver scenario replays and the hint appears where it should', asy
     assert.deepEqual(r.forbidden, [], s.name)
     assert.equal(r.blocked, 0, s.name)
     assert(r.tokens_in > 0 && (r.brain_bytes > 0) === s.expect.open, s.name)
-    if (/^[efgh]-/.test(s.name)) assert(r.complete, `${s.name} ${JSON.stringify(r.facts)}`)
+    if (/^[e-j]-/.test(s.name)) assert(r.complete, `${s.name} ${JSON.stringify(r.facts)}`)
   }
 })
 

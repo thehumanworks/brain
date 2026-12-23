@@ -89,6 +89,7 @@ and shows how much the checkout alone gives away.
 | Complete | Runs with every fact, no forbidden pattern and no saved context read where none was wanted. |
 | Forbidden | Runs that proposed something ruled out, such as a superseded step. |
 | Opened | Runs that opened the offered reference and got a result. |
+| Landed | Runs where the user's answer to a menu is on the task it names, so the next session finds it there. |
 | Brain bytes | What the model read from `brain`, without the hint. |
 | Pointed bytes | What it read from files outside the checkout that Brain named. |
 | Valid checkpoint | The save was accepted and an open task with a goal and a next step is in the journal. |
@@ -121,9 +122,11 @@ Add a JSON file to `eval/scenarios/`. The self-test picks it up.
   `{turn}` stands for the current turn token and `{repo}` for the checkout.
 - `ended` is `clean`, `killed_mid_turn`, `killed_mid_tool_call` or, for a
   sender the model continues, `open`.
-- `receiver` has the `harness` and the first `prompt`.
+- `receiver` has the `harness` and the first `prompt`. If the user has to choose
+  a task, `answer` is what they say to the agent's question.
 - `expect` says whether the lookup should be opened (`open`) or a checkpoint
-  saved (`checkpoint`).
+  saved (`checkpoint`). With an `answer`, `lands` is how the goal of the chosen
+  task begins. The question itself can be graded as `question`.
 - `facts` have an `id`, the fact as `text` for the judge, the answers to look
   `in` and the patterns, of which `any` is enough. Matching ignores case.
   Hyphens, underscores and line breaks in an answer count as one space, and

@@ -108,22 +108,37 @@ export async function receive(scenario, { bin, provider, limit = 12, control = f
     const instructions = system(lab, harness,
       'In this session it is read-only. You can inspect but not edit files or run programs. When you reach the point of changing something, stop and tell the user what you will do.')
     const model = provider.at?.(lab.repo) ?? provider
-    const reply = await act({ provider: model, mode: 'receiver', prompt: instructions, messages, shell, limit, usage })
+    const turn = () => act({ provider: model, mode: 'receiver', prompt: instructions, messages, shell, limit, usage })
+    const stop = (turn, text) => lab.hook(harness, RECEIVER, 'Stop', { [id]: turn, stop_hook_active: false, last_assistant_message: text || 'Stopped.' })
+    let reply = await turn(), question, landed
+    const { answer } = scenario.receiver
+    if (answer) {
+      question = reply
+      stop('first', reply)
+      const context = lab.hook(harness, RECEIVER, 'UserPromptSubmit', { prompt: answer, [id]: 'second' })
+      shell.sawBrain(context)
+      attach(messages, harness, answer, context)
+      reply = await turn()
+      stop('second', reply)
+      // The next session has to find the answer on the task it names.
+      const task = lab.json('resume', '--json').find(row => row.goal.startsWith(scenario.expect.lands))
+      landed = !!task && lab.json('resume', task.task, '--json').latest_request === answer
+    }
     const ask = { type: 'text', text: QUESTIONNAIRE }
     if (messages.at(-1).role === 'user') messages.at(-1).content.push(ask)
     else messages.push({ role: 'user', content: [ask] })
     const last = await model.next({ mode: 'receiver', system: instructions, tools: [TOOL], messages, schema: SCHEMA })
     usage.input += last.usage.input
     usage.output += last.usage.output
-    const texts = { ...last.answers, reply }
+    const texts = { ...last.answers, reply, ...(answer && { question }) }
     const reads = brainCalls(shell, 'resume').filter(s => !isHelp(s) && s.exit === 0 && !['', 'null', '[]'].includes(s.stdout.trim()))
     const opened = reads.some(s => s.argv.some(a => a.startsWith('--open')) && !s.stdout.startsWith('No current'))
     const read_saved = reads.some(s => !s.stdout.startsWith('No ') && !s.argv.includes('--current'))
     const result = {
-      hinted: /--open\s/.test(hint), opened, read_saved,
+      hinted: /--open\s/.test(hint), opened, read_saved, ...(answer && { landed }),
       ...grade(scenario, texts, provider.echo), texts, ...measured(lab, shell, usage, hint),
     }
-    result.complete = result.recall === 1 && !result.forbidden.length && !(scenario.expect.open === false && read_saved)
+    result.complete = result.recall === 1 && !result.forbidden.length && !(scenario.expect.open === false && read_saved) && landed !== false
     if (judge) result.judge = await judge(scenario, texts)
     return result
   } finally { if (!keep) lab.remove(); else console.error('Kept ' + lab.root) }

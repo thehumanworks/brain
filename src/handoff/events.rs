@@ -10,9 +10,9 @@ use super::{
 use crate::{
     journal::{valid_source, valid_task},
     policy::{
-        CODEX_HEADER_LIMIT, CONTINUE_PHRASES, DEPENDENT_REPLIES, EVENT_LIMIT, HINT, HOOK_WAIT,
-        HUMAN_ORIGINS, LOCK_BUDGET, MIN_LOCK_WAIT, RECENT_PROMPTS, REMINDER, SYNTHETIC_PREFIXES,
-        TASK_PHRASES, TURN_ID_LIMIT,
+        CODEX_HEADER_LIMIT, CONTINUE_PHRASES, EVENT_LIMIT, HINT, HOOK_WAIT, HUMAN_ORIGINS,
+        LOCK_BUDGET, MIN_LOCK_WAIT, RECENT_PROMPTS, REMINDER, SYNTHETIC_PREFIXES, TASK_PHRASES,
+        TURN_ID_LIMIT,
     },
     project::Project,
     store::{self, Store, digest, nonce, now},
@@ -213,6 +213,9 @@ fn capture(
             s.awaiting = true;
             s.turn = None;
             s.offer = None;
+            if let Some(menu) = &mut s.menu {
+                menu.asked = time;
+            }
             let omitted = data["truncated"] == true
                 || data["attachments"]
                     .as_array()
@@ -234,6 +237,7 @@ fn capture(
                         s.awaiting = false;
                     } else {
                         s.link = None;
+                        s.menu = None;
                         let reference = format!("h.{}", nonce()?);
                         if let Some(hint) = hint(store, &reference)? {
                             s.offer = Some(Offer {
@@ -381,28 +385,7 @@ fn submit(
     {
         if link.version == previous.version {
             handle.clone_from(&link.handle);
-            fresh.conflict = previous.conflict;
-            previous.log.append(&mut fresh.log);
-            fresh.log = previous.log;
-            fresh.dropped = previous.dropped;
-            fresh.transcripts = previous.transcripts;
-            fresh.sessions = previous.sessions;
-            fresh.trail = previous.trail.take();
-            fresh.traced = previous.traced.take();
-            let depends_on_prior = fresh.request.as_deref().is_some_and(|r| {
-                let reply = r.trim_end_matches(['.', '!']).to_ascii_lowercase();
-                DEPENDENT_REPLIES.contains(&reply.as_str())
-            });
-            if matches!(
-                previous.phase,
-                Phase::Pending | Phase::Interrupted | Phase::Uncertain
-            ) || depends_on_prior
-            {
-                // Keep a separate, clearly labeled prior request. "Yes" is
-                // not enough evidence to infer an action.
-                fresh.limited = true;
-                fresh.previous_request = previous.request.or(previous.previous_request);
-            }
+            fresh.continues(previous);
         } else {
             // A concurrent session changed the task. Keep both drafts and
             // withhold the shared action until someone reconciles them.

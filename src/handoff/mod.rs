@@ -10,9 +10,9 @@ mod view;
 
 use crate::{
     journal::{self, Checkpoint, Save},
-    policy::{COMPLETED_NAMES, COMPLETED_WINDOW, OFFER_LIFETIME, TRANSCRIPT_NOTE},
+    policy::{COMPLETED_NAMES, COMPLETED_WINDOW, TRANSCRIPT_NOTE},
     project::Project,
-    store::{self, Store, digest, now},
+    store::{self, Store, now},
 };
 use anyhow::{Context, Result, ensure};
 use records::{Note, Session};
@@ -292,7 +292,8 @@ fn checkpoint_with(
             s.bind(&edit.task, &note);
         }
     }
-    if attach && let (Some(s), Some(source)) = (&session, edit.source.as_ref()) {
+    if attach && let (Some(s), Some(source)) = (&mut session, edit.source.as_ref()) {
+        s.menu = None;
         let mine = s.link.as_ref().and(note.trail.as_deref());
         trail::mark(store, p, source, s, mine, time, false);
         s.put(&tx, p, source, time)?;
@@ -331,38 +332,31 @@ fn edited(
 }
 
 struct Lookup {
-    source: String,
     session: Session,
     entries: Vec<Candidate>,
 }
 
-fn lookup(db: &Connection, p: &Project, reference: &str, time: i64) -> Result<Option<Lookup>> {
+fn lookup(
+    db: &Connection,
+    p: &Project,
+    reference: &str,
+    source: &str,
+    time: i64,
+) -> Result<Option<Lookup>> {
     if !store::enabled(db, p)? {
         return Ok(None);
     }
-    let Some(source) = Session::by_offer(db, p, reference, time)? else {
+    let Some(session) = Session::get(db, p, source, time)? else {
         return Ok(None);
     };
-    let Some(session) = Session::get(db, p, &source, time)? else {
+    let Some((task, selection)) = session.offered(reference, time) else {
         return Ok(None);
     };
-    let Some(offer) = &session.offer else {
-        return Ok(None);
-    };
-    if offer.digest != digest(reference)
-        || !(0..OFFER_LIFETIME).contains(&time.saturating_sub(offer.created))
-    {
+    let entries = select(db, p, source, task, time)?;
+    if entries.is_empty() || stamp(&entries)? != selection {
         return Ok(None);
     }
-    let entries = select(db, p, &source, offer.explicit.as_deref(), time)?;
-    if entries.is_empty() || stamp(&entries)? != offer.selection {
-        return Ok(None);
-    }
-    Ok(Some(Lookup {
-        source,
-        session,
-        entries,
-    }))
+    Ok(Some(Lookup { session, entries }))
 }
 
 pub fn open(
@@ -381,6 +375,9 @@ fn open_with(
     source: Option<&str>,
     between: impl FnOnce() -> Result<()>,
 ) -> Result<Option<Value>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
     if !reference.starts_with("h.") || reference.len() != 34 || store.gap(p) {
         return Ok(None);
     }
@@ -389,12 +386,9 @@ fn open_with(
     };
     let mut pending = {
         let tx = db.transaction()?;
-        let Some(offer) = lookup(&tx, p, reference, now())? else {
+        let Some(offer) = lookup(&tx, p, reference, source, now())? else {
             return Ok(None);
         };
-        if source != Some(offer.source.as_str()) {
-            return Ok(None);
-        }
         offer
     };
     // Do the slow filesystem work without holding a SQLite write lock.
@@ -405,42 +399,54 @@ fn open_with(
     between()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let time = now();
-    let Some(mut checked) = lookup(&tx, p, reference, time)? else {
+    let Some(mut checked) = lookup(&tx, p, reference, source, time)? else {
         return Ok(None);
     };
-    if store.gap(p)
-        || checked.source != pending.source
-        || stamp(&checked.entries)? != stamp(&pending.entries)?
-    {
+    if store.gap(p) || stamp(&checked.entries)? != stamp(&pending.entries)? {
         return Ok(None);
     }
     let s = &mut checked.session;
     s.offer = None;
-    let token = if let [entry] = pending.entries.as_slice() {
-        let n = entry.note.as_ref().context("missing draft")?;
-        s.bind(&entry.handle, n);
+    // Any entry uses up the menu.
+    let menu = s.menu.take();
+    let result = if let [entry] = pending.entries.as_slice() {
         let token = store::nonce()?;
-        s.turn = Some(token.clone());
-        s.join(&tx, p, &checked.source, time)?;
+        // What the user is told about the task does not depend on the way here.
+        let result = entry.automatic(store, p, &token)?;
+        // Another session can have joined since the first read.
+        let note = checked.entries.pop().and_then(|c| c.note);
+        let mut note = note.context("missing draft")?;
+        if let Some(menu) = menu
+            && let Some((joined, trail)) = s.fold(
+                &tx,
+                p,
+                source,
+                menu.shown,
+                (&entry.handle, note.clone()),
+                time,
+            )?
+        {
+            if let (Some(from), Some(to)) = (trail, &joined.trail) {
+                trail::rename(store, p, source, &from, to);
+            }
+            note = joined;
+        }
+        s.bind(&entry.handle, &note);
+        s.turn = Some(token);
+        s.join(&tx, p, source, time)?;
         if store.transcripts(p) {
             // The session may be killed before its next event.
             s.point(&tx, p, time)?;
         }
-        trail::mark(
-            store,
-            p,
-            &checked.source,
-            s,
-            n.trail.as_deref(),
-            time,
-            false,
-        );
-        token
+        let id = note.trail.as_deref();
+        trail::mark(store, p, source, s, id, time, false);
+        result
     } else {
-        String::new()
+        let (result, menu) = view::menu(store, &pending.entries, time)?;
+        s.menu = Some(menu);
+        result
     };
-    let result = view::response(store, p, &pending.entries, &token, time)?;
-    s.put(&tx, p, &checked.source, time)?;
+    s.put(&tx, p, source, time)?;
     tx.commit()?;
     Ok(Some(result))
 }

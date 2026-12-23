@@ -791,14 +791,50 @@ pub(super) fn forget(store: &Store, gone: &Gone) {
         });
         let kept: Vec<_> = keep.collect();
         let named = |line: &Line| matches!(line, Line::Mark(m) if !m.note.is_empty());
-        if !kept.iter().any(named) {
-            remove(&path);
-        } else if draft(&path, &kept).is_some_and(|d| d.persist(&path).is_ok()) {
-            remove_rest(&path, &[]);
+        if kept.iter().any(named) {
+            replace(&path, &kept);
         } else {
-            // Better no history than one that outlives its note.
             remove(&path);
         }
+    }
+}
+
+fn replace(path: &Path, lines: &[Line]) {
+    if draft(path, lines).is_some_and(|d| d.persist(path).is_ok()) {
+        remove_rest(path, &[]);
+    } else {
+        // Better no history than one that outlives its note.
+        remove(path);
+    }
+}
+
+/// What this session did for one note now belongs to another. Call it under the
+/// journal lock.
+pub(super) fn rename(store: &Store, p: &Project, source: &str, from: &str, to: &str) {
+    let path = store.trail(p, source);
+    let (old, new) = both(&path);
+    let mut all: Vec<_> = old.into_iter().chain(new).collect();
+    let mut found = false;
+    for line in &mut all {
+        let Line::Mark(m) = line else { continue };
+        if m.note == from {
+            m.note = to.into();
+            found = true;
+        }
+        if let Some(n) = m.dropped.remove(from) {
+            *m.dropped.entry(to.into()).or_insert(0) += n;
+            found = true;
+        }
+        if let Some(edits) = m.edited.remove(from) {
+            let all = m.edited.entry(to.into()).or_default();
+            edits.files.into_iter().for_each(|e| all.add(e));
+            all.files.sort_by_key(|e| std::cmp::Reverse(e.at));
+            all.more += edits.more;
+            found = true;
+        }
+    }
+    if found {
+        replace(&path, &all);
     }
 }
 

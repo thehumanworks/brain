@@ -62,6 +62,8 @@ BRAIN_BIN="$PWD/target/release/brain" scripts/test-clients
 ```
 
 The suite runs the six ordinary transfers above through real client shells.
+In two
+more, the user picks a task from a menu and the work lands on it.
 It also verifies that three batch modes leave no new notes, that a real edit
 and real commands of each client reach the timeline, and that a killed source
 process preserves its unanswered correction and the command it was running. In
@@ -76,7 +78,7 @@ choose the right action or how much time users will save.
 
 [Handover.tla](../formal/Handover.tla) models two writers, two request
 generations and two readers of one offered reference. `scripts/formal`
-checks eight safety invariants and then removes individual safeguards to
+checks nine safety invariants and then removes individual safeguards to
 require counterexamples. Use `scripts/formal --traces` to inspect them.
 
 [Model assumptions and mapping](../formal/README.md) explain the scope. This

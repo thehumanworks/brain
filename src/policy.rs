@@ -382,6 +382,7 @@ pub fn clauses() -> Vec<Clause> {
     let exact = TASK_PHRASES.map(|words| format!("{} ID", words.join(" ")));
     let exact = listed(&exact.each_ref().map(String::as_str), " or ");
     let menu = count(MENU_SIZE);
+    let offer_time = span(OFFER_LIFETIME);
     clauses! { all, DELIVERY;
         "events.claude" Checked ["[Claude Code](https://code.claude.com/docs/en/hooks)", start]
             "Correlate `prompt_id` with {claude_end}. Use the actual stop message.";
@@ -419,7 +420,13 @@ pub fn clauses() -> Vec<Clause> {
         "select.ambiguous" Checked "A blocked or stale task still counts when deciding whether the choice is ambiguous.";
         "select.no-fallback" Checked "An exact unknown ID never falls back to a different one.";
         "select.menu" Checked "A menu contains at most {menu} entries. It shows up to {MENU_LABEL} characters of \
-            each goal. A list shows up to {DRAFT_LABEL} characters of a note's first request.";
+            each goal and request, and a list up to {DRAFT_LABEL}. The goal of a named task is whole in a list.";
+        "select.menu-facts" Checked "Both show the first request, the latest one if it differs, how the last turn \
+            ended and the client. A named task also has its goal. The JSON list gives the time of the last change \
+            and not an age, so it is the same until a task changes.";
+        "select.menu-size" Checked "If a menu does not fit, all its labels get shorter together and no entry is \
+            left out. With more open tasks than entries, it says how many more there are and gives the exact \
+            command that lists all of them.";
         "select.menu-order" Checked "A menu starts with the most recent work and says how long ago each entry \
             changed.";
         "select.no-recency" Checked "Every open handover within its lifetime counts, however old. Brain never \
@@ -437,6 +444,19 @@ pub fn clauses() -> Vec<Clause> {
             the reference once.";
         "open.same-session" Checked "The recipient must expose its matching native session ID.";
         "open.no-session" Declared "If that ID is missing or ambiguous, use a manual task read.";
+        "pick.binds" Checked "Each entry of a menu has an exact command that opens this task for this session. \
+            One choice uses up the whole menu.";
+        "pick.same-checks" Checked "An entry has to pass the checks of a direct offer. It gives the same record, \
+            with the same review if a request followed the checkpoint.";
+        "pick.joins" Checked "The user's answer to a menu begins a note. The choice moves the turns and tool calls \
+            of that note to the chosen task, after its own, and removes the note. The answer is then the latest \
+            request of the task, and the one before it stays in the record as `previous_request` unless it is \
+            also the first.";
+        "pick.own-turns" Checked "Only a note with nothing but this session's turns since the menu moves. Any \
+            other stays as it is.";
+        "pick.untouched" Checked "Without a choice, nothing changes.";
+        "pick.lifetime" Checked "An entry works for {offer_time} after the menu was shown or after the session's \
+            latest prompt. A new lookup or a checkpoint by this session ends the menu.";
         "open.private" Declared "Treat a reference like private data. Someone with access to the journal \
             already has the ability to read local notes.";
         "lookup.null" Checked "A superseded, consumed or expired lookup yields `null`.";
@@ -620,7 +640,8 @@ pub fn clauses() -> Vec<Clause> {
         "trail.turn" Checked "Each entry belongs to the task and the turn that the session was on, also when \
             the client reports it late or the task gets a name.";
         "trail.limit" Checked "A session keeps up to about {trail_limit} of entries. The oldest go first, and \
-            `dropped_tools` counts them for every reader.";
+            `dropped_tools` counts them for every reader. A call whose start is gone when it ends counts there \
+            and is listed too.";
         "trail.edited" Checked "The names of edited files outlast their entries. A session keeps up to \
             {EDITED_FILES} for each task, the latest first, while all of them fit in {head_limit}. A file whose \
             name is gone still counts in `files_edited_more`, twice if it was edited again later.";

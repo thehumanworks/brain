@@ -3,7 +3,9 @@
 use super::{gate::Excerpt, transcript::Pointer};
 use crate::{
     journal::Traced,
-    policy::{CLEANUP_BATCH, LOG_LIMIT, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME},
+    policy::{
+        CLEANUP_BATCH, DEPENDENT_REPLIES, LOG_LIMIT, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME,
+    },
     project::Project,
     store::{digest, nonce, schema_version},
 };
@@ -21,6 +23,12 @@ pub(super) enum Phase {
     Answered,
     Interrupted,
     Uncertain,
+}
+
+impl Phase {
+    fn unresolved(self) -> bool {
+        matches!(self, Self::Pending | Self::Interrupted | Self::Uncertain)
+    }
 }
 
 /// One request and how it ended. History only, nothing here permits an action.
@@ -131,6 +139,44 @@ impl Note {
             .chain(self.log.iter().map(|t| &t.source))
             .cloned()
             .collect()
+    }
+
+    /// Nothing but what this one session was told and did since then.
+    fn only(&self, source: &str, since: i64) -> bool {
+        !self.conflict
+            && self.dropped == 0
+            && self.sources().iter().all(|s| s == source)
+            && !self.log.is_empty()
+            && self.log.iter().all(|t| t.at >= since)
+    }
+
+    /// Put this note's turns after those of the task they are about.
+    pub fn continues(&mut self, mut previous: Self) {
+        let asked = self.log.iter().filter(|t| t.request.is_some()).count();
+        self.conflict = previous.conflict;
+        previous.log.append(&mut self.log);
+        self.log = previous.log;
+        self.dropped = previous.dropped;
+        previous
+            .transcripts
+            .retain(|t| self.transcripts.iter().all(|own| own.source != t.source));
+        previous.transcripts.append(&mut self.transcripts);
+        self.transcripts = previous.transcripts;
+        self.sessions.append(&mut previous.sessions);
+        self.trail = previous.trail;
+        self.traced = previous.traced;
+        let depends_on_prior = self.request.as_deref().is_some_and(|r| {
+            let reply = r.trim_end_matches(['.', '!']).to_ascii_lowercase();
+            DEPENDENT_REPLIES.contains(&reply.as_str())
+        });
+        // Only the first request after it can leave the previous one open.
+        if asked == 1 && (previous.phase.unresolved() || depends_on_prior) {
+            // Keep a separate, clearly labeled prior request. "Yes" is
+            // not enough evidence to infer an action.
+            self.limited = true;
+            self.partial = true;
+            self.previous_request = previous.request.or(previous.previous_request);
+        }
     }
 
     pub fn gone(&self, project: &str) -> Option<Gone> {
@@ -360,6 +406,22 @@ pub(super) struct Offer {
     pub created: i64,
 }
 
+/// One entry of a menu, which its reference opens like a direct offer.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Choice {
+    pub digest: String,
+    pub handle: String,
+    pub selection: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Menu {
+    pub shown: i64,
+    /// When it was shown, or the latest prompt since. That can be the answer.
+    pub asked: i64,
+    pub choices: Vec<Choice>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct Session {
     pub armed: bool,
@@ -367,6 +429,9 @@ pub(super) struct Session {
     pub reminded: bool,
     pub link: Option<Binding>,
     pub offer: Option<Offer>,
+    /// Unlike an offer it outlives the turn, because the user has to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu: Option<Menu>,
     pub turn: Option<String>,
     pub awaiting: bool,
     pub ambiguous: bool,
@@ -465,19 +530,49 @@ impl Session {
         Ok(())
     }
 
-    pub fn by_offer(
-        db: &Connection,
+    /// The task and the selection behind a reference this session was given.
+    pub fn offered(&self, reference: &str, now: i64) -> Option<(Option<&str>, &str)> {
+        let key = digest(reference);
+        let fresh = |since: i64| (0..OFFER_LIFETIME).contains(&now.saturating_sub(since));
+        if let Some(o) = &self.offer {
+            return (o.digest == key && fresh(o.created))
+                .then_some((o.explicit.as_deref(), &o.selection));
+        }
+        let menu = self.menu.as_ref().filter(|m| fresh(m.asked))?;
+        let choice = menu.choices.iter().find(|c| c.digest == key)?;
+        Some((Some(&choice.handle), &choice.selection))
+    }
+
+    /// The user answered a menu, which began a note of its own. If it holds
+    /// nothing else, it becomes the latest part of the chosen task. Returns the
+    /// joined note and the trail of the one that is gone.
+    pub fn fold(
+        &self,
+        tx: &Transaction,
         p: &Project,
-        reference: &str,
+        source: &str,
+        shown: i64,
+        (task, chosen): (&str, Note),
         now: i64,
-    ) -> Result<Option<String>> {
-        Ok(db
-            .query_row(
-                "SELECT source FROM session_links WHERE project=?1 AND offer=?2 AND updated>?3",
-                params![p.key(), digest(reference), now - OFFER_LIFETIME],
-                |r| r.get(0),
-            )
-            .optional()?)
+    ) -> Result<Option<(Note, Option<String>)>> {
+        let draft = self.link.as_ref().filter(|l| l.handle.starts_with('@'));
+        let Some(link) = draft.filter(|l| l.handle != task) else {
+            return Ok(None);
+        };
+        let answer = Note::read(tx, p, &link.handle, now)?;
+        let Some(mut note) = answer.filter(|n| n.version == link.version && n.only(source, shown))
+        else {
+            return Ok(None);
+        };
+        let trail = note.trail.take();
+        let first = chosen.first_request().map(|(r, _)| r);
+        let before = chosen.request.clone().filter(|r| Some(r) != first);
+        note.continues(chosen);
+        // "The second one" says less about the task than what it follows.
+        note.previous_request = note.previous_request.or(before);
+        note.save(tx, p, task, now)?;
+        remove_draft(tx, p, &link.handle)?;
+        Ok(Some((note, trail)))
     }
 
     pub fn by_turn(db: &Connection, p: &Project, token: &str, now: i64) -> Result<Option<String>> {
