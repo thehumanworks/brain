@@ -89,7 +89,7 @@ Version 0.4.0 installed four hooks. There are now two more, `PreToolUse` and
 and approve them in `/hooks`. The four others keep their place and their
 approval. Until you approve the new ones, everything else works as before.
 
-The version after 0.5.0 adds no hook, so there is nothing new to approve. Run
+Version 0.6.0 adds no hook, so there is nothing new to approve. Run
 `brain install` to update the two skills. It reads journals of 0.4.0 and 0.5.0
 as they are, and those versions can still use a journal it has written. They do not
 know the history files, and 0.4.0 drops the turns of a task that it changes.
