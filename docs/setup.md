@@ -60,6 +60,11 @@ Commands and file names of a session are in a private file beside the journal,
 named `index.db.tasks.trail-…`. Brain removes it with the notes it belongs to.
 `brain uninstall --here` removes those of the project.
 
+The turns of each task are in a file named `index.db.tasks.history-…`, with an older
+half that ends in `.old`. Both together take up to about 1 MiB. They follow the
+same rules. You can delete such a file at any time. Brain then shows the turns that the
+journal has.
+
 An explicit path is pinned in newly installed adapters. Existing custom pins
 are retained when no override is supplied. Use the same base path for the
 CLI, enrollment and all participating clients. Never put credentials in file
@@ -83,6 +88,13 @@ Version 0.4.0 installed four hooks. There are now two more, `PreToolUse` and
 `PostToolUse`, which record commands and edited files. Run `brain install --codex`
 and approve them in `/hooks`. The four others keep their place and their
 approval. Until you approve the new ones, everything else works as before.
+
+The version after 0.5.0 adds no hook, so there is nothing new to approve. Run
+`brain install` to update the two skills. It reads journals of 0.4.0 and 0.5.0
+as they are, and those versions can still use a journal it has written. They do not
+know the history files. If you go back to one of them, a task that it completes
+leaves its file behind. Run `brain uninstall --here` with the newer version first,
+or delete the files named `index.db.tasks.history-…`.
 
 A one-use lookup rechecks the saved reference and writes its consumption
 to SQLite. The default workspace-write sandbox can read a home-directory

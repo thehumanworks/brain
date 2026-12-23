@@ -9,17 +9,23 @@ use std::path::{Path, PathBuf};
 use std::{env, fs, io};
 use tempfile::NamedTempFile;
 
-/// Name, current text and the digest of the text that 0.4.0 installed.
-const SKILLS: [(&str, &str, &str); 2] = [
+/// Name, current text and the digests of what 0.4.0 and 0.5.0 installed.
+const SKILLS: [(&str, &str, [&str; 2]); 2] = [
     (
         "brain-resume",
         include_str!("../skills/brain-resume/SKILL.md"),
-        "b9c2b197db91a9ebb03eb28d4074464ff47cf0df376e46e0df597e0a654d25aa",
+        [
+            "b9c2b197db91a9ebb03eb28d4074464ff47cf0df376e46e0df597e0a654d25aa",
+            "8943e9cc4cac8be16e10ed420a804c226932a088864733dbe7dc2be0866a8e45",
+        ],
     ),
     (
         "brain-checkpoint",
         include_str!("../skills/brain-checkpoint/SKILL.md"),
-        "5e45d348041b59eb3757fcb30b14d1e9d3643c4611a872273b27a7fb6631192a",
+        [
+            "5e45d348041b59eb3757fcb30b14d1e9d3643c4611a872273b27a7fb6631192a",
+            "c8d6be60788bd950ab821e2ac057cd433f152978a3d152e247dcb03797cf0377",
+        ],
     ),
 ];
 
@@ -217,7 +223,8 @@ fn plan(
         }
         let mut file = FileEdit::load(skill.join("SKILL.md"))?;
         let before = file.before.as_deref();
-        let owned = before.is_some_and(|text| text == content || fingerprint(text) == released);
+        let owned =
+            before.is_some_and(|text| text == content || released.contains(&&*fingerprint(text)));
         file.managed(action, owned, content.to_owned())?;
         edits.push(file);
     }

@@ -341,6 +341,52 @@ fn replaces_unedited_files_from_the_previous_release() {
     home.write(PI, &plain);
     home.run(&["uninstall", "--pi"]);
     assert!(!home.file(PI).exists());
+    // Only the skills changed since 0.5.0, so nobody has to approve a hook again.
+    for agent in ["claude", "codex", "pi"] {
+        let home = Home::new();
+        let install = format!("--{agent}");
+        home.run(&["install", &install]);
+        let dir = if agent == "pi" {
+            ".pi/agent".into()
+        } else {
+            format!(".{agent}")
+        };
+        let hooks = match agent {
+            "claude" => CLAUDE,
+            "codex" => CODEX,
+            _ => PI,
+        };
+        let before = home.read(hooks);
+        let skill = |name: &str| format!("{dir}/skills/{name}/SKILL.md");
+        let released = [
+            (
+                skill("brain-resume"),
+                include_str!("fixtures/install/brain-resume-v0.5.txt"),
+            ),
+            (
+                skill("brain-checkpoint"),
+                include_str!("fixtures/install/brain-checkpoint-v0.5.txt"),
+            ),
+        ];
+        let current = released.each_ref().map(|(path, _)| home.read(path));
+        for (path, text) in &released {
+            home.write(path, text);
+        }
+        let said = home.fails(&["install", "--check", &install]);
+        assert!(said.contains("out of date"), "{said}");
+        let said = home.run(&["install", &install]);
+        assert!(!said.contains("hook commands"), "{said}");
+        assert_eq!(home.read(hooks), before);
+        for ((path, text), current) in released.iter().zip(&current) {
+            assert_ne!(current, text);
+            assert_eq!(home.read(path), *current);
+        }
+        // One that the user edited stays.
+        let own = format!("{}Mine.\n", released[0].1);
+        home.write(&released[0].0, &own);
+        home.fails(&["install", &install]);
+        assert_eq!(home.read(&released[0].0), own);
+    }
     let edited = plain + "// local edit\n";
     home.write(PI, &edited);
     home.fails(&["install", "--pi"]);
