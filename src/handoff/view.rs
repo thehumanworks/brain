@@ -1,6 +1,8 @@
 //! Build the same decision for a manual read and a hook. Only a historical
 //! read can expose a superseded next step.
 use super::{
+    history::Story,
+    outline::Reader,
     records::{Choice, Menu, Note, Phase},
     trail::Trail,
 };
@@ -299,26 +301,20 @@ impl Candidate {
         Ok(out)
     }
 
-    /// Everything Brain still has about the task, in time order. Superseded next
-    /// steps stay out of it. A reader has to pin a revision to see one.
-    pub fn timeline(&self, revisions: &[Checkpoint]) -> Vec<Value> {
-        let log = self.note.iter().flat_map(|n| &n.log).map(|t| {
-            let mut entry = json!({"type":"turn","at":t.at,"source":t.source,"request":t.request,
-                "reply":t.reply,"end":t.end,"shortened":t.shortened});
-            if t.request.is_none() {
-                // The session was only asked to continue.
-                entry.as_object_mut().unwrap().remove("request");
-            }
-            (t.at, entry)
-        });
-        let saves = revisions.iter().map(|c| {
-            let entry = json!({"type":"checkpoint","at":c.recorded_at,"revision":c.revision,
-                "status":c.status,"progress":c.progress,"evidence":c.evidence,"source":c.source});
-            (c.recorded_at, entry)
-        });
-        let mut all: Vec<_> = log.chain(saves).chain(self.trail.entries()).collect();
-        all.sort_by_key(|(at, _)| *at);
-        all.into_iter().map(|(_, entry)| entry).collect()
+    /// The whole history of the task, for the reads that show it.
+    pub fn reader<'a>(
+        &'a self,
+        store: &'a Store,
+        p: &Project,
+        saves: &'a [Checkpoint],
+    ) -> Reader<'a> {
+        Reader {
+            store,
+            task: &self.handle,
+            trail: &self.trail,
+            story: Story::of(store, p, self.note.as_ref(), &self.trail),
+            saves,
+        }
     }
 
     /// Some client's session file is on record and the project still allows it.

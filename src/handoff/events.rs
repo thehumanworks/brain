@@ -2,7 +2,8 @@
 //! reminder can enter privileged context. Keep prompt text and task data out of it.
 use super::{
     gate::{Excerpt, HookOutput},
-    records::{self, Note, Offer, Phase, Session, Turn},
+    history::{self, Event},
+    records::{self, Gone, Note, Offer, Phase, Session, Turn},
     trail,
     transcript::Pointer,
     view::{command, select, stamp},
@@ -280,7 +281,7 @@ fn capture(
                         log: vec![turn],
                         ..Note::default()
                     };
-                    submit(&tx, p, &mut s, note, time)?;
+                    submit(store, &tx, p, &mut s, note, time)?;
                 }
             }
             // Pi drops the hint from a long prompt or one with attachments.
@@ -334,13 +335,15 @@ fn capture(
                     n.answer = Some(text);
                     shortened = limited || data["truncated"] == true;
                     n.partial |= shortened;
-                    n.head = head;
+                    n.head.clone_from(&head);
                 }
                 if n.phase != Phase::Answered {
                     // An eventual reply must not revive the interrupted step.
                     n.covered_revision = None;
                 }
                 n.finish(time, source, repeat, shortened);
+                let event = (Event::Ended, time, head.as_deref());
+                history::record(store, p, &mut n, event, Default::default())?;
                 n.source = Some(source.into());
                 n.sessions.insert(source.into());
                 n.save(&tx, p, &handle, time)?;
@@ -359,7 +362,7 @@ fn capture(
     let working = s.link.is_some() || s.offer.is_some();
     s.transcript = transcript.filter(|_| working && store.transcripts(p));
     s.point(&tx, p, time)?;
-    trail::tidy(store, &gone, time);
+    tidy(store, &tx, &gone, time);
     if name == "UserPromptSubmit" {
         let note = match &s.link {
             Some(link) => Note::read(&tx, p, &link.handle, time)?.and_then(|n| n.trail),
@@ -372,7 +375,21 @@ fn capture(
     Ok(output)
 }
 
+/// Follow the journal's own cleanup, under its lock.
+pub(super) fn tidy(store: &Store, tx: &Transaction, gone: &[Gone], now: i64) {
+    gone.iter().for_each(|note| forget(store, note));
+    trail::sweep(store, now);
+    history::sweep(store, tx, now);
+}
+
+/// Delete what a note has beside the journal.
+pub(super) fn forget(store: &Store, note: &Gone) {
+    history::forget(store, &note.project, &note.note);
+    trail::forget(store, note);
+}
+
 fn submit(
+    store: &Store,
     tx: &Transaction,
     p: &Project,
     s: &mut Session,
@@ -396,6 +413,9 @@ fn submit(
     }
     fresh.sessions.extend(fresh.source.clone());
     fresh.partial = fresh.limited;
+    let head = fresh.head.clone();
+    let event = (Event::Began, time, head.as_deref());
+    history::record(store, p, &mut fresh, event, Default::default())?;
     fresh.save(tx, p, &handle, time)?;
     s.bind(&handle, &fresh);
     s.turn = Some(nonce()?);

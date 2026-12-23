@@ -1,13 +1,13 @@
 //! Small, replaceable notes. SQLite indexes the lookup keys. Everything else is
 //! typed JSON so an event updates one complete snapshot, never half a turn.
-use super::{gate::Excerpt, transcript::Pointer};
+use super::{gate::Excerpt, history, transcript::Pointer};
 use crate::{
     journal::Traced,
     policy::{
         CLEANUP_BATCH, DEPENDENT_REPLIES, LOG_LIMIT, NOTE_LIFETIME, OFFER_LIFETIME, TURN_LIFETIME,
     },
     project::Project,
-    store::{digest, nonce, schema_version},
+    store::{Store, digest, nonce, schema_version},
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -81,8 +81,9 @@ pub(super) struct Note {
     /// after the session has moved on and the log has dropped its turns.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub sessions: BTreeSet<String>,
-    /// Marks this note's tool calls in the trails of its sessions. The handle
-    /// can change and a task ID outlives its history.
+    /// Marks this note's tool calls in the trails of its sessions and names the
+    /// file with all its turns. The handle can change and a task ID outlives
+    /// its history.
     #[serde(default)]
     pub trail: Option<String>,
     /// Edited files that a checkpoint did not name. As metadata of the
@@ -91,7 +92,7 @@ pub(super) struct Note {
     pub traced: Option<Traced>,
 }
 
-/// A note whose text is gone, so its tool calls must go too.
+/// A note whose text is gone, so its turns and tool calls must go too.
 pub(super) struct Gone {
     pub project: String,
     pub note: String,
@@ -237,16 +238,33 @@ impl Note {
             .find_map(|t| Some((t.request.as_ref()?, t.shortened)))
     }
 
+    /// Every turn ever taken, also those that the note no longer has.
     pub fn turns(&self) -> usize {
         self.log.len() + self.dropped
+    }
+
+    /// The turns of the note with their numbers. The first one kept is taken to
+    /// be the first of all, the others are the latest.
+    pub fn numbered(&self) -> impl Iterator<Item = (usize, &Turn)> {
+        let pinned = self.log.first().is_some_and(|t| t.request.is_some());
+        let turns = self.log.iter().enumerate();
+        turns.map(move |(i, t)| match i {
+            0 if pinned => (1, t),
+            i => (i + 1 + self.dropped, t),
+        })
+    }
+
+    pub fn id(&mut self) -> Result<String> {
+        if self.trail.is_none() {
+            self.trail = Some(nonce()?[..16].into());
+        }
+        Ok(self.trail.clone().unwrap_or_default())
     }
 
     pub fn save(&mut self, tx: &Transaction, p: &Project, handle: &str, now: i64) -> Result<()> {
         self.trim()?;
         self.version = nonce()?;
-        if self.trail.is_none() {
-            self.trail = Some(nonce()?[..16].into());
-        }
+        self.id()?;
         self.updated = now;
         tx.execute("INSERT INTO handoffs(project,handle,updated,data) VALUES (?1,?2,?3,?4)
                     ON CONFLICT(project,handle) DO UPDATE SET updated=excluded.updated, data=excluded.data",
@@ -548,7 +566,7 @@ impl Session {
     /// joined note and the trail of the one that is gone.
     pub fn fold(
         &self,
-        tx: &Transaction,
+        (tx, store): (&Transaction, &Store),
         p: &Project,
         source: &str,
         shown: i64,
@@ -564,14 +582,25 @@ impl Session {
         else {
             return Ok(None);
         };
+        let turns = history::turns(store, p, &note);
         let trail = note.trail.take();
+        let earlier = chosen.turns();
         let first = chosen.first_request().map(|(r, _)| r);
         let before = chosen.request.clone().filter(|r| Some(r) != first);
         note.continues(chosen);
         // "The second one" says less about the task than what it follows.
         note.previous_request = note.previous_request.or(before);
+        let turns = turns.into_iter().map(|mut told| {
+            told.n += earlier;
+            (told.n, told)
+        });
+        let event = (history::Event::None, now, None);
+        history::record(store, p, &mut note, event, turns.collect())?;
         note.save(tx, p, task, now)?;
         remove_draft(tx, p, &link.handle)?;
+        if let Some(id) = &trail {
+            history::forget(store, p.key(), id);
+        }
         Ok(Some((note, trail)))
     }
 

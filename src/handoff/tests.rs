@@ -10,6 +10,10 @@ fn hook(store: &Store, harness: &str, input: impl Read) -> Option<String> {
     super::hook(store, harness, input).map(|out| out.to_string())
 }
 
+fn timeline(store: &Store, p: &Project, task: &str) -> Result<Value> {
+    past(store, p, task, &Past::Timeline)
+}
+
 struct Fixture {
     _dir: TempDir,
     store: Store,
@@ -1387,11 +1391,8 @@ fn a_full_history_drops_old_turns_but_never_the_first() -> Result<()> {
     assert!(dropped > 20);
     assert_eq!(seen["turns"], 30);
     let all = timeline(&f.store, &f.p, seen["task"].as_str().unwrap())?;
-    assert_eq!(all["dropped"], dropped);
-    assert_eq!(
-        all["timeline"].as_array().unwrap().len() as u64 + dropped,
-        30
-    );
+    // They left the journal, not the history.
+    assert_eq!(all["dropped"], 0);
     assert_eq!(f.open("reader")["dropped"], dropped);
 
     // One-word turns count with their metadata.
@@ -2016,11 +2017,30 @@ impl Fixture {
             .filter(|f| f.to_str().unwrap().contains(".trail-"))
             .collect()
     }
+    /// These turns, following the command for the rest of each read.
+    fn pages(&self, task: &str, range: &str) -> Vec<Value> {
+        let mut all = Vec::new();
+        let mut range = range.to_owned();
+        loop {
+            let turns = Past::Turns(Range::parse(&range).unwrap());
+            let page = past(&self.store, &self.p, task, &turns).unwrap();
+            assert!(page.to_string().len() < policy::TIMELINE_LIMIT);
+            let entries = page["timeline"].as_array().unwrap();
+            assert!(!entries.is_empty());
+            all.extend(entries.clone());
+            let Some(rest) = page["rest"].as_str() else {
+                return all;
+            };
+            let words = shell_words::split(rest).unwrap();
+            assert_eq!(words[words.len() - 5..][..3], ["resume", task, "--turns"]);
+            range.clone_from(&words[words.len() - 2]);
+        }
+    }
     /// The commands and files of one task, oldest first.
     fn did(&self, task: &str) -> Vec<String> {
-        let all = timeline(&self.store, &self.p, task).unwrap();
-        let entries = all["timeline"].as_array().unwrap().iter();
+        let entries = self.pages(task, "0-9999");
         entries
+            .iter()
             .filter(|e| e["type"] == "tool")
             .map(|e| match e["command"].as_str() {
                 Some(command) => format!("{command} {}", e["phase"].as_str().unwrap()),
@@ -3537,5 +3557,851 @@ fn an_answer_keeps_the_open_request_it_follows() -> Result<()> {
     assert_eq!(seen["previous_request"], "Now fix the retry timer");
     assert_eq!(seen["latest_request"], "The second one");
     assert_eq!(seen["kind"], "draft");
+    Ok(())
+}
+
+/// Every turn of a task, in the file beside the journal.
+impl Fixture {
+    fn histories(&self) -> Vec<PathBuf> {
+        let files = fs::read_dir(self._dir.path()).unwrap();
+        let files = files.map(|f| f.unwrap().path());
+        files
+            .filter(|f| f.to_str().unwrap().contains(".history-"))
+            .collect()
+    }
+    /// The current file of the only task.
+    fn history(&self) -> PathBuf {
+        let mut files = self.histories();
+        files.retain(|f| !f.to_str().unwrap().ends_with(".old"));
+        assert_eq!(files.len(), 1, "{files:?}");
+        files.remove(0)
+    }
+    /// Every byte Brain keeps, with the journal and what is beside it.
+    fn disk(&self) -> String {
+        let mut all = String::new();
+        for file in fs::read_dir(self._dir.path()).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_file() {
+                all += &String::from_utf8_lossy(&fs::read(path).unwrap());
+            }
+        }
+        all
+    }
+    fn turn(&self, task: &str, n: usize) -> Vec<Value> {
+        self.pages(task, &n.to_string())
+    }
+    fn search(&self, task: &str, text: &str) -> Value {
+        past(&self.store, &self.p, task, &Past::Search(text)).unwrap()
+    }
+    /// Run a command that Brain printed. It has to be complete as it is.
+    fn follow(&self, command: &Value) -> Value {
+        let words = shell_words::split(command.as_str().unwrap()).unwrap();
+        let words: Vec<_> = words.iter().map(|w| &**w).collect();
+        let [
+            "brain",
+            "--db",
+            path,
+            "resume",
+            task,
+            "--turns",
+            range,
+            "--json",
+        ] = words[..]
+        else {
+            panic!("{words:?}")
+        };
+        assert_eq!(Store::resolve(Some(path)).unwrap().path, self.store.path);
+        let range = Range::parse(range).unwrap();
+        past(&self.store, &self.p, task, &Past::Turns(range)).unwrap()
+    }
+    fn draft(&self) -> String {
+        self.get("sender")["task"].as_str().unwrap().into()
+    }
+}
+
+fn named(entries: &[Value], kind: &str) -> Vec<Value> {
+    let found = entries.iter().filter(|e| e["type"] == kind);
+    found.cloned().collect()
+}
+
+fn entries(read: &Value) -> Vec<Value> {
+    read["timeline"].as_array().unwrap().clone()
+}
+
+// policy: outline.fit, outline.commands, outline.checkpoints, outline.turns
+// policy: search.scope, search.hits, history.file
+#[test]
+fn every_turn_of_a_long_session_can_be_found_and_read() -> Result<()> {
+    let f = Fixture::new(true);
+    let filler = "look again at the timer and its fallback ".repeat(80);
+    for turn in 1..=60u8 {
+        let start = match turn {
+            1 => "The retry fires twice.",
+            12 => "Never change the Public API of retry.py.",
+            _ => "Next.",
+        };
+        f.submit(turn, &format!("{start} Request {turn}. {filler}"));
+        f.shell(turn, &format!("pytest tests/case_{turn}.py"));
+        f.edit(turn, &[&format!("src/part_{turn}.py")]);
+        let start = match turn {
+            20 => "The monotonic clock was a dead end.",
+            _ => "Done.",
+        };
+        let reply = format!(
+            "{start} Reply {turn}. {}",
+            "I traced both paths. ".repeat(90)
+        );
+        f.event("sender", "Stop", turn, &reply);
+        if turn == 30 || turn == 31 {
+            let edit = Save {
+                next_step: Some("HIDDEN STEP".into()),
+                task: "retries".into(),
+                expect: i64::from(turn) - 30,
+                goal: Some("Fix retries".into()),
+                progress: format!("Progress {turn}"),
+                source: Some("codex:sender".into()),
+                ..Save::default()
+            };
+            checkpoint(&f.store, &f.p, edit, None)?;
+        }
+    }
+    let note = f.note("retries");
+    assert!(note.dropped > 40, "the journal alone has lost most of them");
+
+    let read = timeline(&f.store, &f.p, "retries")?;
+    assert!(read.to_string().len() < policy::TIMELINE_LIMIT);
+    assert_eq!(read["outline"], true);
+    assert_eq!(read["turns"], 60);
+    assert_eq!(read["dropped"], 0);
+    let all = entries(&read);
+    let turns = named(&all, "turn");
+    let numbers: Vec<_> = turns.iter().map(|t| t["turn"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, (1..=60).collect::<Vec<_>>());
+    let full = |t: &&Value| t["shortened"].is_boolean();
+    assert!(full(&&turns[0]) && full(&&turns[59]) && full(&&turns[58]));
+    assert!(turns.iter().filter(full).count() < 10);
+    for t in turns.iter().filter(|t| !full(t)) {
+        let n = t["turn"].as_u64().unwrap();
+        assert_eq!(t["commands"], 1);
+        assert_eq!(t["files"], json!([format!("src/part_{n}.py")]));
+        let whole = &entries(&f.follow(&t["read"]))[0];
+        assert_eq!(whole["turn"], n);
+        for text in ["request", "reply"] {
+            let short = t[text].as_str().unwrap().strip_suffix('…').unwrap();
+            assert!(short.chars().count() >= 40);
+            assert!(whole[text].as_str().unwrap().starts_with(short));
+        }
+    }
+    assert!(
+        turns[11]["request"]
+            .as_str()
+            .unwrap()
+            .contains("Public API")
+    );
+    assert!(turns[19]["reply"].as_str().unwrap().contains("dead end"));
+    let saves = named(&all, "checkpoint");
+    assert_eq!(saves.len(), 2);
+    assert_eq!(
+        (&saves[0]["after"], &saves[1]["after"]),
+        (&json!(30), &json!(31))
+    );
+    assert_eq!(saves[0]["progress"], "Progress 30");
+
+    // The words were typed in another case.
+    for (text, n, place) in [
+        ("public api", 12, "request"),
+        ("DEAD END", 20, "reply"),
+        ("case_33", 33, "command"),
+        ("part_44", 44, "file"),
+    ] {
+        let found = f.search("retries", text);
+        let hits = found["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{text} {found}");
+        assert_eq!(
+            (&hits[0]["turn"], &hits[0]["in"]),
+            (&json!(n), &json!(place))
+        );
+        let snippet = hits[0]["text"].as_str().unwrap();
+        assert!(snippet.to_lowercase().contains(&text.to_lowercase()));
+        assert!(snippet.chars().count() <= policy::SNIPPET_LIMIT);
+        assert_eq!(entries(&f.follow(&hits[0]["read"]))[0]["turn"], n);
+        assert_eq!(found["more"], 0);
+    }
+    // No pattern, and nothing that only a checkpoint says.
+    for none in ["public.api", "HIDDEN STEP", "Progress 30"] {
+        assert!(
+            f.search("retries", none)["hits"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(past(&f.store, &f.p, "retries", &Past::Search("  ")).is_err());
+    let many = f.search("retries", "Request ");
+    assert_eq!(many["hits"].as_array().unwrap().len(), policy::SEARCH_HITS);
+    assert_eq!(many["more"], 60 - policy::SEARCH_HITS);
+    assert_eq!(entries(&f.follow(&many["rest"]))[0]["turn"], 21);
+
+    // A range that does not fit goes on where it stopped.
+    let part = past(
+        &f.store,
+        &f.p,
+        "retries",
+        &Past::Turns(Range::parse("13-40")?),
+    )?;
+    assert!(part["rest"].is_string());
+    let pages = f.pages("retries", "13-40");
+    let turns = named(&pages, "turn");
+    let numbers: Vec<_> = turns.iter().map(|t| t["turn"].as_u64().unwrap()).collect();
+    assert_eq!(numbers, (13..=40).collect::<Vec<_>>());
+    assert_eq!(named(&pages, "tool").len(), 2 * 28);
+    assert_eq!(named(&pages, "checkpoint").len(), 2);
+    assert!(turns[0]["request"].as_str().unwrap().len() > 3000);
+    for read in [json!(pages), read, many] {
+        assert!(!read.to_string().contains("HIDDEN STEP"));
+    }
+    assert!(past(&f.store, &f.p, "retries", &Past::Turns(Range::parse("61")?)).is_err());
+    for bad in ["", "a", "5-3", "-3", "3-", "1+-2", "1 - 2"] {
+        assert!(Range::parse(bad).is_err(), "{bad}");
+    }
+    Ok(())
+}
+
+// policy: outline.fit, outline.commands
+#[test]
+fn an_outline_of_very_many_turns_groups_the_oldest() -> Result<()> {
+    let f = Fixture::new(false);
+    for turn in 1..=250u8 {
+        f.submit(turn, &format!("Request {turn} {}", "\"x\" ".repeat(40)));
+        f.shell(turn, &format!("make {turn} || exit"));
+        f.event("sender", "Stop", turn, &format!("Reply {turn}"));
+    }
+    let read = timeline(&f.store, &f.p, &f.draft())?;
+    assert!(read.to_string().len() < policy::TIMELINE_LIMIT);
+    let all = entries(&read);
+    let ranges = named(&all, "range");
+    assert!(!ranges.is_empty());
+    let mut next = 1;
+    for entry in &all {
+        if entry["type"] == "turn" {
+            assert_eq!(entry["turn"], next);
+            next += 1;
+            continue;
+        }
+        let count = entry["count"].as_u64().unwrap();
+        assert_eq!(entry["turns"], format!("{next}-{}", next + count - 1));
+        assert_eq!(entry["commands"], count);
+        assert_eq!(entries(&f.follow(&entry["read"]))[0]["turn"], next);
+        next += count;
+    }
+    assert_eq!(next, 251);
+    Ok(())
+}
+
+// policy: history.digest
+#[test]
+fn what_was_done_in_a_turn_outlives_the_trail() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Start");
+    f.event("sender", "Stop", 1, "Started");
+    f.submit(2, "Fix the timer");
+    f.shell(2, "make early");
+    f.edit(2, &["src/timer.py"]);
+    f.event("sender", "Stop", 2, "Fixed");
+    let task = f.draft();
+    for turn in 3..=6 {
+        f.submit(turn, "Go on");
+        for i in 0..400 {
+            f.shell(turn, &format!("echo {turn} {i} {}", "x".repeat(100)));
+        }
+        f.event("sender", "Stop", turn, "Went on");
+    }
+    assert!(!f.traces().contains("make early"));
+    let seen = f.turn(&task, 2);
+    assert!(named(&seen, "tool").is_empty());
+    let did = &seen[0]["did"];
+    assert_eq!((&did["commands"], &did["edits"]), (&json!(1), &json!(1)));
+    assert_eq!(did["files"], json!(["src/timer.py"]));
+    assert_eq!(did["ran"][0]["command"], "make early");
+    assert!(did.get("incomplete").is_none());
+    let hit = &f.search(&task, "MAKE EARLY")["hits"][0];
+    assert_eq!((&hit["turn"], &hit["in"]), (&json!(2), &json!("command")));
+    // A turn that lost entries before it ended says so.
+    let long = &f.turn(&task, 5)[0]["did"];
+    assert_eq!(long["incomplete"], true);
+    assert_eq!(long["shortened"], true);
+    assert!(long.to_string().len() <= policy::TURN_DIGEST_LIMIT);
+    let text = fs::read_to_string(f.history())?;
+    let longest = text.lines().map(str::len).max().unwrap();
+    assert!(longest < 2 * policy::TURN_DIGEST_LIMIT, "{longest}");
+    Ok(())
+}
+
+// policy: history.digest
+#[test]
+fn a_summary_puts_failed_commands_first_and_stays_small() {
+    let f = Fixture::new(false);
+    let send = |event: &str, turn: u8, more: Value| {
+        let mut e = json!({"hook_event_name":event,"cwd":f.p.cwd,"session_id":"s","source":"startup",
+            "prompt_id":format!("t{turn}"),"prompt":"Go","last_assistant_message":"Went"});
+        e.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let bytes = e.to_string();
+        if event.contains("ToolUse") {
+            record(&f.store, "claude", bytes.as_bytes());
+        } else {
+            hook(&f.store, "claude", bytes.as_bytes());
+        }
+    };
+    send("SessionStart", 0, json!({}));
+    send("UserPromptSubmit", 1, json!({}));
+    for i in 0..40 {
+        let failed = i == 1;
+        let name = if failed {
+            "PostToolUseFailure"
+        } else {
+            "PostToolUse"
+        };
+        let error = if failed {
+            json!("Exit code 2")
+        } else {
+            Value::Null
+        };
+        send(
+            name,
+            1,
+            json!({"tool_name":"Bash","tool_use_id":format!("c{i}"),"error":error,
+                "tool_input":{"command":format!("run {i} {}", "y".repeat(100))}}),
+        );
+    }
+    send("Stop", 1, json!({}));
+    let text = fs::read_to_string(f.history()).unwrap();
+    let end = text.lines().find(|l| l.contains(r#""end":{"#)).unwrap();
+    let did = &serde_json::from_str::<Value>(end).unwrap()["end"]["did"];
+    assert_eq!((&did["commands"], &did["failed"]), (&json!(40), &json!(1)));
+    assert_eq!(did["shortened"], true);
+    assert!(did.to_string().len() <= policy::TURN_DIGEST_LIMIT);
+    let ran = did["ran"].as_array().unwrap();
+    let first = |i: usize| ran[i]["command"].as_str().unwrap();
+    assert!(first(0).starts_with("run 1 ") && ran[0]["exit"] == 2);
+    assert!(first(1).starts_with("run 39 "));
+}
+
+// policy: history.killed
+#[test]
+fn a_killed_turn_shows_what_the_trail_has() -> Result<()> {
+    let f = Fixture::new(false);
+    let long = "x".repeat(policy::REQUEST_LIMIT);
+    for turn in 1..=12 {
+        f.submit(turn, &format!("Turn {turn} {long}"));
+        f.event("sender", "Stop", turn, "Done");
+    }
+    f.submit(13, "The last one");
+    f.shell(13, "make world");
+    f.edit(13, &["src/last.py"]);
+    let task = f.draft();
+    let text = fs::read_to_string(f.history())?;
+    assert!(text.contains("The last one") && !text.contains("make world"));
+    let last = entries(&timeline(&f.store, &f.p, &task)?).pop().unwrap();
+    assert_eq!(
+        (&last["turn"], &last["end"]),
+        (&json!(13), &json!("pending"))
+    );
+    assert_eq!(last["did"]["ran"][0]["command"], "make world");
+    assert_eq!(last["did"]["files"], json!(["src/last.py"]));
+    assert_eq!(named(&f.turn(&task, 13), "tool").len(), 2);
+
+    // It is written down when the next turn begins.
+    f.submit(14, "Go on");
+    let text = fs::read_to_string(f.history())?;
+    assert!(text.contains("make world"));
+    fs::remove_file(&f.trails()[0])?;
+    let seen = &f.turn(&task, 13)[0];
+    assert_eq!(seen["end"], "pending");
+    assert_eq!(seen["did"]["ran"][0]["command"], "make world");
+    Ok(())
+}
+
+// policy: history.limit, history.numbers, timeline.pinned
+#[test]
+fn a_very_long_history_drops_the_oldest_turns_but_never_the_first() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "The goal");
+    f.event("sender", "Stop", 1, "Started");
+    let (ask, tell) = (
+        "\"".repeat(policy::REQUEST_LIMIT),
+        "\"".repeat(policy::REPLY_LIMIT),
+    );
+    for turn in 2..=150u8 {
+        f.submit(turn, &format!("ask{turn} {ask}"));
+        f.event("sender", "Stop", turn, &format!("tell{turn} {tell}"));
+        let size: u64 = f
+            .histories()
+            .iter()
+            .map(|p| p.metadata().unwrap().len())
+            .sum();
+        assert!(size <= policy::HISTORY_LIMIT as u64 + 64 * 1024, "{size}");
+    }
+    assert_eq!(f.histories().len(), 2);
+    let task = f.draft();
+    let read = timeline(&f.store, &f.p, &task)?;
+    let dropped = read["dropped"].as_u64().unwrap();
+    assert!(dropped > 20 && dropped < 110, "{dropped}");
+    assert_eq!(read["turns"], 150);
+    let all = entries(&read);
+    assert_eq!(all[0]["request"], "The goal");
+    assert_eq!(all[1]["type"], "dropped");
+    assert_eq!(all[1]["turns"], format!("2-{}", dropped + 1));
+    assert_eq!(all[1]["count"], dropped);
+    let pages = f.pages(&task, "1-150");
+    assert_eq!(pages[1], all[1]);
+    let turns = named(&pages, "turn");
+    assert_eq!(turns.len() as u64 + dropped, 150);
+    for t in &turns[1..] {
+        let n = t["turn"].as_u64().unwrap();
+        assert!(
+            t["request"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("ask{n} "))
+        );
+        assert!(
+            t["reply"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("tell{n} "))
+        );
+    }
+    assert_eq!(f.search(&task, "ask150")["dropped"], dropped);
+    Ok(())
+}
+
+// policy: history.numbers
+#[test]
+fn a_number_never_changes() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Saved");
+    // The next session starts by carrying on, which is a turn without a request.
+    f.open("reader");
+    f.event("reader", "Stop", 1, "Carried on");
+    let long = "z".repeat(policy::REQUEST_LIMIT);
+    for turn in 3..=20 {
+        f.event(
+            "reader",
+            "UserPromptSubmit",
+            turn,
+            &format!("n{turn} {long}"),
+        );
+        f.event("reader", "Stop", turn, &format!("r{turn}"));
+        for n in [1, 2, 3, usize::from(turn)] {
+            let seen = &f.turn("retries", n)[0];
+            assert_eq!(seen["turn"], n);
+            match n {
+                1 => assert_eq!(seen["request"], "Run the retry test"),
+                2 => assert_eq!(seen["reply"], "Carried on"),
+                n => assert_eq!(seen["reply"], format!("r{n}")),
+            }
+        }
+    }
+    // A note whose first turn had no request keeps the numbers too.
+    let mut note = Note::default();
+    let turn = |at: i64, request: Option<&str>| records::Turn {
+        at,
+        source: "codex:s".into(),
+        request: request.map(|r| gate::Excerpt::request(r).0),
+        reply: None,
+        end: records::Phase::Answered,
+        shortened: false,
+    };
+    let event = |at| (Event::Ended, at, None);
+    let mut db = f.store.init()?;
+    let tx = db.transaction()?;
+    for n in 1..=30 {
+        note.log
+            .push(turn(n, (n > 1).then_some(&*format!("q{n} {long}"))));
+        history::record(&f.store, &f.p, &mut note, event(n), Default::default())?;
+        note.save(&tx, &f.p, "@late", now())?;
+    }
+    let turns = history::turns(&f.store, &f.p, &note);
+    assert!(note.dropped > 20);
+    let at: Vec<_> = turns.iter().map(|t| (t.n as i64, t.turn.at)).collect();
+    assert_eq!(at, (1..=30).map(|n| (n, n)).collect::<Vec<_>>());
+    Ok(())
+}
+
+// policy: history.joined, history.numbers
+#[test]
+fn a_menu_answer_takes_its_turns_and_what_it_did_along() -> Result<()> {
+    let f = Fixture::new(true);
+    f.two();
+    let menu = f.menu("reader");
+    f.event("reader", "Stop", 1, "Which one?");
+    f.event("reader", "UserPromptSubmit", 2, "What was the first about?");
+    f.tool("reader", "PostToolUse", 2, "a", "Bash", "git log");
+    f.event("reader", "Stop", 2, "The retry test");
+    f.event("reader", "UserPromptSubmit", 3, "That one");
+    assert_eq!(f.histories().len(), 3);
+    f.pick("reader", &menu, "retries").unwrap();
+    assert_eq!(f.histories().len(), 2, "the answer's own file is gone");
+    for trail in f.trails() {
+        fs::remove_file(trail)?;
+    }
+    let turns = f.pages("retries", "1-9");
+    let turns = named(&turns, "turn");
+    assert_eq!(
+        story(&turns),
+        [
+            "sender: Run the retry test / Saved / answered",
+            "reader: What was the first about? / The retry test / answered",
+            "reader: That one / - / pending"
+        ]
+    );
+    assert_eq!(turns[1]["turn"], 2);
+    assert_eq!(turns[1]["did"]["ran"][0]["command"], "git log");
+    Ok(())
+}
+
+// policy: history.fallback
+#[test]
+fn a_lost_or_damaged_history_never_stops_capture() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "First");
+    f.event("sender", "Stop", 1, "One");
+    let (task, path) = (f.draft(), f.history());
+    let seen = || story(&named(&f.pages(&task, "1-99"), "turn"));
+
+    // Lost: the journal still has the turns, and the next event adds them.
+    fs::remove_file(&path)?;
+    assert_eq!(seen(), ["sender: First / One / answered"]);
+    f.submit(2, "Second");
+    let text = fs::read_to_string(&path)?;
+    assert!(text.contains("First") && text.contains("One") && text.contains("Second"));
+
+    // Damaged: only the damaged lines are lost.
+    let mut torn = fs::read(&path)?;
+    torn.extend(b"\n{\"start\":{\"n\":9,\"at\"\n\xff\xfe\n[]\n{\"end\":{\"n\":40,\"end\":\"answered\"}}\n{\"star");
+    fs::write(&path, &torn)?;
+    f.event("sender", "Stop", 2, "Two");
+    assert_eq!(seen().len(), 2);
+    assert_eq!(seen()[1], "sender: Second / Two / answered");
+
+    // Written, but the journal never committed it: a turn too many, and an end.
+    let phantom = r#"
+{"start":{"n":3,"at":1,"source":"codex:x","request":"PHANTOM"}}
+{"end":{"n":3,"end":"answered","reply":"PHANTOM"}}
+"#;
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    if text.is_empty() {
+        text = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+    }
+    fs::write(&path, text + phantom)?;
+    assert_eq!(seen().len(), 2);
+    assert!(
+        !json!(f.search(&task, "phantom")["hits"])
+            .to_string()
+            .contains("PHANTOM")
+    );
+    f.submit(3, "Third");
+    assert_eq!(seen()[2], "sender: Third / - / pending");
+    let early = r#"{"end":{"n":3,"at":2,"end":"answered","reply":"PHANTOM"}}"#;
+    let text = fs::read_to_string(&path)?;
+    fs::write(&path, format!("{text}\n{early}\n"))?;
+    assert_eq!(seen()[2], "sender: Third / - / pending");
+
+    // It cannot be written, or leads elsewhere.
+    fs::remove_file(&path)?;
+    fs::create_dir(&path)?;
+    f.event("sender", "Stop", 3, "Three");
+    f.submit(4, "Fourth");
+    assert!(!f.store.gap(&f.p));
+    assert_eq!(seen().len(), 4);
+    fs::remove_dir(&path)?;
+    let elsewhere = f._dir.path().join("elsewhere");
+    fs::write(&elsewhere, "mine")?;
+    std::os::unix::fs::symlink(&elsewhere, &path)?;
+    f.event("sender", "Stop", 4, "Four");
+    assert_eq!(fs::read_to_string(&elsewhere)?, "mine");
+    assert_eq!(seen()[3], "sender: Fourth / Four / answered");
+    fs::remove_file(&path)?;
+    f.submit(5, "Fifth");
+    let text = fs::read_to_string(&path)?;
+    assert!(
+        (1..=5).all(|n| text.contains(&format!(r#""n":{n},"#))),
+        "{text}"
+    );
+    Ok(())
+}
+
+// policy: history.lifetime
+#[test]
+fn no_word_of_a_turn_outlives_its_note() -> Result<()> {
+    type End = fn(&Fixture) -> Result<()>;
+    let ends: [(&str, End); 4] = [
+        ("done", |f| {
+            let edit = Save {
+                task: "retries".into(),
+                expect: 1,
+                status: "done".into(),
+                progress: "Fixed".into(),
+                evidence: Some("test passed".into()),
+                ..Save::default()
+            };
+            let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+            checkpoint(&f.store, &f.p, edit, turn.as_deref()).map(drop)
+        }),
+        ("expired", |f| {
+            f.age_all()?;
+            // Any later event cleans up.
+            hook(
+                &f.store,
+                "codex",
+                json!({"hook_event_name":"UserPromptSubmit","cwd":f.p.cwd,"session_id":"new",
+                    "turn_id":"t","prompt":"Unrelated"})
+                .to_string()
+                .as_bytes(),
+            );
+            Ok(())
+        }),
+        ("off", |f| f.store.enroll(&f.p, false)),
+        ("reset", |f| {
+            f.store.mark_gap(&f.p);
+            f.store.enroll(&f.p, true)
+        }),
+    ];
+    for (name, end) in ends {
+        let f = Fixture::new(true);
+        f.submit(1, "UNIQUEFIRST goal");
+        f.save(0, f.get("sender")["turn"].as_str())?;
+        let long = "\"".repeat(policy::REQUEST_LIMIT);
+        for turn in 2..=60 {
+            f.submit(turn, &format!("UNIQUEASK{turn} {long}"));
+            f.shell(turn, &format!("make UNIQUECMD{turn}"));
+            f.event("sender", "Stop", turn, &format!("UNIQUETELL{turn} {long}"));
+        }
+        let path = f.history();
+        assert!(f.histories().len() == 2, "{name}: rotated");
+        // What a crash during a rotation leaves.
+        let mut left = path.clone().into_os_string();
+        left.push(".AbC123");
+        fs::write(&left, "UNIQUEASK7")?;
+        assert!(f.disk().contains("UNIQUEASK3"));
+        end(&f)?;
+        let disk = f.disk();
+        for word in ["UNIQUEFIRST", "UNIQUEASK", "UNIQUETELL", "UNIQUECMD"] {
+            assert!(!disk.contains(word), "{name}: {word}");
+        }
+        assert!(!f.histories().contains(&path), "{name}");
+    }
+
+    // What an older Brain leaves goes once it is old, but no note loses its own.
+    let f = Fixture::new(true);
+    f.first();
+    let own = f.history();
+    let lost = f.store.history_of(f.p.key(), "0123456789abcdef");
+    fs::write(&lost, "{}")?;
+    let old = std::time::SystemTime::now()
+        - std::time::Duration::from_millis(policy::NOTE_LIFETIME as u64 + 1000);
+    let age = |path: &PathBuf| {
+        fs::File::options()
+            .append(true)
+            .open(path)?
+            .set_modified(old)
+    };
+    age(&own)?;
+    f.event("other", "UserPromptSubmit", 1, "Something else");
+    assert!(lost.exists(), "not old enough");
+    age(&lost)?;
+    f.event("other", "Stop", 1, "Fine");
+    assert!(!lost.exists() && own.exists());
+    Ok(())
+}
+
+// policy: history.transcripts
+#[test]
+fn turning_transcripts_off_keeps_the_turns_but_not_what_was_done() -> Result<()> {
+    let f = Fixture::new(true);
+    f.store.allow_transcripts(&f.p, true)?;
+    let long = "\"".repeat(policy::REQUEST_LIMIT);
+    for turn in 1..=60 {
+        f.submit(turn, &format!("ask{turn} {long}"));
+        f.shell(turn, "less session-file");
+        f.event("sender", "Stop", turn, &long);
+    }
+    assert_eq!(f.histories().len(), 2);
+    let left = f.store.history_of(f.p.key(), "0123456789abcdef.AbC123");
+    fs::write(&left, "less session-file")?;
+    assert!(f.disk().contains("less session-file"));
+    f.store.allow_transcripts(&f.p, false)?;
+    assert!(!f.disk().contains("less session-file"));
+    assert!(!left.exists());
+    let turns = named(&f.pages(&f.draft(), "1-60"), "turn");
+    assert_eq!(turns.len(), 60);
+    f.submit(61, "Still counted");
+    assert_eq!(f.turn(&f.draft(), 61)[0]["request"], "Still counted");
+    Ok(())
+}
+
+// policy: history.older-notes
+#[test]
+fn the_turns_of_an_older_note_start_the_history() -> Result<()> {
+    let f = Fixture::new(false);
+    let long = "o".repeat(policy::REQUEST_LIMIT);
+    for turn in 1..=20 {
+        f.submit(turn, &format!("ask{turn} {long}"));
+        f.event("sender", "Stop", turn, "Fine");
+    }
+    let task = f.draft();
+    // Brain 0.5.0 had no file, and dropped what the note had no room for.
+    fs::remove_file(f.history())?;
+    let dropped = f.note(&task).dropped as u64;
+    assert!(dropped > 5);
+    let before = timeline(&f.store, &f.p, &task)?;
+    assert_eq!(before["dropped"], dropped);
+    for turn in 21..=30 {
+        f.submit(turn, &format!("ask{turn} {long}"));
+        f.event("sender", "Stop", turn, "Fine");
+    }
+    let turns = named(&f.pages(&task, "1-30"), "turn");
+    let numbers: Vec<_> = turns.iter().map(|t| t["turn"].as_u64().unwrap()).collect();
+    let kept = std::iter::once(1).chain(dropped + 2..=30);
+    assert_eq!(numbers, kept.collect::<Vec<_>>());
+    for t in &turns {
+        let n = &t["turn"];
+        assert!(
+            t["request"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("ask{n} "))
+        );
+    }
+    assert_eq!(timeline(&f.store, &f.p, &task)?["dropped"], dropped);
+    Ok(())
+}
+
+// policy: outline.exact
+#[test]
+fn a_short_timeline_is_shown_as_it_is() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.shell(1, "make");
+    f.event("sender", "Stop", 1, "Saved");
+    let read = timeline(&f.store, &f.p, "retries")?;
+    assert!(read.get("outline").is_none());
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let all = entries(&read);
+    assert_eq!(all.len(), 3);
+    for (kind, expected) in [
+        ("turn", "type at source request reply end shortened"),
+        (
+            "checkpoint",
+            "type at revision status progress evidence source",
+        ),
+        ("tool", "type at source tool command phase exit"),
+    ] {
+        assert_eq!(keys(&named(&all, kind)[0]).join(" "), expected);
+    }
+    // One long reply more and it does not fit.
+    let long = "\"".repeat(policy::REQUEST_LIMIT);
+    let mut exact = Vec::new();
+    for turn in 2..=20 {
+        let fits = timeline(&f.store, &f.p, "retries")?;
+        let whole = fits.get("outline").is_none();
+        let raw = f.pages("retries", "0-99");
+        assert!(!whole || named(&raw, "turn").len() == named(&entries(&fits), "turn").len());
+        assert!(fits.to_string().len() < policy::TIMELINE_LIMIT);
+        exact.push(whole);
+        f.submit(turn, &long);
+    }
+    assert!(exact[1] && !exact[18] && exact.is_sorted_by(|a, b| a >= b));
+    Ok(())
+}
+
+// policy: history.text, history.file
+#[test]
+fn a_history_has_the_filtered_text_and_is_private() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(false);
+    f.submit(1, "Use API_KEY=sk-live-0123456789abcdef to log in");
+    f.event("sender", "Stop", 1, "PASSWORD=hunter2hunter2 worked");
+    f.submit(2, &"w".repeat(3 * policy::REQUEST_LIMIT));
+    f.event("sender", "Interrupt", 2, "");
+    let path = f.history();
+    assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
+    let text = fs::read_to_string(&path)?;
+    assert!(!text.contains("0123456789abcdef") && !text.contains("hunter2"));
+    assert_eq!(text.matches(policy::OMITTED).count(), 2);
+    assert!(!text.contains(&"w".repeat(policy::REQUEST_LIMIT + 1)));
+    // The file and the journal say the same, one line for each start and end.
+    let lines: Vec<Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let kinds: Vec<_> = lines
+        .iter()
+        .flat_map(|l| l.as_object().unwrap().keys())
+        .collect();
+    assert_eq!(kinds, ["start", "end", "start", "end"]);
+    let note = f.note(&f.draft());
+    for (i, turn) in note.log.iter().enumerate() {
+        assert_eq!(lines[2 * i]["start"]["request"], json!(turn.request));
+        assert_eq!(lines[2 * i + 1]["end"]["reply"], json!(turn.reply));
+        assert_eq!(lines[2 * i + 1]["end"]["end"], json!(turn.end));
+    }
+    Ok(())
+}
+
+/// Two writers take turns on the lock while a reader without it sees the files
+/// rotate.
+// policy: history.file, history.limit
+#[test]
+fn a_reader_misses_no_turn_while_others_write() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "The goal");
+    let task = f.draft();
+    let long = "\"".repeat(policy::REQUEST_LIMIT);
+    let connect = || {
+        let db = f.store.init().unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(30)).unwrap();
+        db
+    };
+    let write = |id: &str| -> Result<()> {
+        let mut db = connect();
+        for i in 0..40 {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut note = Note::read(&tx, &f.p, &task, now())?.unwrap();
+            note.log.push(records::Turn {
+                at: now(),
+                source: format!("codex:{id}"),
+                request: Some(gate::Excerpt::request(&format!("{id}{i} {long}")).0),
+                reply: None,
+                end: records::Phase::Pending,
+                shortened: false,
+            });
+            let event = (Event::Began, now(), None);
+            history::record(&f.store, &f.p, &mut note, event, Default::default())?;
+            note.save(&tx, &f.p, &task, now())?;
+            tx.commit()?;
+        }
+        Ok(())
+    };
+    let look = || {
+        // A note from the next moment would not be on record yet.
+        let time = now() + 1000;
+        let note = Note::read(&connect(), &f.p, &task, time).unwrap().unwrap();
+        let turns = history::turns(&f.store, &f.p, &note);
+        let numbers: Vec<_> = turns.iter().map(|t| t.n).collect();
+        assert_eq!(numbers, (1..=note.turns()).collect::<Vec<_>>());
+        turns.len()
+    };
+    thread::scope(|scope| {
+        let writers = ["a", "b"].map(|id| scope.spawn(move || write(id).unwrap()));
+        while writers.iter().any(|w| !w.is_finished()) {
+            look();
+        }
+    });
+    assert_eq!(look(), 81);
+    assert_eq!(f.histories().len(), 2);
     Ok(())
 }

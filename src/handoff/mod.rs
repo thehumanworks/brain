@@ -3,6 +3,8 @@
 //! successful, checked open. Selecting a candidate does not claim the task.
 mod events;
 mod gate;
+mod history;
+mod outline;
 mod records;
 mod sidecar;
 mod trail;
@@ -16,6 +18,7 @@ use crate::{
     store::{self, Store, now},
 };
 use anyhow::{Context, Result, ensure};
+use history::Event;
 use records::{Note, Session};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
@@ -23,11 +26,19 @@ use trail::Trail;
 use view::{Candidate, select, stamp};
 
 pub use events::hook;
+pub use outline::Range;
 pub use trail::record;
 
 /// What a project keeps beside the journal, deleted together with its notes.
 pub fn forget_project(store: &Store, p: &Project) -> std::io::Result<()> {
-    trail::forget_all(store, p)
+    trail::forget_all(store, p)?;
+    history::forget_all(store, p)
+}
+
+/// What the agents did in a project. The turns stay.
+pub fn forget_calls(store: &Store, p: &Project) -> std::io::Result<()> {
+    trail::forget_all(store, p)?;
+    history::forget_digests(store, p)
 }
 
 pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
@@ -89,8 +100,15 @@ pub fn read(store: &Store, p: &Project, handle: &str, revision: Option<i64>) -> 
     Ok(out)
 }
 
-/// The full read plus every turn and checkpoint Brain still has.
-pub fn timeline(store: &Store, p: &Project, handle: &str) -> Result<Value> {
+/// A read of the history of a task.
+pub enum Past<'a> {
+    /// The full read plus every turn, checkpoint and tool call, or an outline.
+    Timeline,
+    Turns(Range),
+    Search(&'a str),
+}
+
+pub fn past(store: &Store, p: &Project, handle: &str, wanted: &Past) -> Result<Value> {
     let db = store
         .existing(false)?
         .context("no handovers in this project")?;
@@ -98,19 +116,24 @@ pub fn timeline(store: &Store, p: &Project, handle: &str) -> Result<Value> {
     store::check_identity(&tx, p)?;
     let mut found =
         Candidate::read(&tx, p, handle, now())?.context("no matching handover in this project")?;
-    let revisions = journal::history(&tx, p, handle)?;
+    let saves = journal::history(&tx, p, handle)?;
     drop(tx);
-    found.verify(p);
     found.follow(store, p);
-    let mut out = found.detail(store.gap(p))?;
-    out["timeline"] = json!(found.timeline(&revisions));
-    out["dropped"] = json!(found.note.as_ref().map_or(0, |n| n.dropped));
-    if found.pointed(store, p)
-        && let Some(command) = view::command(store, &["resume", handle, "--transcript", "--json"])
-    {
-        out["transcript"] = json!(command);
+    if matches!(wanted, Past::Timeline) {
+        found.verify(p);
     }
-    Ok(out)
+    let reader = found.reader(store, p, &saves);
+    match wanted {
+        Past::Turns(range) => return reader.turns(*range),
+        Past::Search(text) => return reader.search(text),
+        Past::Timeline => (),
+    }
+    let pointed = found.pointed(store, p);
+    let transcript = pointed.then(|| {
+        let args = ["resume", handle, "--transcript", "--json"];
+        view::command(store, &args)
+    });
+    reader.timeline(found.detail(store.gap(p))?, transcript.flatten())
 }
 
 /// The only read that shows where the clients keep their own session files.
@@ -160,6 +183,9 @@ pub fn current(store: &Store, p: &Project, source: &str) -> Result<Option<Value>
     entry.verify(p);
     entry.follow(store, p);
     let mut out = entry.detail(false)?;
+    if let Some(command) = entry.history(store, p) {
+        out["history"] = json!(command);
+    }
     out["turn"] = json!(turn);
     Ok(Some(out))
 }
@@ -195,7 +221,7 @@ fn checkpoint_with(
     let time = now();
     store::remember_identity(&tx, p)?;
     let gone = records::cleanup(&tx, time)?;
-    trail::tidy(store, &gone, time);
+    events::tidy(store, &tx, &gone, time);
     if let Some(token) = turn {
         ensure!(
             !store.gap(p) && store::enabled(&tx, p)?,
@@ -266,7 +292,7 @@ fn checkpoint_with(
         // Completed tasks are terminal and cannot absorb future work.
         note.sessions.extend(edit.source.clone());
         if let Some(gone) = note.gone(p.key()) {
-            trail::forget(store, &gone);
+            events::forget(store, &gone);
         }
         Session::unpoint(&tx, p.key(), &edit.task, &note.sources())?;
         Session::clear_task(&tx, p, &edit.task)?;
@@ -293,6 +319,8 @@ fn checkpoint_with(
             note.source = edit.source.clone();
         }
         note.sessions.extend(edit.source.clone());
+        let event = (Event::None, time, None);
+        history::record(store, p, &mut note, event, Default::default())?;
         note.save(&tx, p, &edit.task, time)?;
         if attach && let Some(s) = &mut session {
             s.bind(&edit.task, &note);
@@ -424,7 +452,7 @@ fn open_with(
         let mut note = note.context("missing draft")?;
         if let Some(menu) = menu
             && let Some((joined, trail)) = s.fold(
-                &tx,
+                (&tx, store),
                 p,
                 source,
                 menu.shown,

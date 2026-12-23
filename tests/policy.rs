@@ -117,6 +117,9 @@ fn copies_outside_rust_match_the_policy() {
     let request = policy::bytes(policy::REQUEST_LIMIT as u64);
     let reply = policy::bytes(policy::REPLY_LIMIT as u64);
     let log = policy::bytes(policy::LOG_LIMIT as u64);
+    let history = policy::bytes(policy::HISTORY_LIMIT as u64);
+    let digest = policy::bytes(policy::TURN_DIGEST_LIMIT as u64);
+    let read = policy::bytes(policy::TIMELINE_LIMIT as u64);
     let fields = format!(
         "goal {}, progress {}, next {}, evidence {}.",
         policy::GOAL_LIMIT,
@@ -159,11 +162,15 @@ fn copies_outside_rust_match_the_policy() {
                 policy::bytes(policy::TRAIL_LIMIT as u64)
             ),
         ),
-        ("README.md", format!("keeps up to {request}\nof a request")),
         (
             "README.md",
-            format!("{reply} of a reply and {log} of history"),
+            format!("keeps up to {request} of a request and {reply} of a reply"),
         ),
+        ("README.md", format!("latest turns of a task, up to {log}.")),
+        ("README.md", format!("each with up to {digest} about")),
+        ("README.md", format!("about {history} per task")),
+        ("README.md", format!("more than {read} becomes")),
+        ("docs/setup.md", format!("up to about {history}.")),
     ] {
         assert!(
             fs::read_to_string(path).unwrap().contains(&text),

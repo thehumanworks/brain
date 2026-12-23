@@ -258,6 +258,16 @@ impl Store {
         self.trail_of(project.key(), source)
     }
 
+    pub(crate) fn history_prefix(&self, project: &str) -> PathBuf {
+        suffix(&self.path, &format!(".history-{}-", digest(project)))
+    }
+
+    /// The turns of one task. `id` is random and stays when a draft gets a name.
+    /// See handoff/history.rs.
+    pub(crate) fn history_of(&self, project: &str, id: &str) -> PathBuf {
+        suffix(&self.history_prefix(project), id)
+    }
+
     /// A busy journal must not make a missed prompt look like a successful save.
     pub fn mark_gap(&self, project: &Project) {
         let _ = mark(&self.gap_path(project));
@@ -292,7 +302,7 @@ impl Store {
         ] {
             tx.execute(sql, [project.key()])?;
         }
-        handoff::forget_project(self, project)?;
+        handoff::forget_calls(self, project)?;
         Ok(tx.commit()?)
     }
 

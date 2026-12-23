@@ -535,6 +535,17 @@ fn a_timeline_reads_well_as_text_and_only_on_request() {
         &["resume", "--open", "bogus", "--timeline"],
         &["resume", "retries", "--revision", "1", "--timeline"],
         &["resume", "missing", "--timeline"],
+        &["resume", "--turns", "1"],
+        &["resume", "--search", "x"],
+        &["resume", "retries", "--timeline", "--turns", "1"],
+        &["resume", "retries", "--turns", "1", "--search", "x"],
+        &["resume", "retries", "--revision", "1", "--turns", "1"],
+        &["resume", "--current", "--search", "x"],
+        &["resume", "--open", "bogus", "--search", "x"],
+        &["resume", "retries", "--transcript", "--turns", "1"],
+        &["resume", "retries", "--turns", "3"],
+        &["resume", "retries", "--turns", "two"],
+        &["resume", "retries", "--search", ""],
     ] {
         let output = t.command().args(args).output().unwrap();
         assert!(
@@ -642,4 +653,74 @@ fn only_the_transcript_read_shows_a_path() {
     let story = t.json(&["resume", task, "--timeline", "--json"]);
     assert!(story.get("transcript").is_none());
     assert_eq!(story["latest_request"], "Find the cause");
+}
+
+// policy: outline.commands, outline.turns, search.hits
+#[test]
+fn the_commands_of_an_outline_work_as_printed() {
+    let t = Lab::new();
+    t.install();
+    t.start("claude", "c");
+    let long = "Look at the timer. ".repeat(200);
+    for turn in 1..=20 {
+        let id = turn.to_string();
+        t.prompt("claude", "c", &id, &format!("Ask {turn}. {long}"));
+        t.event("claude", "c", "Stop", &id, &format!("Told {turn}. {long}"));
+    }
+    t.prompt("claude", "c", "21", "One more");
+    let current = t
+        .command()
+        .env("CLAUDE_CODE_SESSION_ID", "c")
+        .args(["resume", "--current", "--json"])
+        .output()
+        .unwrap();
+    let current: Value = serde_json::from_slice(&current.stdout).unwrap();
+    // Exactly as printed, but with the binary under test.
+    let run = |command: &Value| {
+        let mut words = shell_words::split(command.as_str().unwrap()).unwrap();
+        assert_eq!(words.remove(0), "brain");
+        let output = t
+            .cmd_at(&t.repo, support::BRAIN)
+            .args(&words)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let outline: Value = serde_json::from_str(&run(&current["history"])).unwrap();
+    assert_eq!(outline["outline"], true);
+    let entry = &outline["timeline"][4];
+    assert_eq!(entry["turn"], 5);
+    let whole: Value = serde_json::from_str(&run(&entry["read"])).unwrap();
+    assert!(
+        whole["timeline"][0]["request"]
+            .as_str()
+            .unwrap()
+            .starts_with("Ask 5. ")
+    );
+    let range = t.json(&[
+        "resume",
+        current["task"].as_str().unwrap(),
+        "--turns",
+        "2-20",
+        "--json",
+    ]);
+    let rest = &range["rest"];
+    assert!(rest.is_string());
+
+    for form in [&[][..], &["--markdown"]] {
+        let text = |args: Vec<&str>| t.run(&[&args, form].concat());
+        let task = current["task"].as_str().unwrap();
+        let shown = text(vec!["resume", task, "--timeline"]);
+        assert!(shown.contains("Outline") && shown.contains("turn 5"));
+        assert!(shown.contains(entry["read"].as_str().unwrap()), "{shown}");
+        let shown = text(vec!["resume", task, "--turns", "2-20"]);
+        assert!(shown.contains("Ask 2.") && shown.contains(rest.as_str().unwrap()));
+        let shown = text(vec!["resume", task, "--search", "TOLD 7"]);
+        assert!(
+            shown.contains("Turn 7") && shown.contains("Told 7."),
+            "{shown}"
+        );
+        assert!(text(vec!["resume", task, "--search", "nothing"]).contains("not on record"));
+    }
 }

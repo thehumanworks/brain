@@ -15,7 +15,7 @@ use crate::{
     journal::valid_source,
     policy::{
         CLEANUP_BATCH, EDITED_FILES, MAX_FILES, NOTE_LIFETIME, TOOL_EVENT_LIMIT, TRAIL_HEAD_LIMIT,
-        TRAIL_LIMIT, TRAIL_LINE_LIMIT, TURN_ID_LIMIT, tool_hooks,
+        TRAIL_LIMIT, TRAIL_LINE_LIMIT, TURN_DIGEST_LIMIT, TURN_ID_LIMIT, tool_hooks,
     },
     project::Project,
     store::{Store, digest, now, suffix},
@@ -547,7 +547,119 @@ fn inside(p: &Project, cwd: &Path, raw: &str) -> Place {
 pub(super) struct Trail {
     calls: Vec<(String, Event)>,
     edits: Edits,
+    /// The same edits with the session that made each.
+    edited: Vec<(String, Edit)>,
+    /// Sessions that lost entries, and up to which moment.
+    gone: BTreeMap<String, i64>,
     pub dropped: usize,
+}
+
+/// What the agent did in one turn. It stays when the entries it sums up go.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(super) struct Did {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub commands: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub edits: usize,
+    /// Edited files, the latest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<Excerpt>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_more: usize,
+    /// Failed commands first, then the others, each the latest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ran: Vec<Ran>,
+    /// Entries were gone before this was written, so it counts too few.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// There were more commands or files than fit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shortened: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Ran {
+    pub command: Excerpt,
+    phase: Step,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    shortened: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    omitted: bool,
+}
+
+fn size(value: &impl Serialize) -> usize {
+    serde_json::to_string(value).map_or(usize::MAX, |s| s.len() + 1)
+}
+
+impl Did {
+    /// `calls` are those of one turn, oldest first. `edited` are the files whose
+    /// entries may be gone already, the latest first.
+    fn of(calls: &[&Event], edited: &[&Excerpt], incomplete: bool) -> Self {
+        let shell = || calls.iter().rev().filter(|e| e.command.is_some());
+        let failed = || shell().filter(|e| e.phase == Step::Failed);
+        let edits = || {
+            let all = calls.iter().rev().filter(|e| e.command.is_none());
+            all.filter(|e| e.phase == Step::Ok)
+        };
+        let mut did = Self {
+            commands: shell().count(),
+            failed: failed().count(),
+            edits: edits().count(),
+            files_more: edits().map(|e| e.unnamed).sum(),
+            incomplete,
+            ..Self::default()
+        };
+        // Names get half of the room, so that a wide edit cannot hide a failure.
+        let mut room = (TURN_DIGEST_LIMIT / 2).saturating_sub(size(&did));
+        let mut seen = HashSet::new();
+        let names = edits().flat_map(|e| e.files.iter().rev());
+        for name in names.chain(edited.iter().copied()) {
+            if !seen.insert(&**name) {
+                continue;
+            }
+            if size(name) <= room {
+                room -= size(name);
+                did.files.push(name.clone());
+            } else {
+                did.files_more += 1;
+                did.shortened = true;
+            }
+        }
+        room += TURN_DIGEST_LIMIT / 2;
+        for event in failed().chain(shell().filter(|e| e.phase != Step::Failed)) {
+            let ran = Ran {
+                command: event.command.clone().expect("a shell command"),
+                phase: event.phase,
+                exit: event.exit,
+                shortened: event.shortened,
+                omitted: event.omitted,
+            };
+            // The same command with the same end says nothing new.
+            if did.ran.contains(&ran) {
+                continue;
+            }
+            if size(&ran) > room {
+                did.shortened = true;
+                break;
+            }
+            room -= size(&ran);
+            did.ran.push(ran);
+        }
+        did
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.commands + self.edits + self.files.len() + self.files_more == 0 && !self.incomplete
+    }
+
+    pub fn calls(&self) -> usize {
+        self.commands + self.edits
+    }
 }
 
 impl Trail {
@@ -559,7 +671,7 @@ impl Trail {
         Self::load(store, p, &n.sources(), id)
     }
 
-    fn load(store: &Store, p: &Project, sources: &BTreeSet<String>, note: &str) -> Self {
+    pub fn load(store: &Store, p: &Project, sources: &BTreeSet<String>, note: &str) -> Self {
         let mut trail = Self::default();
         for source in sources {
             let (mut all, new) = both(&store.trail(p, source));
@@ -569,10 +681,18 @@ impl Trail {
                 Line::Mark(m) => m.dropped.get(note),
                 Line::Event(_) => None,
             });
-            trail.dropped += dropped.max().unwrap_or(&0);
+            let dropped = *dropped.max().unwrap_or(&0);
+            trail.dropped += dropped;
+            // The oldest file begins with the mark that held when it did.
+            if let Some(Line::Mark(first)) = all.first().filter(|_| dropped > 0) {
+                trail.gone.insert(source.clone(), first.at);
+            }
             let calls = calls(&all, note);
             let edits = Edits::of(note, all.iter(), &calls);
-            edits.files.into_iter().for_each(|e| trail.edits.add(e));
+            for edit in edits.files {
+                trail.edited.push((source.clone(), edit.clone()));
+                trail.edits.add(edit);
+            }
             trail.edits.more += edits.more;
             trail
                 .calls
@@ -581,7 +701,41 @@ impl Trail {
         trail.calls.sort_by_key(|(_, e)| e.at);
         let edits = &mut trail.edits.files;
         edits.sort_by_key(|e| std::cmp::Reverse(e.at));
+        trail.edited.sort_by_key(|(_, e)| std::cmp::Reverse(e.at));
         trail
+    }
+
+    pub fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    /// The session and the time of one entry.
+    pub fn when(&self, call: usize) -> (&str, i64) {
+        let (source, event) = &self.calls[call];
+        (source, event.at)
+    }
+
+    /// Sum up the entries of one turn, given by their place. `since` is when it
+    /// began, and `within` says which other edits are its own.
+    pub fn digest(
+        &self,
+        calls: &[usize],
+        source: &str,
+        since: i64,
+        within: impl Fn(&str, i64) -> bool,
+    ) -> Did {
+        let calls: Vec<_> = calls.iter().map(|i| &self.calls[*i].1).collect();
+        let edited = self.edited.iter().filter(|(s, e)| within(s, e.at));
+        let edited: Vec<_> = edited.map(|(_, e)| &e.name).collect();
+        let incomplete = self.gone.get(source).is_some_and(|gone| *gone >= since);
+        Did::of(&calls, &edited, incomplete)
+    }
+
+    /// The text a search looks at, for one entry.
+    pub fn text(&self, call: usize) -> impl Iterator<Item = (&'static str, &Excerpt)> {
+        let event = &self.calls[call].1;
+        let command = event.command.iter().map(|c| ("command", c));
+        command.chain(event.files.iter().map(|f| ("file", f)))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -624,16 +778,16 @@ impl Trail {
         Some(event.shown())
     }
 
-    pub fn entries(&self) -> impl Iterator<Item = (i64, Value)> {
-        self.calls.iter().map(|(source, event)| {
-            let mut entry = json!({"type":"tool","at":event.at,"source":source,"tool":event.tool});
-            let shown = event.shown();
-            entry
-                .as_object_mut()
-                .unwrap()
-                .extend(shown.as_object().unwrap().clone());
-            (event.at, entry)
-        })
+    /// One entry as a reader sees it.
+    pub fn entry(&self, call: usize) -> (i64, Value) {
+        let (source, event) = &self.calls[call];
+        let mut entry = json!({"type":"tool","at":event.at,"source":source,"tool":event.tool});
+        let shown = event.shown();
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(shown.as_object().unwrap().clone());
+        (event.at, entry)
     }
 }
 
@@ -661,12 +815,6 @@ impl Event {
         }
         out
     }
-}
-
-/// Follow the journal's own cleanup, under its lock.
-pub(super) fn tidy(store: &Store, gone: &[Gone], now: i64) {
-    gone.iter().for_each(|note| forget(store, note));
-    sweep(store, now);
 }
 
 /// Delete one note's events. Call it under the journal lock.
@@ -755,7 +903,7 @@ pub(super) fn forget_all(store: &Store, p: &Project) -> io::Result<()> {
 
 /// Trails of sessions that did nothing for as long as a note lives. This also
 /// finds what no note leads to any more.
-fn sweep(store: &Store, now: i64) {
+pub(super) fn sweep(store: &Store, now: i64) {
     let dir = store.path.parent();
     let Some(files) = dir.and_then(|d| beside(d, &suffix(&store.path, ".trail-")).ok()) else {
         return;

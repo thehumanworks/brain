@@ -89,8 +89,18 @@ brain resume setup --json
 brain resume setup --markdown > HANDOFF.md
 ```
 
-Add `--timeline` to read the captured requests, replies and tool calls together
-with every checkpoint, in time order.
+Brain saves every turn as it ends, so a session that is killed loses none of them.
+Read them with the checkpoints and tool calls in time order, or look for something:
+
+```sh
+brain resume setup --timeline
+brain resume setup --turns 13-24
+brain resume setup --search "public API"
+```
+
+A timeline of more than 48 KiB becomes an outline: the first turn and the latest
+ones in full, and a short entry for each of the others. Every entry that leaves
+something out has the command that shows it.
 
 The export is a plain text file that works without Brain. Inspect it before
 sharing or committing. To finish the task once the check actually passes,
@@ -125,7 +135,8 @@ never an instruction to act on. The same goes for `files_edited` and
 `last_command`. A command with the phase `started` has no known end.
 `latest_source` says who acted last. `trail_omitted` means that these fields did
 not fit. `first_request_shortened` means that the goal may continue beyond what
-is shown, so ask the user if it matters.
+is shown, so ask the user if it matters. In an outline, `read` and `rest` hold
+exact commands too, and `dropped` entries name turns that are gone.
 
 `files_from_trail` lists files that were edited but that the author of the
 checkpoint did not name, which of them `changed` since, and how many `more` there
@@ -174,9 +185,13 @@ stay on disk for seven days after a task's last change, and then until the next
 captured event or checkpoint cleans them up. Completing the task or
 `brain uninstall --here` deletes them at once.
 
-Brain keeps up to 4 KiB
-of a request, 2 KiB of a reply and 32 KiB of history per task. Beyond that it
-drops the oldest turns, never the first request, and says how many.
+Brain keeps up to 4 KiB of a request and 2 KiB of a reply. The journal has the first
+and the latest turns of a task, up to 32 KiB. A private file beside it has
+all of them, each with up to 2 KiB about what the agent did in that turn. That file
+takes up to about 1 MiB per task, which is over a hundred turns with the longest
+texts and far more with short ones. Beyond that the oldest turns go, never the first
+request, and Brain says which. The file goes with the task's notes, as described
+above.
 
 In an enrolled project Brain also records each shell command, up to 240 bytes,
 and the names of edited files. The names stay when older entries go. It leaves out tool output, the text of edits,

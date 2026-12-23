@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use brain::{
     args::Args,
-    handoff,
+    handoff::{self, Past, Range},
     install::{self, Action},
     journal::{self, Save},
     policy,
@@ -220,14 +220,23 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
         usize::from(task.is_some()) + usize::from(open.is_some()) + usize::from(current) <= 1,
         "choose a task, --current or --open"
     );
+    let turns = args.text("turns").map(Range::parse).transpose()?;
+    let search = args.text("search");
+    let past = match (timeline, turns, search) {
+        (false, None, None) => None,
+        (true, None, None) => Some(Past::Timeline),
+        (false, Some(range), None) => Some(Past::Turns(range)),
+        (false, None, Some(text)) => Some(Past::Search(text)),
+        _ => bail!("choose one of --timeline, --turns and --search"),
+    };
     ensure!(
-        !timeline || (task.is_some() && revision.is_none()),
-        "--timeline needs a task and no --revision"
+        past.is_none() || (task.is_some() && revision.is_none()),
+        "--timeline, --turns and --search need a task and no --revision"
     );
     let transcript = args.has("transcript");
     ensure!(
-        !transcript || (task.is_some() && revision.is_none() && !timeline && !md),
-        "--transcript needs a task and no --revision, --timeline or --markdown"
+        !transcript || (task.is_some() && revision.is_none() && past.is_none() && !md),
+        "--transcript needs a task and no --revision, --markdown or read of the history"
     );
     if store.paused(p) {
         eprintln!(
@@ -248,8 +257,8 @@ fn resume(args: &Args, store: &Store, p: &Project) -> Result<()> {
     } else if let Some(id) = task {
         Some(if transcript {
             handoff::transcripts(store, p, id)?
-        } else if timeline {
-            handoff::timeline(store, p, id)?
+        } else if let Some(past) = &past {
+            handoff::past(store, p, id, past)?
         } else {
             handoff::read(store, p, id, revision)?
         })
@@ -339,10 +348,11 @@ fn show(v: &Value, md: bool) {
     }
     let title = label(v);
     let kind = v["kind"].as_str().unwrap_or("handover");
+    let about = v["about"]
+        .as_str()
+        .unwrap_or("Verify the current request and checkout before acting.");
     if md {
-        println!(
-            "# Handover · {title}\n\n{kind} · Verify the current request and checkout before acting.\n"
-        );
+        println!("# Handover · {title}\n\n{kind} · {about}\n");
     } else {
         println!("{title} · {kind}");
     }
@@ -413,14 +423,38 @@ fn show(v: &Value, md: bool) {
             println!("  {field:<19} {text}");
         }
     }
-    if let Some(entries) = v["timeline"].as_array() {
-        println!("{}", if md { "## Timeline\n" } else { "\nTimeline\n" });
+    let hits = v["hits"].as_array();
+    if let Some(entries) = v["timeline"].as_array().or(hits) {
+        let name = match hits {
+            Some(_) => "Found",
+            None if v["outline"] == true => "Outline",
+            None => "Timeline",
+        };
+        println!(
+            "{}",
+            if md {
+                format!("## {name}\n")
+            } else {
+                format!("\n{name}\n")
+            }
+        );
         for entry in entries {
             moment(entry, md);
         }
         if entries.is_empty() {
-            println!("No turns or checkpoints on record.");
+            let what = if hits.is_some() {
+                "This text is not"
+            } else {
+                "No turns or checkpoints"
+            };
+            println!("{what} on record.");
         }
+    }
+    if let Some(more) = v["more"].as_u64().filter(|n| *n > 0) {
+        println!("{more} more hits");
+    }
+    if let Some(rest) = v["rest"].as_str() {
+        println!("The rest: {rest}");
     }
 }
 
@@ -483,9 +517,105 @@ fn outcome(call: &Value) -> String {
     text
 }
 
-/// One turn, checkpoint or tool call of a timeline.
+/// What was done in a turn, in short.
+fn digest(did: &Value) -> Vec<String> {
+    let number = |key: &str| did[key].as_u64().filter(|n| *n > 0);
+    let mut all = Vec::new();
+    if let Some(n) = number("commands") {
+        let failed = number("failed").map(|n| format!(", {n} failed"));
+        all.push(format!("{n} commands{}", failed.unwrap_or_default()));
+    }
+    let names = did["files"].as_array().into_iter().flatten();
+    let mut files: Vec<_> = names.filter_map(Value::as_str).map(String::from).collect();
+    files.extend(number("files_more").map(|n| format!("{n} more")));
+    if !files.is_empty() {
+        all.push(format!("edited {}", files.join(", ")));
+    }
+    if let Some(n) = number("checkpoints") {
+        all.push(format!("{n} checkpoints"));
+    }
+    if let Some(n) = number("unanswered") {
+        all.push(format!("{n} calls without an answer yet"));
+    }
+    if !did["incomplete"].is_null() {
+        all.push("some calls are gone".into());
+    }
+    all
+}
+
+/// Entries that stand for several others, and hits of a search.
+fn other(v: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let time = |key: &str| utc(v[key].as_i64().unwrap_or(0));
+    let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+    let count = v["count"].as_u64().unwrap_or(0);
+    let source = v["source"].as_str().map(String::from);
+    if v["in"].is_string() {
+        let mut title = vec![time("at"), format!("Turn {}", v["turn"]), text("in")];
+        title.extend(source);
+        return Some((title, vec![text("text")]));
+    }
+    Some(match v["type"].as_str()? {
+        "range" => {
+            let turns = format!("Turns {}", text("turns"));
+            (
+                vec![format!("{} to {}", time("from"), time("to")), turns],
+                digest(v),
+            )
+        }
+        "dropped" => {
+            let turns = format!("Turns {}", text("turns"));
+            (vec![turns, format!("{count} dropped")], vec![])
+        }
+        "checkpoints" => {
+            let title = format!("Checkpoints r{}", text("revisions"));
+            (vec![time("at"), title, format!("{count} in all")], vec![])
+        }
+        "tools" => {
+            let mut title = vec![format!("After turn {}, no answer yet", v["after"])];
+            title.extend(source);
+            (title, vec![])
+        }
+        _ => return None,
+    })
+}
+
+/// One entry of a timeline, an outline or a search.
 fn moment(v: &Value, md: bool) {
     let text = |key: &str| v[key].as_str().map(|s| s.replace(char::is_control, " "));
+    // What an outline adds to an entry: what was done, and how to read it all.
+    let close = || {
+        let indent = if md { "    " } else { "  " };
+        let did = if v["did"].is_object() { &v["did"] } else { v };
+        let mut lines = Vec::new();
+        if v["type"] == "turn" || v["did"].is_object() {
+            lines.extend(
+                digest(did)
+                    .into_iter()
+                    .map(|line| format!("did       {line}")),
+            );
+        }
+        for ran in did["ran"].as_array().into_iter().flatten() {
+            let command = ran["command"].as_str().unwrap_or_default();
+            lines.push(format!("ran       {command} ({})", outcome(ran)));
+        }
+        if did["shortened"] == true && v["did"].is_object() {
+            lines.push("ran       more than is listed here".into());
+        }
+        lines.extend(text("read").map(|command| format!("read      {command}")));
+        for line in lines {
+            println!("{indent}{}", line.replace(char::is_control, " "));
+        }
+        println!();
+    };
+    if let Some((title, lines)) = other(v) {
+        let title = title.join(" · ");
+        println!("{}", if md { format!("### {title}\n") } else { title });
+        for line in lines {
+            let line = line.replace(char::is_control, " ");
+            println!("{}{line}", if md { "    " } else { "  " });
+        }
+        return close();
+    }
     if v["type"] == "tool" {
         let mut what: Vec<_> = text("command").into_iter().collect();
         let files = v["files"].as_array().into_iter().flatten();
@@ -517,6 +647,7 @@ fn moment(v: &Value, md: bool) {
         (None, None) => "Continued without a new request".into(),
     };
     let mut title = vec![utc(v["at"].as_i64().unwrap_or(0)), kind];
+    title.extend(v["turn"].as_u64().map(|n| format!("turn {n}")));
     title.extend(["status", "end", "source"].into_iter().filter_map(text));
     if v["shortened"] == true {
         title.push("shortened".into());
@@ -528,7 +659,7 @@ fn moment(v: &Value, md: bool) {
             println!("{}{key:<9} {value}", if md { "    " } else { "  " });
         }
     }
-    println!();
+    close();
 }
 
 /// Days to a calendar date, after Howard Hinnant's civil_from_days.
