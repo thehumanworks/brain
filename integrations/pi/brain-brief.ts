@@ -25,10 +25,13 @@ function hook(event: object, args = ARGS): Promise<string | undefined> {
   }).catch(() => undefined);
 }
 
-// Brain shortens a text to its limit and keeps the end, so it needs all of it. This
-// only keeps the event below Brain's own limit for one.
+// Brain keeps the start and the end of a long text, so it needs both. This only
+// keeps an event below Brain's own limit of 1 MiB, even if JSON escapes every character.
+const HALF = 65536;
 function excerpt(text: string): string {
-  return text.slice(0, 262144).replace(/\p{Surrogate}$/u, "");
+  if (text.length <= 2 * HALF) return text.toWellFormed();
+  const [start, end] = [text.slice(0, HALF), text.slice(-HALF)];
+  return start.replace(/\p{Surrogate}$/u, "") + end.replace(/^\p{Surrogate}/u, "");
 }
 
 // Only the tools that change files or run commands.

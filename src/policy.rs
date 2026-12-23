@@ -32,6 +32,8 @@ pub const TURN_DIGEST_LIMIT: usize = 2 * KIB;
 /// 30,000 characters of a command's output and cuts the middle out of a longer one.
 pub const TIMELINE_LIMIT: usize = 24 * KIB;
 pub const EVENT_LIMIT: usize = MIB;
+/// Pi sends so many characters of the start and of the end of a very long text.
+pub const PI_HALF: usize = 65536;
 /// Larger, because an edit can come with the whole file.
 pub const TOOL_EVENT_LIMIT: usize = 8 * MIB;
 pub const FILE_LIMIT: u64 = 4 * MIB as u64;
@@ -569,7 +571,7 @@ pub fn clauses() -> Vec<Clause> {
         "note.text-limit" Enforced "Automatic notes store at most {request_limit} of each request and \
             {reply_limit} of each reply, and only after the credential filter has seen all of it.";
         "note.both-ends" Checked "A longer one keeps about three quarters of that from its start and a quarter from its \
-            end, with `{CUT}` between them.";
+            end, with `{CUT}` between them. Pi sends Brain the first and the last {PI_HALF} characters of a longer text.";
         "timeline.append" Checked "A note keeps the turns of its task in order. Each has the request, the reply, \
             how it ended, the time and the session. A session that opens the task adds its requests to the \
             same history.";

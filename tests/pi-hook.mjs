@@ -133,12 +133,17 @@ test("Pi records user turns and only the settled assistant text", async (t) => {
   assert.equal((await events()).at(-1).transcript_path, file);
   await settle();
   assert.equal((await events()).at(-1).last_assistant_message, null);
-  const long = "continue" + " ".repeat(262135) + "🐝 keep waiting";
+  // The middle of a long text goes, and no half of a bee stays.
+  const long = "continue" + " ".repeat(65527) + "🐝" + "\u0001".repeat(1 << 20) + "🐝" +
+    "\u0001".repeat(65519) + " keep waiting 🐝";
+  assert.ok(!long.slice(0, 65536).isWellFormed() && !long.slice(-65536).isWellFormed());
   input(long);
   await before(long);
   const cut = (await events()).at(-1);
   assert.equal(cut.truncated, true);
   assert.ok(cut.prompt.isWellFormed());
+  assert.ok(cut.prompt.startsWith("continue ") && cut.prompt.endsWith("\u0001 keep waiting 🐝"));
+  assert.ok(cut.prompt.length > 131000 && Buffer.byteLength(JSON.stringify(cut)) < 1 << 20);
   await message("assistant", long);
   await settle();
   assert.equal((await events()).at(-1).truncated, true);

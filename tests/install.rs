@@ -295,7 +295,7 @@ fn replaces_unedited_files_from_the_previous_release() {
         home.run(&["install", "--pi"]);
         let now = home.read(PI);
         assert!(now.contains(&format!("const ARGS = {args};")) && !now.contains("/old/bin"));
-        assert!(now.contains("slice(0, 262144)"));
+        assert!(now.contains("const HALF = 65536;"));
         for (path, text) in old {
             assert_ne!(home.read(path), text);
         }
@@ -364,7 +364,7 @@ fn replaces_unedited_files_from_the_previous_release() {
         let before = home.read(hooks);
         if agent == "pi" {
             // 0.5.0 sent only the start of a long text.
-            let old = before.replace("slice(0, 262144)", "slice(0, 8192)");
+            let old = before.replace("const HALF = 65536;", "const HALF = 4096;");
             assert_ne!(old, before);
         }
         let skill = |name: &str| format!("{dir}/skills/{name}/SKILL.md");
