@@ -5860,12 +5860,43 @@ fn a_search_says_which_commands_and_names_it_has_only_in_part() {
         assert!(f.missing(&task, Some("2")).ends_with(PARTIAL), "{case}");
     }
     // A call in no turn on record counts for the turn before it.
-    let f = Fixture::new(true);
-    f.first();
-    f.event("sender", "Stop", 1, "Went");
-    f.open("reader");
-    f.tool("reader", "PostToolUse", 1, "a", "Bash", &long);
-    assert!(f.missing("retries", None).ends_with(PARTIAL));
+    let patch = "*** Begin Patch\n*** Update File: /elsewhere/x.py\n-a\n*** End Patch";
+    for (tool, input) in [
+        ("Bash", &*long),
+        ("Bash", "curl --password abc https://needle/x"),
+        ("apply_patch", patch),
+    ] {
+        let f = Fixture::new(true);
+        f.first();
+        f.event("sender", "Stop", 1, "Went");
+        f.open("reader");
+        f.tool("reader", "PostToolUse", 1, "a", tool, input);
+        assert!(f.missing("retries", None).ends_with(PARTIAL), "{input}");
+    }
+    // The summary has no room for the first command, but its entry is there.
+    let f = Fixture::new(false);
+    f.submit(1, "Go");
+    f.shell(1, &long);
+    (0..14).for_each(|i| f.shell(1, &format!("ls {i} {}", "d".repeat(200))));
+    assert!(f.missing(&f.draft(), None).ends_with(PARTIAL));
+}
+
+// policy: outline.words
+#[test]
+fn a_text_that_is_hardly_too_long_stays_whole() {
+    let f = Fixture::new(false);
+    for turn in 1..=40 {
+        let more = usize::from(turn % 2);
+        f.submit(turn, &"q".repeat(1024 + more));
+        f.event("sender", "Stop", turn, &"r".repeat(344 + more));
+    }
+    let pages = f.outline(&f.draft(), Form::Json);
+    for t in pages.iter().flat_map(entries) {
+        for key in ["request", "reply"] {
+            let cut = t[key].as_str().unwrap().contains(" characters …] ");
+            assert_eq!(cut, t["turn"].as_u64().unwrap() % 2 == 1, "{key} {t}");
+        }
+    }
 }
 
 // policy: search.missing, outline.words
@@ -6064,6 +6095,9 @@ fn every_format_prints_the_marks_of_a_record() -> Result<()> {
             );
         }
         assert!(!text.contains("Lists left out"));
+        let own = f.get("sender");
+        let token = own["turn"].as_str().unwrap();
+        assert_eq!(form.print(&own).contains(token), form == Form::Text);
     }
     for form in FORMS {
         let page = &f.outline("crabs", form)[0];
