@@ -244,6 +244,8 @@ fn show(out: &mut String, v: &Value, md: bool) {
             "The rest"
         };
         line!(out, "{name}: {rest}");
+    } else if let Some(turns) = v["rest_turns"].as_str() {
+        line!(out, "Not shown: turns {turns}");
     }
 }
 

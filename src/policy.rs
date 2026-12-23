@@ -770,7 +770,9 @@ pub fn clauses() -> Vec<Clause> {
         "history.killed" Checked "A turn that never ended has no such summary until another turn begins. A reader \
             sees the tool calls that were recorded.";
         "history.numbers" Checked "Turns are numbered from 1 in the order in which Brain saved them. A number never \
-            changes, also when a draft gets a name or older turns are dropped.";
+            changes, also when a draft gets a name or older turns are dropped. There is one exception: Brain 0.5.0 \
+            does not keep the number of the first turn that is left if it was not turn 1. If it changes such a \
+            task and the file is deleted as well, that turn becomes turn 1.";
         "history.limit" Checked "A task keeps up to about {history_limit} of turns. The oldest go first, except \
             the first request. Every read of the history says which ones are gone.";
         "history.joined" Checked "The answer to a menu moves to the chosen task with its turns and their summaries.";
@@ -779,6 +781,11 @@ pub fn clauses() -> Vec<Clause> {
             to the file. A turn that only the file has is not shown.";
         "history.lifetime" Checked "The file goes with its note: when the task is completed, when the note has \
             expired and is cleaned up, and when capture is turned off or reset. No request or reply stays behind.";
+        "history.commit" Checked "A file is only deleted after the change that lets go of it is committed. If Brain is \
+            killed in between, or before the first turn of a task is committed, the next event in any project deletes the file.";
+        "history.time" Checked "The time of a read grows in proportion to the turns, the checkpoints and the recorded calls.";
+        "history.space" Declared "The file takes disk space that the journal also needs. On a disk that is almost full, \
+            capture pauses earlier than with Brain 0.5.0.";
         "history.transcripts" Checked "Turning transcript pointers off also erases the summaries of what was done, \
             for the same reason as the tool calls. The turns stay.";
         "history.older-notes" Checked "The turns in a note of Brain 0.4.0 or 0.5.0 start the file at the next event.";
@@ -790,7 +797,8 @@ pub fn clauses() -> Vec<Clause> {
             {request_first} and its last {request_last}, a longer reply {OUTLINE_REPLY} of each.";
         "outline.pages" Checked "The outline comes in pages that each fit in the same limit. The first one describes \
             the task and lists the commands for all of them in `pages`. `page_count` says how many there are if the \
-            path of the journal makes the list too long. The `rest` of each page is the command for the next.";
+            path of the journal makes the list too long. The `rest` of each page is the command for the next. \
+            `rest_turns` names its turns, also when the path of the journal cannot be shown in a command.";
         "outline.shorter" Checked "If that takes more than {OUTLINE_PAGES} pages, the replies lose their end. If it still \
             does, a request of more than {short} characters shows its first {short_first} and its last {short_last}. \
             After that the number of pages grows. No turn loses its entry or its request.";

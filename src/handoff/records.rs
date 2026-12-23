@@ -1,6 +1,6 @@
 //! Small, replaceable notes. SQLite indexes the lookup keys. Everything else is
 //! typed JSON so an event updates one complete snapshot, never half a turn.
-use super::{gate::Excerpt, history, transcript::Pointer};
+use super::{files::Files, gate::Excerpt, history, transcript::Pointer};
 use crate::{
     journal::Traced,
     policy::{
@@ -74,6 +74,10 @@ pub(super) struct Note {
     /// Older turns removed to stay within the limit.
     #[serde(default)]
     pub dropped: usize,
+    /// The number of the first turn in `log` if older ones went before it. 0 if
+    /// not known, because 0.5.0 drops this field.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub first: usize,
     /// One for each session, the latest last. Empty unless the project opted in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transcripts: Vec<Pointer>,
@@ -92,11 +96,19 @@ pub(super) struct Note {
     pub traced: Option<Traced>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// A note whose text is gone, so its turns and tool calls must go too.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Gone {
     pub project: String,
     pub note: String,
     pub sources: BTreeSet<String>,
+    /// The note that has taken over its turns and gets its tool calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
 }
 
 impl Note {
@@ -106,6 +118,7 @@ impl Note {
         self.answer = None;
         self.log.clear();
         self.dropped = 0;
+        self.first = 0;
         self.transcripts.clear();
         self.trail = None;
     }
@@ -158,6 +171,7 @@ impl Note {
         previous.log.append(&mut self.log);
         self.log = previous.log;
         self.dropped = previous.dropped;
+        self.first = previous.first;
         previous
             .transcripts
             .retain(|t| self.transcripts.iter().all(|own| own.source != t.source));
@@ -185,6 +199,7 @@ impl Note {
             project: project.into(),
             note: self.trail.clone()?,
             sources: self.sources(),
+            into: None,
         })
     }
 
@@ -227,6 +242,9 @@ impl Note {
             sizes.remove(oldest);
             self.log.remove(oldest);
             self.dropped += 1;
+            if oldest == 0 {
+                self.first = self.dropped + 1;
+            }
         }
         Ok(())
     }
@@ -243,13 +261,12 @@ impl Note {
         self.log.len() + self.dropped
     }
 
-    /// The turns of the note with their numbers. The first one kept is taken to
-    /// be the first of all, the others are the latest.
+    /// The turns of the note with their numbers. All but the first are the latest.
     pub fn numbered(&self) -> impl Iterator<Item = (usize, &Turn)> {
         let pinned = self.log.first().is_some_and(|t| t.request.is_some());
         let turns = self.log.iter().enumerate();
         turns.map(move |(i, t)| match i {
-            0 if pinned => (1, t),
+            0 if pinned => (self.first.max(1), t),
             i => (i + 1 + self.dropped, t),
         })
     }
@@ -366,25 +383,53 @@ pub(super) fn cleanup(tx: &Transaction, now: i64) -> Result<Vec<Gone>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut gone = Vec::new();
     for (project, handle, data) in rows {
-        if let Ok(old) = serde_json::from_str::<Note>(&data) {
-            Session::unpoint(tx, &project, &handle, &old.sources())?;
-            gone.extend(old.gone(&project));
-        }
-        if handle.starts_with('@') {
-            tx.execute(
-                "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
-                params![project, handle],
-            )?;
-        } else {
-            // A tombstone must survive expiry. Deleting the invalidation would
-            // let an old, now contradicted, checkpoint look current again.
-            let mut note: Note = serde_json::from_str(&data)?;
-            note.expire();
-            tx.execute(
-                "UPDATE handoffs SET updated=0,data=?3 WHERE project=?1 AND handle=?2",
-                params![project, handle, serde_json::to_string(&note)?],
-            )?;
-        }
+        gone.extend(expire(tx, &project, &handle, &data)?);
+    }
+    Ok(gone)
+}
+
+/// The same for the one note an event is about, however many others wait. A
+/// reader does not see what it has beside the journal any more.
+pub(super) fn retire(
+    tx: &Transaction,
+    p: &Project,
+    handle: &str,
+    now: i64,
+) -> Result<Option<Gone>> {
+    let row = tx.query_row(
+        "SELECT data FROM handoffs WHERE project=?1 AND handle=?2 AND updated>0",
+        params![p.key(), handle],
+        |r| r.get::<_, String>(0),
+    );
+    let Some(data) = row.optional()? else {
+        return Ok(None);
+    };
+    if serde_json::from_str::<Note>(&data)?.live(now) {
+        return Ok(None);
+    }
+    expire(tx, p.key(), handle, &data)
+}
+
+fn expire(tx: &Transaction, project: &str, handle: &str, data: &str) -> Result<Option<Gone>> {
+    let mut gone = None;
+    if let Ok(old) = serde_json::from_str::<Note>(data) {
+        Session::unpoint(tx, project, handle, &old.sources())?;
+        gone = old.gone(project);
+    }
+    if handle.starts_with('@') {
+        tx.execute(
+            "DELETE FROM handoffs WHERE project=?1 AND handle=?2",
+            params![project, handle],
+        )?;
+    } else {
+        // A tombstone must survive expiry. Deleting the invalidation would
+        // let an old, now contradicted, checkpoint look current again.
+        let mut note: Note = serde_json::from_str(data)?;
+        note.expire();
+        tx.execute(
+            "UPDATE handoffs SET updated=0,data=?3 WHERE project=?1 AND handle=?2",
+            params![project, handle, serde_json::to_string(&note)?],
+        )?;
     }
     Ok(gone)
 }
@@ -562,17 +607,16 @@ impl Session {
     }
 
     /// The user answered a menu, which began a note of its own. If it holds
-    /// nothing else, it becomes the latest part of the chosen task. Returns the
-    /// joined note and the trail of the one that is gone.
+    /// nothing else, it becomes the latest part of the chosen task.
     pub fn fold(
         &self,
-        (tx, store): (&Transaction, &Store),
+        (tx, store, files): (&Transaction, &Store, &mut Files),
         p: &Project,
         source: &str,
         shown: i64,
         (task, chosen): (&str, Note),
         now: i64,
-    ) -> Result<Option<(Note, Option<String>)>> {
+    ) -> Result<Option<Note>> {
         let draft = self.link.as_ref().filter(|l| l.handle.starts_with('@'));
         let Some(link) = draft.filter(|l| l.handle != task) else {
             return Ok(None);
@@ -583,7 +627,7 @@ impl Session {
             return Ok(None);
         };
         let turns = history::turns(store, p, &note);
-        let trail = note.trail.take();
+        let gone = note.gone(p.key());
         let earlier = chosen.turns();
         let first = chosen.first_request().map(|(r, _)| r);
         let before = chosen.request.clone().filter(|r| Some(r) != first);
@@ -595,13 +639,15 @@ impl Session {
             (told.n, told)
         });
         let event = (history::Event::None, now, None);
-        history::record(store, p, &mut note, event, turns.collect())?;
+        files.delete(retire(tx, p, task, now)?);
+        history::record((store, files), p, &mut note, event, turns.collect())?;
         note.save(tx, p, task, now)?;
         remove_draft(tx, p, &link.handle)?;
-        if let Some(id) = &trail {
-            history::forget(store, p.key(), id);
-        }
-        Ok(Some((note, trail)))
+        files.delete(gone.map(|gone| Gone {
+            into: note.trail.clone(),
+            ..gone
+        }));
+        Ok(Some(note))
     }
 
     pub fn by_turn(db: &Connection, p: &Project, token: &str, now: i64) -> Result<Option<String>> {

@@ -3,7 +3,14 @@
 use super::*;
 use crate::{policy, project::tests::git};
 use proptest::prelude::*;
-use std::{fs, io::Read, path::PathBuf, sync::Barrier, thread};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Barrier,
+    thread,
+    time::Duration,
+};
 use tempfile::TempDir;
 
 fn hook(store: &Store, harness: &str, input: impl Read) -> Option<String> {
@@ -3920,6 +3927,23 @@ fn a_very_long_task_keeps_every_request() -> Result<()> {
     assert_eq!(entries(&some), all[99..103]);
     assert!(some["pages"].is_null() && some["rest"].is_string());
 
+    // In between, only the end of the replies has to go.
+    let middle = |turns: usize| {
+        let f = Fixture::new(false);
+        for turn in 0..turns {
+            f.submit((turn % 200) as u8, &format!("{turn} {}", &filler[..900]));
+            f.event("sender", "Stop", (turn % 200) as u8, &filler);
+        }
+        let pages = f.outline(&f.draft(), Form::Json);
+        let all: Vec<_> = pages.iter().flat_map(entries).collect();
+        let whole = |t: &Value| !t["request"].as_str().unwrap().contains(" [… ");
+        let tail = |t: &Value| t["reply"].as_str().unwrap().contains(" …] ");
+        (all.iter().all(whole), all.iter().any(tail))
+    };
+    assert_eq!(middle(120), (true, true));
+    assert_eq!(middle(140), (true, false));
+    assert_eq!(middle(160), (false, false));
+
     // With fewer turns there is room for more of each.
     let f = Fixture::new(false);
     for turn in 1..=30 {
@@ -3944,7 +3968,9 @@ fn a_very_long_task_keeps_every_request() -> Result<()> {
 // policy: outline.exact, outline.pages, outline.turns, search.hits
 #[test]
 fn every_read_fits_as_it_is_printed() -> Result<()> {
-    for (turns, words) in [(18, 20), (50, 12), (60, 90), (200, 20)] {
+    let mut exact = [0; 3];
+    let short = (1..=20).step_by(2).map(|words| (18, words));
+    for (turns, words) in short.chain([(50, 12), (60, 90), (200, 20)]) {
         let f = Fixture::new(false);
         for turn in 1..=turns {
             // Quotes, controls and wide letters take more room in some formats.
@@ -3960,7 +3986,8 @@ fn every_read_fits_as_it_is_printed() -> Result<()> {
                 let all: Vec<_> = f.outline(&task, form).iter().flat_map(entries).collect();
                 assert_eq!(numbers(&all), (1..=u64::from(turns)).collect::<Vec<_>>());
             } else {
-                assert_eq!((turns, form), (18, Form::Text));
+                assert_eq!(turns, 18);
+                exact[FORMS.iter().position(|f| *f == form).unwrap()] += 1;
             }
             let hits = read(Past::Search("say", None));
             assert!(form.print(&hits).len() <= policy::TIMELINE_LIMIT);
@@ -3984,6 +4011,25 @@ fn every_read_fits_as_it_is_printed() -> Result<()> {
             }
         }
     }
+    // What fits as text can be too long as JSON.
+    assert!(0 < exact[0] && exact[0] < exact[1], "{exact:?}");
+    Ok(())
+}
+
+// policy: outline.range
+#[test]
+fn a_range_gives_an_outline_of_a_short_task_too() -> Result<()> {
+    let f = Fixture::new(false);
+    for turn in 1..=3 {
+        f.submit(turn, &format!("Ask {turn}"));
+        f.event("sender", "Stop", turn, "Told");
+    }
+    let page = f.past(&f.draft(), Past::Timeline(Some(Range::parse("2")?)));
+    assert_eq!(
+        (&page["outline"], numbers(&entries(&page))),
+        (&json!(true), vec![2])
+    );
+    assert_eq!(page["rest_turns"], "3");
     Ok(())
 }
 
@@ -4099,6 +4145,12 @@ fn a_search_has_one_hit_for_each_turn() -> Result<()> {
         let wanted = Past::Search(none, None);
         assert!(past(&f.store, &f.p, &task, &wanted, Form::Json).is_err());
     }
+
+    // A search text longer than a snippet has no hits inside a hit.
+    let f = Fixture::new(false);
+    f.submit(1, &"ab".repeat(200));
+    let found = f.search(&f.draft(), &"ab".repeat(100));
+    assert_eq!(found["hits"][0]["places"], 2);
     Ok(())
 }
 
@@ -4178,11 +4230,12 @@ fn a_record_says_what_it_does_not_show() -> Result<()> {
     assert_eq!(f.open("other")["dropped"], lost);
 
     // A long record makes room for it and stays below its limit.
+    let mut whole = Value::Null;
     for size in (900..policy::REQUEST_LIMIT).step_by(40) {
         let f = Fixture::new(false);
         for turn in 1..=4 {
             f.submit(turn, &format!("{turn}{}", "w".repeat(size)));
-            f.edit(turn, &["a.rs", "b.rs"]);
+            f.edit(turn, &[&"a".repeat(90), &"b".repeat(90)]);
             f.event("sender", "Stop", turn, "Done");
         }
         let seen = f.open("reader");
@@ -4191,7 +4244,13 @@ fn a_record_says_what_it_does_not_show() -> Result<()> {
         let shown = shown.filter(|key| seen[**key].is_string()).count();
         let missing = format!("{} requests of the user are not shown here.", 4 - shown);
         assert!(said(&seen).starts_with(&missing), "{size} {}", said(&seen));
+        if seen["kind"] == "draft" {
+            whole = seen;
+        }
     }
+    // The hints went before anything that the record says.
+    assert_eq!(whole["trail_omitted"], true);
+    assert!(whole.get("files_edited").is_none());
     Ok(())
 }
 
@@ -4221,7 +4280,13 @@ fn what_was_done_in_a_turn_outlives_the_trail() -> Result<()> {
     assert_eq!(did["files"], json!(["src/timer.py"]));
     assert_eq!(did["last"][0]["command"], "make early");
     assert!(did.get("incomplete").is_none());
-    let hit = &f.search(&task, "MAKE EARLY")["hits"][0];
+    let found = f.search(&task, "MAKE EARLY");
+    let note = found["not_searched"].as_str().unwrap();
+    assert!(
+        note.ends_with("Some commands or files of 4 turns are not on record."),
+        "{note}"
+    );
+    let hit = &found["hits"][0];
     assert_eq!((&hit["turn"], &hit["in"]), (&json!(2), &json!("command")));
     // A turn that lost entries before it ended says so.
     let long = &f.turn(&task, 5)[0]["did"];
@@ -4466,7 +4531,13 @@ fn a_number_never_changes() -> Result<()> {
     for n in 1..=30 {
         note.log
             .push(turn(n, (n > 1).then_some(&*format!("q{n} {long}"))));
-        history::record(&f.store, &f.p, &mut note, event(n), Default::default())?;
+        history::record(
+            (&f.store, &mut Files::default()),
+            &f.p,
+            &mut note,
+            event(n),
+            Default::default(),
+        )?;
         note.save(&tx, &f.p, "@late", now())?;
     }
     let turns = history::turns(&f.store, &f.p, &note);
@@ -4490,6 +4561,7 @@ fn a_menu_answer_takes_its_turns_and_what_it_did_along() -> Result<()> {
     assert_eq!(f.histories().len(), 3);
     f.pick("reader", &menu, "retries").unwrap();
     assert_eq!(f.histories().len(), 2, "the answer's own file is gone");
+    assert!(f.did("retries").contains(&"git log ended".into()));
     for trail in f.trails() {
         fs::remove_file(trail)?;
     }
@@ -4688,6 +4760,765 @@ fn turning_transcripts_off_keeps_the_turns_but_not_what_was_done() -> Result<()>
     Ok(())
 }
 
+/// What has to happen when a commit fails or Brain is killed around it.
+impl Fixture {
+    fn done(&self) -> Save {
+        Save {
+            task: "retries".into(),
+            expect: 1,
+            status: "done".into(),
+            progress: "Fixed".into(),
+            evidence: Some("test passed".into()),
+            ..Save::default()
+        }
+    }
+    fn lock(&self) -> Connection {
+        self.store.existing(true).unwrap().unwrap()
+    }
+    /// Forty turns, of which the note has only the latest.
+    fn long(&self) {
+        self.first();
+        self.event("sender", "Stop", 1, "Ready");
+        for turn in 2..=40 {
+            self.submit(turn, &format!("ask{turn} {}", "x".repeat(3000)));
+            self.shell(turn, &format!("make part{turn}"));
+            self.event("sender", "Stop", turn, "Fine");
+        }
+    }
+    /// Turns that a reader can still see.
+    fn readable(&self, task: &str) -> usize {
+        named(&self.pages(task, "1-9999"), "turn").len()
+    }
+    fn elsewhere(&self) {
+        self.event("someone", "UserPromptSubmit", 1, "Unrelated work");
+    }
+    fn age(&self, days: i64) -> Result<()> {
+        self.lock().execute(
+            "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1)",
+            [now() - days * 24 * 3_600_000],
+        )?;
+        Ok(())
+    }
+}
+
+fn older_than_a_week(path: &Path) {
+    let time = std::time::SystemTime::now() - Duration::from_secs(8 * 86_400);
+    let file = fs::File::open(path).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+// policy: history.commit
+#[test]
+fn a_completion_that_fails_deletes_nothing() -> Result<()> {
+    let f = Fixture::new(true);
+    f.long();
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    // A reader keeps the commit from getting through.
+    let reader = f.lock();
+    let tx = reader.unchecked_transaction()?;
+    tx.query_row("SELECT count(*) FROM handoffs", [], |r| r.get::<_, i64>(0))?;
+    assert!(checkpoint(&f.store, &f.p, f.done(), turn.as_deref()).is_err());
+    drop(tx);
+    assert_eq!(f.readable("retries"), 40);
+    assert!(f.did("retries").contains(&"make part40 ended".into()));
+    // Nor does the next event, although a list says what was to be deleted.
+    let lists = || f.histories().iter().filter(|p| is_list(p)).count();
+    assert_eq!(lists(), 1);
+    f.elsewhere();
+    assert_eq!((lists(), f.readable("retries")), (0, 40));
+    assert!(f.did("retries").contains(&"make part40 ended".into()));
+    checkpoint(&f.store, &f.p, f.done(), turn.as_deref())?;
+    assert!(
+        f.histories()
+            .iter()
+            .all(|p| !fs::read_to_string(p).unwrap().contains("ask40"))
+    );
+    assert_eq!(lists(), 0);
+    Ok(())
+}
+
+// policy: history.commit, history.lifetime
+#[test]
+fn a_crash_after_a_commit_leaves_no_file_behind() -> Result<()> {
+    for torn in [false, true] {
+        let f = Fixture::new(true);
+        f.long();
+        assert!(f.traces().contains("make part40"));
+        let mut db = f.lock();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut files = Files::default();
+        files.delete(f.note("retries").gone(f.p.key()));
+        files.prepare(&f.store);
+        tx.execute("DELETE FROM handoffs", [])?;
+        tx.commit()?;
+        drop(db);
+        if torn {
+            let list = f.histories().into_iter().find(|p| is_list(p)).unwrap();
+            fs::write(list, "{\"project\":")?;
+        }
+        f.elsewhere();
+        let left = f.histories();
+        assert!(
+            left.iter()
+                .all(|p| !fs::read_to_string(p).unwrap().contains("ask40"))
+        );
+        assert!(!left.iter().any(|p| is_list(p)));
+        assert_eq!(f.traces().contains("make part40"), torn);
+    }
+    Ok(())
+}
+
+// policy: history.commit, history.joined
+#[test]
+fn a_crash_after_a_menu_answer_still_moves_what_it_did() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("reader", "UserPromptSubmit", 1, "The first one");
+    f.tool("reader", "PostToolUse", 1, "a", "Bash", "git log");
+    let rows = list(&f.store, &f.p)?;
+    let draft = rows.iter().find(|r| r["task"] != "retries").unwrap();
+    let draft = draft["task"].as_str().unwrap();
+    let mut gone = f.note(draft).gone(f.p.key()).unwrap();
+    let mut kept = f.note("retries");
+    gone.into.clone_from(&kept.trail);
+    kept.sessions.insert("codex:reader".into());
+    let mut db = f.lock();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut files = Files::default();
+    files.delete([gone]);
+    files.prepare(&f.store);
+    kept.save(&tx, &f.p, "retries", now())?;
+    tx.execute("DELETE FROM handoffs WHERE handle=?1", [draft])?;
+    tx.commit()?;
+    drop(db);
+    f.elsewhere();
+    assert!(f.did("retries").contains(&"git log ended".into()));
+    assert!(!f.histories().iter().any(|p| is_list(p)));
+    Ok(())
+}
+
+/// What Brain writes down before it deletes the files of a note.
+fn is_list(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "gone")
+}
+
+// policy: history.commit
+#[test]
+fn a_first_turn_that_was_never_committed_goes_with_the_next_event() -> Result<()> {
+    let f = Fixture::new(false);
+    let turn = records::Turn {
+        at: now(),
+        source: "codex:sender".into(),
+        request: Some(gate::Excerpt::request("PLANTED").0),
+        reply: None,
+        end: records::Phase::Pending,
+        shortened: false,
+    };
+    let mut note = Note {
+        log: vec![turn],
+        ..Note::default()
+    };
+    let mut files = Files::default();
+    let event = (Event::Began, now(), None);
+    history::record(
+        (&f.store, &mut files),
+        &f.p,
+        &mut note,
+        event,
+        Default::default(),
+    )?;
+    assert!(f.disk().contains("PLANTED"));
+    f.elsewhere();
+    assert!(!f.disk().contains("PLANTED"));
+    assert_eq!(f.histories().len(), 1);
+    // The usual way leaves no list.
+    f.elsewhere();
+    assert!(!is_list(&f.histories()[0]));
+    Ok(())
+}
+
+// policy: history.lifetime
+#[test]
+fn an_expired_task_loses_its_files_however_many_others_wait() -> Result<()> {
+    type Act = fn(&Fixture) -> Result<()>;
+    let acts: [Act; 3] = [
+        |f| checkpoint(&f.store, &f.p, f.done(), None).map(drop),
+        |f| {
+            let edit = Save {
+                status: "active".into(),
+                next_step: Some("Go on".into()),
+                evidence: None,
+                ..f.done()
+            };
+            checkpoint(&f.store, &f.p, edit, None).map(drop)
+        },
+        |f| {
+            f.submit(9, "Back again");
+            Ok(())
+        },
+    ];
+    for act in acts {
+        let f = Fixture::new(true);
+        for i in 0..40 {
+            f.event(
+                &format!("s{i}"),
+                "UserPromptSubmit",
+                1,
+                &format!("Filler {i}"),
+            );
+        }
+        f.submit(1, "PLANTEDASK");
+        f.shell(1, "make PLANTEDRUN");
+        f.save(0, f.get("sender")["turn"].as_str())?;
+        f.event("sender", "Stop", 1, "PLANTEDTELL");
+        f.age(8)?;
+        act(&f)?;
+        let planted = |files: Vec<PathBuf>| {
+            files
+                .iter()
+                .any(|p| fs::read_to_string(p).unwrap().contains("PLANTED"))
+        };
+        assert!(!planted(f.histories()) && !planted(f.trails()));
+    }
+    Ok(())
+}
+
+// policy: history.lifetime
+#[test]
+fn the_older_half_of_a_live_task_stays() -> Result<()> {
+    let f = Fixture::new(false);
+    let long = "\"".repeat(policy::REQUEST_LIMIT);
+    for turn in 1..=60 {
+        f.submit(turn, &format!("ask{turn} {long}"));
+        f.event("sender", "Stop", turn, &long);
+    }
+    let (task, count) = (f.draft(), f.histories().len());
+    assert_eq!(count, 2);
+    let stray = f
+        .histories()
+        .into_iter()
+        .find(|p| !p.to_str().unwrap().ends_with(".old"));
+    let stray = PathBuf::from(format!("{}.AbC123", stray.unwrap().display()));
+    fs::write(&stray, "left by a crash")?;
+    for path in f.histories() {
+        older_than_a_week(&path);
+    }
+    f.elsewhere();
+    assert_eq!(f.readable(&task), 60);
+    assert!(!stray.exists());
+    // It was looked up once and not again with every event.
+    let changed = |path: &Path| {
+        path.metadata()
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap()
+    };
+    let current = f
+        .histories()
+        .into_iter()
+        .filter(|p| !p.to_str().unwrap().ends_with(".old"));
+    for path in current {
+        assert!(changed(&path) < Duration::from_secs(3600));
+    }
+    // Without its note it goes.
+    f.lock()
+        .execute("DELETE FROM handoffs WHERE handle=?1", [&task])?;
+    for path in f.histories() {
+        older_than_a_week(&path);
+    }
+    f.elsewhere();
+    assert!(
+        f.histories()
+            .iter()
+            .all(|p| !fs::read_to_string(p).unwrap().contains("ask60"))
+    );
+    Ok(())
+}
+
+// policy: history.fallback
+#[test]
+fn numbers_that_were_never_committed_hide_no_later_turn() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    let id = f.note("retries").trail.unwrap();
+    let path = f.store.history_of(f.p.key(), &id);
+    let long = "\"".repeat(policy::REQUEST_LIMIT);
+    let size = || path.metadata().unwrap().len();
+    let half = policy::HISTORY_LIMIT as u64 / 2;
+    let mut turn = 1;
+    while size() < half - 14_000 {
+        turn += 1;
+        f.submit(turn, &long);
+        f.event("sender", "Stop", turn, "Fine");
+    }
+    f.event("other", "UserPromptSubmit", 1, "Something else");
+    f.event("reader", "SessionStart", 0, "");
+    let reference = f.offer("reader");
+    let menu = open(&f.store, &f.p, &reference, Some("codex:reader"))?.unwrap();
+    for turn in 2..=5 {
+        f.event("reader", "UserPromptSubmit", turn, &format!("Stale {turn}"));
+        f.event("reader", "Stop", turn, "Stale");
+    }
+    // Brain is killed before the commit of the answer to the menu.
+    let journal = fs::read(&f.store.path)?;
+    let options = menu["options"].as_array().unwrap();
+    let pick = options.iter().find(|o| o["task"] == "retries").unwrap();
+    let words = shell_words::split(pick["open"].as_str().unwrap())?;
+    let reference = words.iter().find(|w| w.starts_with("h.")).unwrap();
+    open(&f.store, &f.p, reference, Some("codex:reader"))?.unwrap();
+    fs::write(&f.store.path, journal)?;
+    assert!(fs::read_to_string(&path)?.contains("Stale 5"));
+
+    let next = turn + 1;
+    f.submit(next, &format!("REAL {long}"));
+    f.event("sender", "Stop", next, &format!("REAL REPLY {long}"));
+    assert!(older(&path).exists(), "{}", size());
+    for turn in next + 1..=next + 8 {
+        f.submit(turn, &format!("ask{turn} {long}"));
+        f.event("sender", "Stop", turn, "Fine");
+    }
+    let seen = &f.turn("retries", usize::from(next))[0];
+    assert!(seen["request"].as_str().unwrap().starts_with("REAL "));
+    assert!(seen["reply"].as_str().unwrap().starts_with("REAL REPLY"));
+    assert_eq!(f.readable("retries"), usize::from(next) + 8);
+    Ok(())
+}
+
+fn older(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.old", path.display()))
+}
+
+// policy: history.fallback
+#[test]
+fn a_reply_that_was_never_committed_is_not_shown() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "The goal");
+    f.event("sender", "Stop", 1, "Fine");
+    f.submit(2, "The question");
+    let journal = fs::read(&f.store.path)?;
+    f.event("sender", "Stop", 2, "UNCOMMITTED");
+    fs::write(&f.store.path, journal)?;
+    for turn in 3..=14 {
+        f.submit(turn, &"w".repeat(policy::REQUEST_LIMIT));
+        f.event("sender", "Stop", turn, "Fine");
+    }
+    let seen = &f.turn(&f.draft(), 2)[0];
+    assert_eq!(
+        (&seen["end"], &seen["reply"]),
+        (&json!("pending"), &Value::Null)
+    );
+    Ok(())
+}
+
+// policy: history.numbers
+#[test]
+fn the_first_turn_that_is_left_keeps_its_number() -> Result<()> {
+    let f = Fixture::new(true);
+    f.save(0, None)?;
+    // This session was only asked to continue, so its turn has no request.
+    f.open("reader");
+    f.event("reader", "Stop", 1, "Went on");
+    for turn in 2..=16 {
+        f.event(
+            "reader",
+            "UserPromptSubmit",
+            turn,
+            &format!("ask{turn} {}", "w".repeat(4000)),
+        );
+        f.event("reader", "Stop", turn, &"r".repeat(1900));
+    }
+    let start = |n: usize| {
+        let turn = &f.turn("retries", n)[0];
+        turn["request"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(5)
+            .collect::<String>()
+    };
+    assert_eq!(start(2), "ask2 ");
+    // Brain 0.5.0 drops the number, but the file still has it.
+    let journal = fs::read(&f.store.path)?;
+    f.lock()
+        .execute("UPDATE handoffs SET data=json_remove(data,'$.first')", [])?;
+    assert_eq!(start(2), "ask2 ");
+    assert_eq!(f.turn("retries", 1)[0]["reply"], "Went on");
+    fs::write(&f.store.path, journal)?;
+    fs::remove_file(f.history())?;
+    assert_eq!(f.note("retries").numbered().next().unwrap().0, 2);
+    assert_eq!(start(2), "ask2 ");
+    assert_eq!(f.turn("retries", 1)[0]["type"], "dropped");
+    f.event("reader", "UserPromptSubmit", 17, "Next");
+    assert_eq!((start(2), start(17)), ("ask2 ".into(), "Next".into()));
+    Ok(())
+}
+
+// policy: history.limit
+#[test]
+fn a_rotation_repeats_what_an_open_turn_needs() -> Result<()> {
+    let f = Fixture::new(true);
+    f.save(0, None)?;
+    f.open("reader");
+    let stop = |turn: usize, again: bool| {
+        let e = json!({"hook_event_name":"Stop","cwd":f.p.cwd,"session_id":"reader",
+            "turn_id":format!("t{turn}"),"stop_hook_active":again,
+            "last_assistant_message":format!("{turn} {}", "\"".repeat(2000))});
+        hook(&f.store, "codex", e.to_string().as_bytes());
+    };
+    // Turns without a request. When one began follows from the one before.
+    let mut rotated = 0;
+    for turn in 1..=70usize {
+        if turn > 1 {
+            f.event("reader", "UserPromptSubmit", turn as u8, "continue");
+        }
+        let run = format!("make {turn}");
+        for name in ["PreToolUse", "PostToolUse"] {
+            f.tool("reader", name, turn as u8, &run, "Bash", &run);
+        }
+        let old = f.histories().len();
+        stop(turn, false);
+        if f.histories().len() > old && turn > 1 {
+            rotated = turn;
+        }
+        // Another hook sent the agent back to work.
+        stop(turn, true);
+    }
+    assert!(rotated > 0);
+    fs::remove_file(&f.trails()[0])?;
+    for n in 1..=70 {
+        let seen = &f.turn("retries", n)[0];
+        assert_eq!(
+            seen["did"]["last"][0]["command"],
+            format!("make {n}"),
+            "{rotated}"
+        );
+    }
+    Ok(())
+}
+
+// policy: history.limit
+#[test]
+fn a_file_that_cannot_be_replaced_stops_growing() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "The goal");
+    let path = f.history();
+    fs::create_dir(older(&path))?;
+    let mut text = fs::read(&path)?;
+    text.resize(policy::HISTORY_LIMIT, b'\n');
+    fs::write(&path, text)?;
+    f.event("sender", "Stop", 1, "Fine");
+    f.submit(2, "More");
+    assert_eq!(path.metadata()?.len(), policy::HISTORY_LIMIT as u64);
+    assert!(!f.store.gap(&f.p));
+    Ok(())
+}
+
+// policy: history.lifetime, history.fallback
+#[test]
+fn a_directory_in_the_way_stops_no_command() -> Result<()> {
+    for old in [false, true] {
+        let f = Fixture::new(false);
+        f.store.allow_transcripts(&f.p, true)?;
+        f.submit(1, "The goal");
+        let file = f.history();
+        let path = if old {
+            older(&file)
+        } else {
+            fs::remove_file(&file)?;
+            file
+        };
+        fs::create_dir(&path)?;
+        f.event("sender", "Stop", 1, "Fine");
+        f.store.allow_transcripts(&f.p, false)?;
+        f.store.enroll(&f.p, false)?;
+        assert!(!f.store.enrolled(&f.p)?);
+        assert_eq!(f.histories(), [path]);
+    }
+    Ok(())
+}
+
+// policy: history.digest
+#[test]
+fn a_summary_never_exceeds_its_limit() {
+    let f = Fixture::new(false);
+    for turn in 1..=60u8 {
+        f.submit(turn, "Go");
+        let width = usize::from(turn);
+        let names: Vec<_> = (0..8)
+            .map(|i| format!("src/{i}{}", "n".repeat(90 + width)))
+            .collect();
+        f.edit(turn, &names.iter().map(|n| &**n).collect::<Vec<_>>());
+        for i in 0..14 {
+            f.shell(turn, &format!("make {i} {}", "c".repeat(120 + width)));
+        }
+        f.event("sender", "Stop", turn, "Went");
+    }
+    let text = fs::read_to_string(f.history()).unwrap();
+    let lines = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok());
+    let all: Vec<_> = lines
+        .map(|l| l["end"]["did"].clone())
+        .filter(Value::is_object)
+        .collect();
+    assert_eq!(all.len(), 60);
+    let sizes: Vec<_> = all.iter().map(|did| did.to_string().len()).collect();
+    let most = *sizes.iter().max().unwrap();
+    assert!(
+        (policy::TURN_DIGEST_LIMIT - 40..=policy::TURN_DIGEST_LIMIT).contains(&most),
+        "{most}"
+    );
+    assert!(all.iter().all(|did| did["shortened"] == true));
+
+    // Names alone can be more than their half.
+    let f = Fixture::new(false);
+    f.submit(1, "Go");
+    let names: Vec<_> = (0..8)
+        .map(|i| format!("src/{i}{}", "n".repeat(180)))
+        .collect();
+    f.edit(1, &names.iter().map(|n| &**n).collect::<Vec<_>>());
+    f.event("sender", "Stop", 1, "Went");
+    f.submit(2, "Next");
+    let text = fs::read_to_string(f.history()).unwrap();
+    let end = text.lines().find(|l| l.contains(r#""end":{"#)).unwrap();
+    let did = &serde_json::from_str::<Value>(end).unwrap()["end"]["did"];
+    assert!(did["files_more"].as_u64().unwrap() > 0);
+    assert_eq!(did["shortened"], true);
+}
+
+// policy: history.digest
+#[test]
+fn a_call_that_was_written_after_the_end_counts() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Go");
+    f.shell(1, "make one");
+    f.tool("sender", "PreToolUse", 1, "slow", "Bash", "make slow");
+    f.event("sender", "Stop", 1, "Went");
+    let kept = fs::read_to_string(f.history())?;
+    assert!(kept.contains("make slow"));
+    // Its hook saw the end of the call before the turn ended, but came later.
+    let trail = &f.trails()[0];
+    let text = fs::read_to_string(trail)?;
+    let late = text.lines().rfind(|l| l.contains("make one")).unwrap();
+    let late = late.replace("make one", "make late");
+    let mut late: Value = serde_json::from_str(&late)?;
+    late["id"] = json!("other");
+    fs::write(trail, format!("{text}\n{late}\n"))?;
+    let task = f.draft();
+    let hit = f.search(&task, "make late");
+    assert_eq!(hit["hits"][0]["turn"], 1);
+    for i in 2..=20 {
+        f.submit(i, &"w".repeat(policy::REQUEST_LIMIT));
+        f.event("sender", "Stop", i, "Fine");
+    }
+    let pages = f.outline(&task, Form::Json);
+    assert_eq!(entries(&pages[0])[0]["commands"], 3);
+    Ok(())
+}
+
+// policy: history.transcripts, history.killed
+#[test]
+fn turning_transcripts_off_erases_the_summary_of_a_killed_turn() -> Result<()> {
+    let f = Fixture::new(false);
+    f.store.allow_transcripts(&f.p, true)?;
+    f.submit(1, "Go");
+    f.shell(1, "less PLANTED");
+    f.submit(2, "Again");
+    assert!(fs::read_to_string(f.history())?.contains("PLANTED"));
+    f.store.allow_transcripts(&f.p, false)?;
+    assert!(!f.disk().contains("PLANTED"));
+    Ok(())
+}
+
+// policy: outline.pages, outline.commands
+#[test]
+fn many_sessions_that_never_reported_back_can_be_read() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    for i in 0..100 {
+        let id = format!("{i:03}{}", "s".repeat(100));
+        f.open(&id);
+        for k in 0..6 {
+            let run = format!("make {i} {k} {}", "\"".repeat(200));
+            f.tool(&id, "PostToolUse", 1, &run, "Bash", &run);
+        }
+    }
+    for form in FORMS {
+        let pages = f.outline("retries", form);
+        let all: Vec<_> = pages.iter().flat_map(entries).collect();
+        let tools = named(&all, "tools");
+        let commands: u64 = tools.iter().map(|t| t["commands"].as_u64().unwrap()).sum();
+        assert_eq!((tools.len(), commands), (100, 600));
+        assert!(tools.iter().all(|t| t["read"].is_string()));
+        let sources = pages
+            .iter()
+            .flat_map(|p| p["sources"].as_object().unwrap().keys());
+        assert_eq!(
+            sources.collect::<std::collections::BTreeSet<_>>().len(),
+            101
+        );
+    }
+    assert_eq!(named(&f.pages("retries", "1"), "tool").len(), 600);
+    Ok(())
+}
+
+// policy: outline.pages
+#[test]
+fn a_cut_read_says_so_when_no_command_can_be_printed() -> Result<()> {
+    let mut f = Fixture::new(false);
+    let odd = f._dir.path().join("we`ird");
+    fs::create_dir(&odd)?;
+    f.store = Store::resolve(odd.join("db").to_str())?;
+    f.store.enroll(&f.p, true)?;
+    for turn in 1..=39 {
+        f.submit(turn, &format!("ask{turn} {}", "q".repeat(3000)));
+        f.event("sender", "Stop", turn, &"r".repeat(2000));
+    }
+    let task = f.draft();
+    for form in FORMS {
+        for wanted in [
+            Past::Timeline(None),
+            Past::Turns(Range::parse("1-39")?),
+            Past::Search("ask", None),
+        ] {
+            let mut page = past(&f.store, &f.p, &task, &wanted, form)?;
+            assert!(page.get("rest").is_none());
+            if let Past::Timeline(_) = wanted {
+                assert!(
+                    ["full", "search", "pages"]
+                        .iter()
+                        .all(|key| page.get(key).is_none())
+                );
+            }
+            let mut last = 0;
+            loop {
+                let list = if page["hits"].is_array() {
+                    &page["hits"]
+                } else {
+                    &page["timeline"]
+                };
+                for entry in list.as_array().unwrap() {
+                    assert_eq!(entry["turn"], last + 1);
+                    last += 1;
+                }
+                let Some(rest) = page["rest_turns"].as_str() else {
+                    break;
+                };
+                if form == Form::Text {
+                    assert!(
+                        form.print(&page)
+                            .contains(&format!("Not shown: turns {rest}"))
+                    );
+                }
+                let range = Range::parse(rest)?;
+                let next = match wanted {
+                    Past::Timeline(_) => Past::Timeline(Some(range)),
+                    Past::Turns(_) => Past::Turns(range),
+                    Past::Search(text, _) => Past::Search(text, Some(range)),
+                };
+                page = past(&f.store, &f.p, &task, &next, form)?;
+            }
+            assert_eq!(last, 39, "{form:?}");
+        }
+    }
+    Ok(())
+}
+
+// policy: trail.silent
+#[test]
+fn a_pipe_in_place_of_a_trail_blocks_nothing() {
+    let f = Fixture::new(false);
+    f.submit(1, "Go");
+    let trail = f.trails().remove(0);
+    fs::remove_file(&trail).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&trail).status();
+    assert!(made.unwrap().success());
+    // A blocked open ends when somebody opens the other side.
+    let path = trail.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(5));
+        let _ = fs::OpenOptions::new().read(true).write(true).open(path);
+    });
+    let start = std::time::Instant::now();
+    f.event("sender", "Stop", 1, "Went");
+    f.timeline();
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
+
+// policy: history.time
+#[test]
+fn a_read_takes_time_in_proportion_to_the_history() -> Result<()> {
+    let build = |turns: usize| -> Result<Fixture> {
+        let f = Fixture::new(true);
+        f.first();
+        f.event("sender", "Stop", 1, "Ready");
+        let began = f.note("retries").log[0].at;
+        // As if hooks had written them, in the seconds before the first one.
+        let mut lines = String::new();
+        for n in 2..turns {
+            let at = began + n as i64;
+            let source = format!("codex:w{}", n % 12);
+            lines += &format!(
+                "{}\n",
+                json!({"start":{"n":n,"at":at,"source":source,"request":format!("ask {n}")}})
+            );
+        }
+        let path = f.history();
+        fs::write(&path, fs::read_to_string(&path)? + &lines)?;
+        f.lock().execute(
+            "UPDATE handoffs SET data=json_set(data,'$.dropped',?1)",
+            [turns as i64 - 2],
+        )?;
+        for i in 0..12 {
+            let id = format!("w{i}");
+            f.open(&id);
+            let sets = turns / 800;
+            for k in 0..sets {
+                let names: Vec<_> = (0..6).map(|n| format!("src/{i}/{k}/{n}.rs")).collect();
+                let patch: String = names
+                    .iter()
+                    .map(|n| format!("*** Update File: {n}\n"))
+                    .collect();
+                f.tool(
+                    &id,
+                    "PostToolUse",
+                    1,
+                    &format!("e{k}"),
+                    "apply_patch",
+                    &patch,
+                );
+            }
+        }
+        for revision in 1..(turns / 40) as i64 {
+            f.save(revision, None)?;
+        }
+        assert!(f.readable("retries") >= turns - 2);
+        Ok(f)
+    };
+    let read = |f: &Fixture| {
+        let start = std::time::Instant::now();
+        f.past("retries", Past::Timeline(None));
+        f.search("retries", "nothing");
+        f.past("retries", Past::Turns(Range::parse("1").unwrap()));
+        start.elapsed()
+    };
+    let (small, large) = (build(800)?, build(8000)?);
+    let (mut few, mut many) = (Duration::MAX, Duration::MAX);
+    // Ten times as much. If every turn looked at all others it were a hundred.
+    // Other tests take processor time, so one good measurement is enough.
+    for _ in 0..12 {
+        (few, many) = (few.min(read(&small)), many.min(read(&large)));
+        if many < few * 30 {
+            return Ok(());
+        }
+    }
+    panic!("{few:?} {many:?}");
+}
+
 // policy: history.older-notes
 #[test]
 fn the_turns_of_an_older_note_start_the_history() -> Result<()> {
@@ -4837,7 +5668,13 @@ fn a_reader_misses_no_turn_while_others_write() -> Result<()> {
                 shortened: false,
             });
             let event = (Event::Began, now(), None);
-            history::record(&f.store, &f.p, &mut note, event, Default::default())?;
+            history::record(
+                (&f.store, &mut Files::default()),
+                &f.p,
+                &mut note,
+                event,
+                Default::default(),
+            )?;
             note.save(&tx, &f.p, &task, now())?;
             tx.commit()?;
         }

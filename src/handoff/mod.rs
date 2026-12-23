@@ -2,6 +2,7 @@
 //! The only transition that creates a binding in a receiving session is a
 //! successful, checked open. Selecting a candidate does not claim the task.
 mod events;
+mod files;
 mod gate;
 mod history;
 mod outline;
@@ -19,6 +20,7 @@ use crate::{
     store::{self, Store, now},
 };
 use anyhow::{Context, Result, ensure};
+use files::Files;
 use history::Event;
 use records::{Note, Session};
 use rusqlite::{Connection, TransactionBehavior};
@@ -220,8 +222,9 @@ fn checkpoint_with(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let time = now();
     store::remember_identity(&tx, p)?;
-    let gone = records::cleanup(&tx, time)?;
-    events::tidy(store, &tx, &gone, time);
+    let mut files = Files::open(store, &tx, time);
+    files.delete(records::cleanup(&tx, time)?);
+    files.delete(records::retire(&tx, p, &edit.task, time)?);
     if let Some(token) = turn {
         ensure!(
             !store.gap(p) && store::enabled(&tx, p)?,
@@ -291,9 +294,7 @@ fn checkpoint_with(
     if saved.status == "done" {
         // Completed tasks are terminal and cannot absorb future work.
         note.sessions.extend(edit.source.clone());
-        if let Some(gone) = note.gone(p.key()) {
-            events::forget(store, &gone);
-        }
+        files.delete(note.gone(p.key()));
         Session::unpoint(&tx, p.key(), &edit.task, &note.sources())?;
         Session::clear_task(&tx, p, &edit.task)?;
         tx.execute(
@@ -320,7 +321,7 @@ fn checkpoint_with(
         }
         note.sessions.extend(edit.source.clone());
         let event = (Event::None, time, None);
-        history::record(store, p, &mut note, event, Default::default())?;
+        history::record((store, &mut files), p, &mut note, event, Default::default())?;
         note.save(&tx, p, &edit.task, time)?;
         if attach && let Some(s) = &mut session {
             s.bind(&edit.task, &note);
@@ -332,7 +333,9 @@ fn checkpoint_with(
         trail::mark(store, p, source, s, mine, time, false);
         s.put(&tx, p, source, time)?;
     }
+    files.prepare(store);
     tx.commit()?;
+    files.finish(store, &mut db);
     Ok(saved)
 }
 
@@ -439,6 +442,7 @@ fn open_with(
     if store.gap(p) || stamp(&checked.entries)? != stamp(&pending.entries)? {
         return Ok(None);
     }
+    let mut files = Files::open(store, &tx, time);
     let s = &mut checked.session;
     s.offer = None;
     // Any entry uses up the menu.
@@ -451,8 +455,8 @@ fn open_with(
         let note = checked.entries.pop().and_then(|c| c.note);
         let mut note = note.context("missing draft")?;
         if let Some(menu) = menu
-            && let Some((joined, trail)) = s.fold(
-                (&tx, store),
+            && let Some(joined) = s.fold(
+                (&tx, store, &mut files),
                 p,
                 source,
                 menu.shown,
@@ -460,9 +464,6 @@ fn open_with(
                 time,
             )?
         {
-            if let (Some(from), Some(to)) = (trail, &joined.trail) {
-                trail::rename(store, p, source, &from, to);
-            }
             note = joined;
         }
         s.bind(&entry.handle, &note);
@@ -481,7 +482,9 @@ fn open_with(
         result
     };
     s.put(&tx, p, source, time)?;
+    files.prepare(store);
     tx.commit()?;
+    files.finish(store, &mut db);
     Ok(Some(result))
 }
 

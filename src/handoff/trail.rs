@@ -7,18 +7,16 @@ use super::{
     events::skip,
     gate::{Excerpt, Kept},
     records::{Gone, Note, Session},
-    sidecar::{
-        self, append, beside, draft, idle, older, remove, remove_rest, same_file, swap, write,
-    },
+    sidecar::{self, append, draft, older, remove, remove_rest, same_file, swap, write},
 };
 use crate::{
     journal::valid_source,
     policy::{
-        CLEANUP_BATCH, EDITED_FILES, MAX_FILES, NOTE_LIFETIME, TOOL_EVENT_LIMIT, TRAIL_HEAD_LIMIT,
-        TRAIL_LIMIT, TRAIL_LINE_LIMIT, TURN_DIGEST_LIMIT, TURN_ID_LIMIT, tool_hooks,
+        EDITED_FILES, MAX_FILES, TOOL_EVENT_LIMIT, TRAIL_HEAD_LIMIT, TRAIL_LIMIT, TRAIL_LINE_LIMIT,
+        TURN_DIGEST_LIMIT, TURN_ID_LIMIT, tool_hooks,
     },
     project::Project,
-    store::{Store, digest, now, suffix},
+    store::{Store, digest, now},
 };
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
@@ -660,6 +658,17 @@ impl Did {
         }
         did.failed.reverse();
         did.last.reverse();
+        // The names of the fields and the marks take room as well.
+        while size(&did) > TURN_DIGEST_LIMIT {
+            did.shortened = true;
+            if !did.last.is_empty() {
+                did.last.remove(0);
+            } else if did.files.pop().is_some() {
+                did.files_more += 1;
+            } else {
+                break;
+            }
+        }
         did
     }
 
@@ -721,18 +730,16 @@ impl Trail {
         (source, event.at)
     }
 
-    /// Sum up the entries of one turn, given by their place. `since` is when it
-    /// began, and `within` says which other edits are its own.
-    pub fn digest(
-        &self,
-        calls: &[usize],
-        source: &str,
-        since: i64,
-        within: impl Fn(&str, i64) -> bool,
-    ) -> Did {
+    /// The session and the time of every edited file.
+    pub fn edited(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.edited.iter().map(|(source, e)| (&**source, e.at))
+    }
+
+    /// Sum up the entries and the edited files of one turn, given by their place.
+    /// `since` is when it began.
+    pub fn digest(&self, calls: &[usize], edited: &[usize], source: &str, since: i64) -> Did {
         let calls: Vec<_> = calls.iter().map(|i| &self.calls[*i].1).collect();
-        let edited = self.edited.iter().filter(|(s, e)| within(s, e.at));
-        let edited: Vec<_> = edited.map(|(_, e)| &e.name).collect();
+        let edited: Vec<_> = edited.iter().map(|i| &self.edited[*i].1.name).collect();
         let incomplete = self.gone.get(source).is_some_and(|gone| *gone >= since);
         Did::of(&calls, &edited, incomplete)
     }
@@ -823,10 +830,15 @@ impl Event {
     }
 }
 
-/// Delete one note's events. Call it under the journal lock.
+/// Delete one note's events, or give them to the note that took it over. Call it
+/// under the journal lock.
 pub(super) fn forget(store: &Store, gone: &Gone) {
     for source in &gone.sources {
         let path = store.trail_of(&gone.project, source);
+        if let Some(to) = &gone.into {
+            rename(&path, &gone.note, to);
+            continue;
+        }
         remove_rest(&path, &[older(&path)]);
         let (old, new) = both(&path);
         let all: Vec<_> = old.iter().chain(&new).cloned().collect();
@@ -872,11 +884,9 @@ fn replace(path: &Path, lines: &[Line]) {
     }
 }
 
-/// What this session did for one note now belongs to another. Call it under the
-/// journal lock.
-pub(super) fn rename(store: &Store, p: &Project, source: &str, from: &str, to: &str) {
-    let path = store.trail(p, source);
-    let (old, new) = both(&path);
+/// What this session did for one note now belongs to another.
+fn rename(path: &Path, from: &str, to: &str) {
+    let (old, new) = both(path);
     let mut all: Vec<_> = old.into_iter().chain(new).collect();
     let mut found = false;
     for line in &mut all {
@@ -898,33 +908,11 @@ pub(super) fn rename(store: &Store, p: &Project, source: &str, from: &str, to: &
         }
     }
     if found {
-        replace(&path, &all);
+        replace(path, &all);
     }
 }
 
 /// Every trail of a project. The notes stay.
 pub(super) fn forget_all(store: &Store, p: &Project) -> io::Result<()> {
     sidecar::remove_all(&store.trail_prefix(p.key()))
-}
-
-/// Trails of sessions that did nothing for as long as a note lives. This also
-/// finds what no note leads to any more.
-pub(super) fn sweep(store: &Store, now: i64) {
-    let dir = store.path.parent();
-    let Some(files) = dir.and_then(|d| beside(d, &suffix(&store.path, ".trail-")).ok()) else {
-        return;
-    };
-    let idle = |path: &Path| {
-        // The older half lives as long as the newer one.
-        let name = path.to_str().and_then(|s| s.strip_suffix(".old"));
-        let current = name.and_then(|current| idle(Path::new(current), now));
-        let idle = current.or_else(|| idle(path, now));
-        idle.is_some_and(|ms| ms >= NOTE_LIFETIME)
-    };
-    // The older half first, or it would outlive the file that dates it.
-    let mut idle: Vec<_> = files.into_iter().filter(|path| idle(path)).collect();
-    idle.sort_by_key(|path| !path.to_string_lossy().ends_with(".old"));
-    for path in idle.iter().take(CLEANUP_BATCH as usize) {
-        let _ = fs::remove_file(path);
-    }
 }

@@ -4,22 +4,21 @@
 //! under the journal lock, but a crash can separate the two, so writers and
 //! readers compare it with the note. History only, nothing here permits an action.
 use super::{
+    files::Files,
     gate::Excerpt,
     records::{Note, Phase, Turn},
-    sidecar::{self, append, beside, draft, full, idle, older, same_file, swap},
+    sidecar::{self, append, beside, draft, full, older, same_file, swap},
     trail::{Did, Trail},
 };
 use crate::{
-    policy::{CLEANUP_BATCH, HISTORY_LIMIT, LOG_LIMIT, NOTE_LIFETIME},
+    policy::{HISTORY_LIMIT, LOG_LIMIT},
     project::Project,
     store::{Store, suffix},
 };
 use anyhow::Result;
-use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, Read, Seek, SeekFrom},
     path::Path,
 };
@@ -247,7 +246,7 @@ pub(super) enum Event {
 /// another file. Nothing here can fail a capture. What could not be written is
 /// added later, for as long as the note has it.
 pub(super) fn record(
-    store: &Store,
+    (store, files): (&Store, &mut Files),
     p: &Project,
     note: &mut Note,
     (event, time, head): (Event, i64, Option<&str>),
@@ -260,6 +259,8 @@ pub(super) fn record(
     let path = store.history_of(p.key(), &id);
     let (known, from) = tail(&path);
     let last = note.turns();
+    // An event adds one turn at most, unless they come from another file.
+    let settled = last - carried.len().max(1).min(last);
     let mut turns = Vec::new();
     for (n, turn) in note.numbered() {
         let n = place(&known, n, turn);
@@ -289,9 +290,13 @@ pub(super) fn record(
             .map(|i| turns[*i].turn.source.clone())
             .collect();
         let trail = Trail::load(store, p, &sources, &id);
-        let (calls, _) = credit(&turns, &trail);
-        for i in &fresh {
-            turns[*i].did = Some(digest(&turns, *i, &trail, &calls[*i]));
+        let work = Work::of(&turns, &trail);
+        let digests: Vec<_> = fresh
+            .iter()
+            .map(|i| work.digest(&turns, *i, &trail))
+            .collect();
+        for (i, did) in fresh.iter().zip(digests) {
+            turns[*i].did = Some(did);
         }
     }
     let mut lines = Vec::new();
@@ -308,8 +313,11 @@ pub(super) fn record(
         }
     }
     if !lines.is_empty() {
+        if path.symlink_metadata().is_err() {
+            files.begin(store, note.gone(p.key()));
+        }
         // Without the file readers still have what the note keeps.
-        let _ = add(&path, &lines);
+        let _ = add(&path, &lines, settled);
     }
     Ok(())
 }
@@ -321,7 +329,7 @@ fn place(known: &BTreeMap<usize, Told>, n: usize, turn: &Turn) -> usize {
     found.map_or(n, |t| t.n)
 }
 
-fn add(path: &Path, lines: &[Line]) -> io::Result<()> {
+fn add(path: &Path, lines: &[Line], settled: usize) -> io::Result<()> {
     let file = append(path, true)?;
     if file.metadata()?.len() >= HISTORY_LIMIT as u64 {
         // It cannot be replaced, so nothing could keep it small.
@@ -329,19 +337,21 @@ fn add(path: &Path, lines: &[Line]) -> io::Result<()> {
     }
     sidecar::write(&file, lines)?;
     if full(&file, HISTORY_LIMIT) {
-        rotate(path);
+        rotate(path, settled);
     }
     Ok(())
 }
 
 /// Start a new file and keep the full one as the older half, which drops the
 /// oldest turns. The first request states the goal, so the new file repeats it.
-/// It also repeats the last two. One may be open and needs to know the other.
-fn rotate(path: &Path) -> Option<()> {
+/// It also repeats those from the last committed one on. Any after it may never be
+/// committed, and then another turn gets the number. The one before an open turn
+/// says when that began.
+fn rotate(path: &Path, settled: usize) -> Option<()> {
     let (turns, _) = fold(sidecar::lines(path, HISTORY_LIMIT));
     let asked = turns.values().find(|t| t.turn.request.is_some());
     let first = asked.or_else(|| turns.values().next())?;
-    let recent = turns.values().rev().take(2).map(|t| t.n).min()?;
+    let recent = settled.max(1);
     let mut lines = vec![Line::From(recent)];
     let last = turns.range(recent..).map(|(_, t)| t);
     for told in Some(first).filter(|t| t.n < recent).into_iter().chain(last) {
@@ -365,39 +375,88 @@ fn since(turns: &[Told], i: usize) -> i64 {
     }
 }
 
-/// The turn a session was on at that moment, unless it had ended.
-fn on(turns: &[Told], source: &str, at: i64) -> Option<usize> {
-    let own = |i: &usize| turns[*i].turn.source == source && since(turns, *i) <= at;
-    let i = (0..turns.len()).rfind(own)?;
-    turns[i].ended.is_none_or(|end| at <= end).then_some(i)
-}
+/// Moments in the order of the turns, which is not always that of time. Finds the
+/// last one before another without looking at all of them.
+#[derive(Default)]
+struct Moments(Vec<i64>);
 
-/// The entries of the trail for each turn. The rest was done after a turn ended
-/// by a session that has not reported back, given with the number of that turn.
-fn credit(turns: &[Told], trail: &Trail) -> (Vec<Vec<usize>>, Vec<(usize, usize)>) {
-    let mut own = vec![Vec::new(); turns.len()];
-    let mut loose = Vec::new();
-    for call in 0..trail.len() {
-        let (source, at) = trail.when(call);
-        match on(turns, source, at) {
-            Some(i) => own[i].push(call),
-            None => loose.push((after(turns, at), call)),
-        }
+impl Moments {
+    fn of(at: impl DoubleEndedIterator<Item = i64>) -> Self {
+        // Each entry is the earliest from there on, so they only go up.
+        let mut earliest = i64::MAX;
+        let from_the_end = at.rev().map(|at| {
+            earliest = earliest.min(at);
+            earliest
+        });
+        let mut all: Vec<_> = from_the_end.collect();
+        all.reverse();
+        Self(all)
     }
-    (own, loose)
+
+    fn last(&self, at: i64) -> Option<usize> {
+        self.0.partition_point(|t| *t <= at).checked_sub(1)
+    }
 }
 
-/// The last turn that was on record at that moment.
-pub(super) fn after(turns: &[Told], at: i64) -> usize {
-    let mut all = turns.iter().rev();
-    all.find(|t| t.turn.at <= at).map_or(0, |t| t.n)
+/// The entries of the trail for each turn.
+struct Work {
+    calls: Vec<Vec<usize>>,
+    edited: Vec<Vec<usize>>,
+    /// The rest was done after a turn ended by a session that has not reported
+    /// back, given with the number of that turn.
+    loose: Vec<(usize, usize)>,
+    starts: Moments,
 }
 
-fn digest(turns: &[Told], i: usize, trail: &Trail, calls: &[usize]) -> Did {
-    let source = &turns[i].turn.source;
-    trail.digest(calls, source, since(turns, i), |s, at| {
-        on(turns, s, at) == Some(i)
-    })
+impl Work {
+    fn of(turns: &[Told], trail: &Trail) -> Self {
+        let mut own: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, told) in turns.iter().enumerate() {
+            own.entry(&told.turn.source).or_default().push(i);
+        }
+        let own: HashMap<_, _> = own
+            .into_iter()
+            .map(|(source, all)| {
+                let began = Moments::of(all.iter().map(|i| since(turns, *i)));
+                (source, (all, began))
+            })
+            .collect();
+        // The turn a session was on at that moment, unless it had ended.
+        let on = |source: &str, at: i64| {
+            let (all, began) = own.get(source)?;
+            let i = all[began.last(at)?];
+            turns[i].ended.is_none_or(|end| at <= end).then_some(i)
+        };
+        let mut work = Self {
+            calls: vec![Vec::new(); turns.len()],
+            edited: vec![Vec::new(); turns.len()],
+            loose: Vec::new(),
+            starts: Moments::of(turns.iter().map(|t| t.turn.at)),
+        };
+        for call in 0..trail.len() {
+            let (source, at) = trail.when(call);
+            match on(source, at) {
+                Some(i) => work.calls[i].push(call),
+                None => work.loose.push((work.after(turns, at), call)),
+            }
+        }
+        for (edit, (source, at)) in trail.edited().enumerate() {
+            if let Some(i) = on(source, at) {
+                work.edited[i].push(edit);
+            }
+        }
+        work
+    }
+
+    /// The last turn that was on record at that moment.
+    fn after(&self, turns: &[Told], at: i64) -> usize {
+        self.starts.last(at).map_or(0, |i| turns[i].n)
+    }
+
+    fn digest(&self, turns: &[Told], i: usize, trail: &Trail) -> Did {
+        let source = &turns[i].turn.source;
+        trail.digest(&self.calls[i], &self.edited[i], source, since(turns, i))
+    }
 }
 
 /// A whole task as a reader sees it.
@@ -413,31 +472,40 @@ pub(super) struct Story {
     faded: Vec<bool>,
     /// Every turn that was ever taken.
     pub total: usize,
+    starts: Moments,
 }
 
 impl Story {
     pub fn of(store: &Store, p: &Project, note: Option<&Note>, trail: &Trail) -> Self {
         let mut turns = note.map_or_else(Vec::new, |n| turns(store, p, n));
-        let (calls, loose) = credit(&turns, trail);
+        let work = Work::of(&turns, trail);
         let mut faded = Vec::new();
         for i in 0..turns.len() {
             // What was kept at the end of a turn is all there is once the trail
             // has moved on.
-            let live = digest(&turns, i, trail, &calls[i]);
+            let live = work.digest(&turns, i, trail);
             let kept = turns[i].did.take();
             let calls = live.calls();
-            let kept = kept.filter(|k| calls <= k.calls() || live.incomplete);
+            // A call can end after its turn, so the trail wins if it knows as much.
+            let whole = |k: &Did| calls >= k.calls() && !live.incomplete && !k.incomplete;
+            let kept = kept.filter(|k| !whole(k));
             let did = kept.unwrap_or(live);
             faded.push(did.incomplete || calls < did.calls());
             turns[i].did = Some(did);
         }
         Self {
             turns,
-            calls,
-            loose,
+            calls: work.calls,
+            loose: work.loose,
             faded,
             total: note.map_or(0, Note::turns),
+            starts: work.starts,
         }
+    }
+
+    /// The last turn that was on record at that moment.
+    pub fn after(&self, at: i64) -> usize {
+        self.starts.last(at).map_or(0, |i| self.turns[i].n)
     }
 
     pub fn dropped(&self) -> usize {
@@ -474,11 +542,6 @@ pub(super) fn turns(store: &Store, p: &Project, note: &Note) -> Vec<Told> {
     all.filter(|t| (1..=note.turns()).contains(&t.n)).collect()
 }
 
-/// Delete the turns of a note that is gone. Call it under the journal lock.
-pub(super) fn forget(store: &Store, project: &str, id: &str) {
-    sidecar::remove(&store.history_of(project, id));
-}
-
 /// Every history of a project, deleted together with its notes.
 pub(super) fn forget_all(store: &Store, p: &Project) -> io::Result<()> {
     sidecar::remove_all(&store.history_prefix(p.key()))
@@ -491,6 +554,10 @@ pub(super) fn forget_digests(store: &Store, p: &Project) -> io::Result<()> {
         return Ok(());
     };
     for path in beside(dir, &prefix)? {
+        if path.extension().is_some_and(|e| e == "gone") {
+            // See files.rs. Another file still has to go.
+            continue;
+        }
         let kept = id(&prefix, &path).and_then(|(id, rest)| {
             matches!(rest, "" | ".old").then_some(())?;
             let mut lines: Vec<Line> = sidecar::lines(&path, HISTORY_LIMIT);
@@ -515,41 +582,4 @@ fn id<'a>(prefix: &Path, path: &'a Path) -> Option<(&'a str, &'a str)> {
     let prefix = prefix.file_name()?.to_str()?;
     let name = path.file_name()?.to_str()?.strip_prefix(prefix)?;
     name.split_at_checked(16)
-}
-
-/// Histories that no note leads to, such as those of tasks that an older Brain
-/// completed. A note that saw no turn for long keeps its own. Nothing here can
-/// fail a capture.
-pub(super) fn sweep(store: &Store, tx: &Transaction, now: i64) {
-    let _ = try_sweep(store, tx, now);
-}
-
-fn try_sweep(store: &Store, tx: &Transaction, now: i64) -> Result<()> {
-    let prefix = suffix(&store.path, ".history-");
-    let Some(files) = prefix.parent().and_then(|dir| beside(dir, &prefix).ok()) else {
-        return Ok(());
-    };
-    let old = |path: &_| idle(path, now).is_some_and(|ms| ms >= NOTE_LIFETIME);
-    let old: Vec<_> = files.into_iter().filter(|path| old(path)).collect();
-    if old.is_empty() {
-        return Ok(());
-    }
-    let mut stmt = tx.prepare("SELECT project,json_extract(data,'$.trail') FROM handoffs")?;
-    let known = stmt
-        .query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let known: BTreeSet<_> = known
-        .into_iter()
-        .filter_map(|(project, id)| Some(store.history_of(&project, &id?)))
-        .collect();
-    let lost = old.iter().filter(|path| {
-        let name = path.to_str().and_then(|s| s.strip_suffix(".old"));
-        !known.contains(name.map_or(path.as_path(), Path::new))
-    });
-    for path in lost.take(CLEANUP_BATCH as usize) {
-        let _ = fs::remove_file(path);
-    }
-    Ok(())
 }

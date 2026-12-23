@@ -69,7 +69,7 @@ pub fn same_file(file: &fs::File, path: &Path) -> bool {
 /// The older half and the current one, oldest line first.
 pub fn both<T: DeserializeOwned>(path: &Path, limit: usize) -> (Vec<T>, Vec<T>) {
     // An interrupted rotation leaves two names for one file.
-    let twin = fs::File::open(path).is_ok_and(|f| same_file(&f, &older(path)));
+    let twin = reader(path).is_some_and(|f| same_file(&f, &older(path)));
     let old = if twin {
         vec![]
     } else {
@@ -136,10 +136,9 @@ pub fn remove_all(prefix: &Path) -> io::Result<()> {
 }
 
 pub fn unlink(path: PathBuf) -> io::Result<()> {
-    fs::remove_file(path).or_else(|e| match e.kind() {
-        io::ErrorKind::NotFound => Ok(()),
-        _ => Err(e),
-    })
+    // Brain never makes a directory here, so it has nothing to delete in one.
+    let skip = |e: &io::Error| e.kind() == io::ErrorKind::NotFound || path.is_dir();
+    fs::remove_file(&path).or_else(|e| if skip(&e) { Ok(()) } else { Err(e) })
 }
 
 /// Files of the journal that start like this.

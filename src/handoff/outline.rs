@@ -3,7 +3,7 @@
 //! never has to compose one. Superseded next steps stay out of all of them. A
 //! reader has to pin a revision to see one.
 use super::{
-    history::{Story, Told, after},
+    history::{Story, Told},
     trail::{Did, Trail},
     view::command,
 };
@@ -26,8 +26,12 @@ pub(super) struct Reader<'a> {
     trail: &'a Trail,
     story: Story,
     saves: &'a [Checkpoint],
-    /// The turn after which each of them was saved.
-    saved_after: Vec<usize>,
+    /// Checkpoints and calls that belong to no turn, by the turn before them. A
+    /// long task has many of both, so they are sorted once.
+    saved: BTreeMap<usize, Vec<usize>>,
+    loose: BTreeMap<usize, Vec<usize>>,
+    /// A short key for each session, the same on every page.
+    keys: BTreeMap<String, usize>,
     /// How the read is printed, which decides how much fits.
     form: Form,
 }
@@ -221,17 +225,31 @@ impl<'a> Reader<'a> {
         story: Story,
         saves: &'a [Checkpoint],
     ) -> Self {
-        let saved_after = saves
-            .iter()
-            .map(|c| after(&story.turns, c.recorded_at))
-            .collect();
+        let mut saved: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (i, c) in saves.iter().enumerate() {
+            saved.entry(story.after(c.recorded_at)).or_default().push(i);
+        }
+        let mut loose: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (after, call) in &story.loose {
+            loose.entry(*after).or_default().push(*call);
+        }
+        let sources = story.turns.iter().map(|t| &*t.turn.source);
+        let sources = sources.chain(story.loose.iter().map(|(_, c)| trail.when(*c).0));
+        let mut keys = BTreeMap::new();
+        for source in sources.chain(saves.iter().filter_map(|c| c.source.as_deref())) {
+            if !keys.contains_key(source) {
+                keys.insert(source.to_owned(), keys.len() + 1);
+            }
+        }
         Self {
             store,
             task,
             trail,
             story,
             saves,
-            saved_after,
+            saved,
+            loose,
+            keys,
             form,
         }
     }
@@ -320,7 +338,7 @@ impl<'a> Reader<'a> {
         if let Some(command) = self.command(&[]) {
             out["record"] = json!(command);
         }
-        if self.form.size(&out) > TIMELINE_LIMIT / 2 {
+        if self.form.size(&out) > TIMELINE_LIMIT / 3 {
             // Only long names, in every list there is, get here.
             for field in [
                 "files_edited",
@@ -361,7 +379,7 @@ impl<'a> Reader<'a> {
             let rest = self.page(next, view, &self.header()).rest;
             next.until(rest)
         });
-        Ok(self.finish(page, next.and_then(|next| self.read(view, next))))
+        Ok(self.finish(page, view, next))
     }
 
     /// What a page of the outline begins with, except for the first.
@@ -391,7 +409,7 @@ impl<'a> Reader<'a> {
                 // A long path of the journal is in every one of them. Each page
                 // names the next, so the list can go.
                 let size: usize = commands.iter().map(|c| c.len() + 8).sum();
-                if size <= TIMELINE_LIMIT / 8 {
+                if size <= TIMELINE_LIMIT / 8 && commands.len() == count {
                     out["pages"] = json!(commands);
                 }
                 let all = Range {
@@ -399,8 +417,15 @@ impl<'a> Reader<'a> {
                     skip: 0,
                     to: self.story.total,
                 };
-                out["full"] = json!(self.read(View::Full, all));
-                out["search"] = json!(self.command(&["--search", "TEXT"]));
+                let commands = [
+                    ("full", self.read(View::Full, all)),
+                    ("search", self.command(&["--search", "TEXT"])),
+                ];
+                for (key, command) in commands {
+                    if let Some(command) = command {
+                        out[key] = json!(command);
+                    }
+                }
                 out["search_covers"] = json!(SEARCH_NOTE);
                 out
             };
@@ -444,20 +469,27 @@ impl<'a> Reader<'a> {
     }
 
     fn follows(&self, n: usize) -> impl Iterator<Item = &Checkpoint> {
-        let saves = self.saves.iter().zip(&self.saved_after);
-        saves.filter(move |(_, after)| **after == n).map(|(c, _)| c)
+        self.saved
+            .get(&n)
+            .into_iter()
+            .flatten()
+            .map(|i| &self.saves[*i])
+    }
+
+    fn after(&self, n: usize) -> impl Iterator<Item = usize> {
+        self.loose.get(&n).into_iter().flatten().copied()
     }
 
     /// What each session did after this turn and in none that is on record.
     fn unreported(&self, n: usize) -> Vec<(String, Did)> {
         let mut calls: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (_, call) in self.story.loose.iter().filter(|(after, _)| *after == n) {
-            let (source, _) = self.trail.when(*call);
-            calls.entry(source.into()).or_default().push(*call);
+        for call in self.after(n) {
+            let (source, _) = self.trail.when(call);
+            calls.entry(source.into()).or_default().push(call);
         }
         let digest = |(source, calls): (String, Vec<usize>)| {
             // None of these belongs to a turn, so no other edit can be theirs.
-            let did = self.trail.digest(&calls, &source, i64::MAX, |_, _| false);
+            let did = self.trail.digest(&calls, &[], &source, i64::MAX);
             (source, did)
         };
         calls.into_iter().map(digest).collect()
@@ -489,8 +521,7 @@ impl<'a> Reader<'a> {
             entry
         };
         own.extend(self.follows(n).map(save).map(later));
-        let loose = self.story.loose.iter().filter(|(after, _)| *after == n);
-        own.extend(loose.map(|(_, call)| later(self.trail.entry(*call).1)));
+        own.extend(self.after(n).map(|call| later(self.trail.entry(call).1)));
         own.sort_by_key(at);
         head.into_iter().chain(own).collect()
     }
@@ -551,19 +582,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// A short key for each session, the same on every page.
-    fn keys(&self) -> BTreeMap<&str, usize> {
-        let turns = self.story.turns.iter().map(|t| &*t.turn.source);
-        let loose = self.story.loose.iter().map(|(_, c)| self.trail.when(*c).0);
-        let saves = self.saves.iter().filter_map(|c| c.source.as_deref());
-        let mut keys = BTreeMap::new();
-        for source in turns.chain(loose).chain(saves) {
-            let next = keys.len() + 1;
-            keys.entry(source).or_insert(next);
-        }
-        keys
-    }
-
     /// As many entries of these turns as fit after the header, and the range of
     /// the others.
     fn page(&self, range: Range, view: View, header: &Value) -> Page {
@@ -576,9 +594,11 @@ impl<'a> Reader<'a> {
             to: total + 1,
         };
         out["rest"] = json!(self.read(view, longest));
+        out["rest_turns"] = json!(longest.text());
+        let none = BTreeMap::new();
         let keys = match view {
-            View::Full => BTreeMap::new(),
-            View::Outline(_) => self.keys(),
+            View::Full => &none,
+            View::Outline(_) => &self.keys,
         };
         let mut used = BTreeSet::new();
         if !keys.is_empty() {
@@ -613,6 +633,16 @@ impl<'a> Reader<'a> {
                     }
                 }
                 size += self.form.entry(&entry);
+                if size > room && shown.is_empty() {
+                    // Nothing that Brain stores is that long. If it were, a page
+                    // would still say what it is and the next one could go on.
+                    let known = ["type", "turn", "after", "at", "end", "revision"];
+                    let fields = entry.as_object_mut().into_iter();
+                    fields.for_each(|e| e.retain(|key, _| known.contains(&&**key)));
+                    entry["truncated"] = json!(true);
+                    size = self.form.entry(&entry);
+                    named = None;
+                }
                 // Every page shows something, or the next one would be the same.
                 if size > room && !shown.is_empty() {
                     rest = Some(Range {
@@ -636,11 +666,15 @@ impl<'a> Reader<'a> {
         Page { out, rest }
     }
 
-    fn finish(&self, page: Page, rest: Option<String>) -> Value {
+    /// `rest_turns` stays when the path of the journal cannot be in a command.
+    fn finish(&self, page: Page, view: View, rest: Option<Range>) -> Value {
         let mut out = page.out;
-        match rest {
-            Some(command) => out["rest"] = json!(command),
-            None => drop(take(&mut out, "rest")),
+        let command = rest.and_then(|rest| self.read(view, rest));
+        for (key, value) in [("rest", command), ("rest_turns", rest.map(Range::text))] {
+            match value {
+                Some(value) => out[key] = json!(value),
+                None => drop(take(&mut out, key)),
+            }
         }
         out
     }
@@ -669,8 +703,8 @@ impl<'a> Reader<'a> {
         let to = range.to.min(total);
         let header = json!({"task":self.task,"kind":"history","about":HISTORY_NOTE,"turns":total});
         let page = self.page(Range { to, ..range }, View::Full, &header);
-        let rest = page.rest.and_then(|rest| self.read(View::Full, rest));
-        Ok(self.finish(page, rest))
+        let rest = page.rest;
+        Ok(self.finish(page, View::Full, rest))
     }
 
     /// Every text a search looks at, in the order of the turns.
@@ -686,11 +720,7 @@ impl<'a> Reader<'a> {
                 text,
             })
         };
-        let later = |n: usize| {
-            let loose = self.story.loose.iter();
-            let loose = loose.filter(move |(after, _)| *after == n);
-            loose.flat_map(move |(_, call)| called(n, *call))
-        };
+        let later = |n: usize| self.after(n).flat_map(move |call| called(n, call));
         let mut all: Vec<_> = later(0).collect();
         for (i, told) in self.story.turns.iter().enumerate() {
             let text = |(place, text)| Text {
@@ -771,7 +801,10 @@ impl<'a> Reader<'a> {
                     skip: 0,
                     to: last,
                 };
-                out["rest"] = json!(self.search_command(text, range));
+                if let Some(command) = self.search_command(text, range) {
+                    out["rest"] = json!(command);
+                }
+                out["rest_turns"] = json!(range.text());
             }
             if self.story.dropped() > 0 {
                 out["dropped"] = json!(self.story.dropped());
