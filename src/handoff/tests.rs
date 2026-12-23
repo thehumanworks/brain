@@ -4,6 +4,7 @@ use super::*;
 use crate::{policy, project::tests::git};
 use proptest::prelude::*;
 use std::{
+    collections::HashSet,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -3914,7 +3915,7 @@ fn a_very_long_task_keeps_every_request() -> Result<()> {
     assert!(pages.len() > policy::OUTLINE_PAGES);
     let all: Vec<_> = pages.iter().flat_map(entries).collect();
     assert_eq!(numbers(&all), (1..=300).collect::<Vec<_>>());
-    let (_, first, last) = policy::OUTLINE_REQUESTS[1];
+    let (first, last) = policy::OUTLINE_REQUESTS[1];
     for (i, t) in all.iter().enumerate() {
         let (request, reply) = (t["request"].as_str().unwrap(), t["reply"].as_str().unwrap());
         assert!(request.starts_with(&format!("Mark{i:03}")));
@@ -3957,10 +3958,10 @@ fn a_very_long_task_keeps_every_request() -> Result<()> {
         f.submit(turn, &text);
         f.event("sender", "Stop", turn, &text);
     }
-    let (limit, first, last) = policy::OUTLINE_REQUESTS[0];
+    let (first, last) = policy::OUTLINE_REQUESTS[0];
     for t in f.outline(&f.draft(), Form::Json).iter().flat_map(entries) {
         let (request, reply) = (t["request"].as_str().unwrap(), t["reply"].as_str().unwrap());
-        assert!(request.len() > limit && request.contains(" [… "));
+        assert!(request.contains(" [… "));
         assert_eq!(request.find(" [… "), Some(first));
         assert_eq!(
             request.len() - request.find(" …] ").unwrap() - " …] ".len(),
@@ -4235,28 +4236,24 @@ fn a_record_says_what_it_does_not_show() -> Result<()> {
     let lost = f.note(&task).dropped;
     assert_eq!(f.open("other")["dropped"], lost);
 
-    // A long record makes room for it and stays below its limit.
-    let mut whole = Value::Null;
+    // What it says is true at any size.
     for size in (900..policy::REQUEST_LIMIT).step_by(40) {
         let f = Fixture::new(false);
         for turn in 1..=4 {
             f.submit(turn, &format!("{turn}{}", "w".repeat(size)));
-            f.edit(turn, &[&"a".repeat(90), &"b".repeat(90)]);
             f.event("sender", "Stop", turn, "Done");
         }
         let seen = f.open("reader");
         assert!(seen.to_string().len() < policy::LOOKUP_LIMIT);
         let shown = ["first_request", "latest_request"].iter();
         let shown = shown.filter(|key| seen[**key].is_string()).count();
-        let missing = format!("{} requests of the user are not shown here.", 4 - shown);
-        assert!(said(&seen).starts_with(&missing), "{size} {}", said(&seen));
-        if seen["kind"] == "draft" {
-            whole = seen;
+        if let Some(said) = seen["not_shown"].as_str() {
+            assert!(
+                said.starts_with(&format!("{} request", 4 - shown)),
+                "{size} {said}"
+            );
         }
     }
-    // The hints went before anything that the record says.
-    assert_eq!(whole["trail_omitted"], true);
-    assert!(whole.get("files_edited").is_none());
     Ok(())
 }
 
@@ -5806,5 +5803,497 @@ fn a_reader_misses_no_turn_while_others_write() -> Result<()> {
     });
     assert_eq!(look(), 81);
     assert_eq!(f.histories().len(), 2);
+    Ok(())
+}
+
+impl Fixture {
+    fn missing(&self, task: &str, range: Option<&str>) -> String {
+        let range = range.map(|r| Range::parse(r).unwrap());
+        let found = self.past(task, Past::Search("no such text", range));
+        assert_eq!(found["hits"], json!([]));
+        found["not_searched"].as_str().unwrap().to_owned()
+    }
+    /// So many calls that the trail has none of the earlier ones any more.
+    fn bury(&self, turn: u8) {
+        self.submit(turn, "Go on");
+        for i in 0..400 {
+            self.shell(turn, &format!("echo {turn} {i} {}", "x".repeat(100)));
+        }
+        self.event("sender", "Stop", turn, "Went on");
+    }
+}
+
+// policy: search.missing
+#[test]
+fn a_search_says_which_commands_and_names_it_has_only_in_part() {
+    const PARTIAL: &str = " Commands or file names of 1 turn are cut or left out.";
+    let long = format!("run {} needle", "--env A=1 ".repeat(40));
+    let name = format!("src/{}needle.py", "n".repeat(policy::FILE_NAME_LIMIT));
+    type Act<'a> = &'a dyn Fn(&Fixture, u8);
+    let cases: [(&str, Act); 4] = [
+        ("cut", &|f, turn| f.shell(turn, &long)),
+        ("secret", &|f, turn| {
+            f.shell(turn, "curl --password abc https://needle/x")
+        }),
+        ("long name", &|f, turn| f.edit(turn, &[&name])),
+        ("outside", &|f, turn| {
+            f.edit(turn, &["/elsewhere/needle.py"])
+        }),
+    ];
+    for (case, act) in cases {
+        let f = Fixture::new(false);
+        f.submit(1, "Go");
+        f.shell(1, "make");
+        f.edit(1, &["src/a.py"]);
+        f.event("sender", "Stop", 1, "Went");
+        let task = f.draft();
+        assert_eq!(f.missing(&task, None), "Checkpoints are not searched.");
+        f.submit(2, "Go");
+        act(&f, 2);
+        f.event("sender", "Stop", 2, "Went");
+        assert_eq!(f.search(&task, "needle")["hits"], json!([]), "{case}");
+        assert!(f.missing(&task, None).ends_with(PARTIAL), "{case}");
+        assert!(!f.missing(&task, Some("1")).contains("cut or left"));
+        // The summary says so as well when the entries are gone.
+        (3..=6).for_each(|turn| f.bury(turn));
+        assert!(named(&f.turn(&task, 2), "tool").is_empty());
+        assert!(f.missing(&task, Some("2")).ends_with(PARTIAL), "{case}");
+    }
+    // A call in no turn on record counts for the turn before it.
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Went");
+    f.open("reader");
+    f.tool("reader", "PostToolUse", 1, "a", "Bash", &long);
+    assert!(f.missing("retries", None).ends_with(PARTIAL));
+}
+
+// policy: search.missing, outline.words
+#[test]
+fn a_summary_that_is_too_short_for_either_reason_counts() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Start");
+    f.event("sender", "Stop", 1, "Started");
+    // The same command over and over needs little room, but its entries go.
+    f.submit(2, "Try");
+    for i in 0..800 {
+        let call = format!("call {i}");
+        f.tool("sender", "PostToolUse", 2, &call, "Bash", "make one");
+    }
+    f.event("sender", "Stop", 2, "Tried");
+    // These are all on record when the turn ends, and too long to sum up.
+    f.submit(3, "Look");
+    (0..14).for_each(|i| f.shell(3, &format!("ls {i} {}", "d".repeat(200))));
+    f.event("sender", "Stop", 3, "Looked");
+    (4..=7).for_each(|turn| f.bury(turn));
+    let task = f.draft();
+    for (turn, key, other) in [
+        ("2", "incomplete", "shortened"),
+        ("3", "shortened", "incomplete"),
+    ] {
+        let did = &f.pages(&task, turn)[0]["did"];
+        assert!(did[key] == true && did[other].is_null(), "{turn} {did}");
+        let note = f.missing(&task, Some(turn));
+        assert!(note.contains("Some commands or files of 1 turn are not on record."));
+    }
+    let short = f.past(&task, Past::Timeline(Some(Range::parse("2-3")?)));
+    let marks: Vec<_> = entries(&short)
+        .iter()
+        .map(|t| t["incomplete"] == true)
+        .collect();
+    assert_eq!(marks, [true, false]);
+    Ok(())
+}
+
+// policy: outline.commands
+#[test]
+fn an_entry_that_leaves_out_part_of_a_command_or_name_says_where_it_is() {
+    let f = Fixture::new(false);
+    let send = |event: &str, turn: u8, more: Value| {
+        let mut e = json!({"hook_event_name":event,"cwd":f.p.cwd,"session_id":"s","source":"startup",
+            "prompt_id":format!("t{turn}"),"prompt":"Go","last_assistant_message":"Went"});
+        let more = more.as_object().unwrap().clone();
+        e.as_object_mut().unwrap().extend(more);
+        let bytes = e.to_string();
+        if event.contains("ToolUse") {
+            record(&f.store, "claude", bytes.as_bytes());
+        } else {
+            hook(&f.store, "claude", bytes.as_bytes());
+        }
+    };
+    let names = |n: usize| {
+        let all = (0..n).map(move |i| format!("src/{i}{}", "n".repeat(90)));
+        all.map(|name| ("Edit", json!({"file_path":name})))
+            .collect::<Vec<_>>()
+    };
+    let run = |n: usize| vec![("Bash", json!({"command":format!("make {}", "x".repeat(n))}))];
+    send("SessionStart", 0, json!({}));
+    for (turn, (calls, more)) in [
+        (run(100), false),
+        (run(200), true),
+        (names(2), false),
+        (names(7), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn = turn as u8 + 1;
+        std::thread::sleep(Duration::from_millis(2));
+        send("UserPromptSubmit", turn, json!({}));
+        for (i, (tool, input)) in calls.iter().enumerate() {
+            let failed = *tool == "Bash";
+            let event = if failed {
+                "PostToolUseFailure"
+            } else {
+                "PostToolUse"
+            };
+            let error = failed.then_some("Exit code 2");
+            send(
+                event,
+                turn,
+                json!({"tool_name":tool,"tool_use_id":format!("{turn} {i}"),
+                "tool_input":input,"error":error}),
+            );
+        }
+        send("Stop", turn, json!({}));
+        let task = f.get_as("claude:s")["task"].as_str().unwrap().to_owned();
+        let range = Range::parse(&turn.to_string()).unwrap();
+        let entry = &entries(&f.past(&task, Past::Timeline(Some(range))))[0];
+        assert_eq!(entry["read"].is_string(), more, "{turn} {entry}");
+    }
+}
+
+// policy: search.scope
+#[test]
+fn a_search_ignores_case_and_the_kind_of_quotes() {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.save(0, None).unwrap();
+    f.open("reader");
+    f.tool("reader", "PostToolUse", 1, "a", "Bash", "make early");
+    f.submit(1, "Der Titel ist «ΟΔΟΣ ΜΑΣ» und Café");
+    f.event("sender", "Stop", 1, "Fine");
+    for text in ["οδος μας", "ΟΔΟΣ", "\"οδοσ", "μας\" UND", "»οδος", "CAFÉ"]
+    {
+        assert_eq!(f.search("retries", text)["hits"][0]["turn"], 1, "{text}");
+    }
+    assert_eq!(f.search("retries", "Cafe\u{301}")["hits"], json!([]));
+    // What was done before the first turn is found once.
+    let found = f.search("retries", "make early");
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (&found["hits"][0]["turn"], &found["hits"][0]["places"]),
+        (&json!(0), &json!(1))
+    );
+}
+
+// policy: timeline.not-shown, lookup.truncated
+#[test]
+fn a_hint_never_costs_the_next_step() -> Result<()> {
+    let open = |size: usize, turns: u8| {
+        let f = Fixture::new(true);
+        f.submit(1, &"g".repeat(size));
+        f.event("sender", "Stop", 1, "Fine");
+        for turn in 2..turns {
+            f.submit(turn, "More");
+            f.event("sender", "Stop", turn, "Fine");
+        }
+        f.submit(turns, &"h".repeat(4096 - 100));
+        f.edit(turns, &["input"]);
+        f.save(0, f.get("sender")["turn"].as_str())?;
+        f.event("sender", "Stop", turns, "Fine");
+        let mut seen = f.open("reader");
+        assert!(seen.to_string().len() < policy::LOOKUP_LIMIT);
+        assert_eq!(seen["turns"], turns);
+        assert!(seen["history"].is_string());
+        for key in ["turn", "turns", "history"] {
+            seen.as_object_mut().unwrap().remove(key);
+        }
+        anyhow::Ok(seen)
+    };
+    let mut forms = Vec::new();
+    for size in (3000..=3900).step_by(12) {
+        let (mut plain, mut more) = (open(size, 2)?, open(size, 4)?);
+        let hint = |v: &mut Value| v.as_object_mut().unwrap().remove("not_shown");
+        let said = hint(&mut more).map_or(0, |s| s.as_str().unwrap().len());
+        // A record that had to give up a request says that.
+        assert_eq!(hint(&mut plain).is_some(), plain["truncated"] == true);
+        assert_eq!(more, plain, "{size}");
+        forms.push((plain["next_step"].is_string(), said));
+    }
+    forms.dedup();
+    let steps: Vec<_> = forms
+        .iter()
+        .filter(|(step, _)| *step)
+        .map(|(_, n)| *n)
+        .collect();
+    assert_eq!(steps.len(), 4, "{forms:?}");
+    assert!(steps.is_sorted_by(|a, b| a > b) && steps[3] == 0);
+    assert!(!forms.last().unwrap().0);
+    Ok(())
+}
+
+// policy: timeline.not-shown, outline.pages
+#[test]
+fn every_format_prints_the_marks_of_a_record() -> Result<()> {
+    let f = Fixture::new(true);
+    let file = |i: usize| format!("{i}{}", format!("/{}", "🦀".repeat(58)).repeat(4));
+    let names: Vec<_> = (0..8).map(file).collect();
+    for turn in 1..=20 {
+        f.submit(turn, &format!("Ask {turn} {}", "w".repeat(2000)));
+        f.event("sender", "Stop", turn, &"r".repeat(2000));
+    }
+    f.edit(20, &names.iter().map(|n| &**n).collect::<Vec<_>>());
+    let edit = Save {
+        task: "crabs".into(),
+        goal: Some("🦀".repeat(policy::GOAL_LIMIT)),
+        progress: "🦀".repeat(policy::PROGRESS_LIMIT),
+        next_step: Some("Deploy".into()),
+        ..Save::default()
+    };
+    let turn = f.get("sender")["turn"].as_str().map(str::to_owned);
+    checkpoint(&f.store, &f.p, edit, turn.as_deref())?;
+    let record = f.look("crabs");
+    assert!(record["files_edited"].is_array());
+    for form in [Form::Text, Form::Markdown] {
+        let text = form.print(&record);
+        for key in ["not_shown", "history"] {
+            assert!(
+                text.contains(record[key].as_str().unwrap()),
+                "{form:?} {key}"
+            );
+        }
+        assert!(!text.contains("Lists left out"));
+    }
+    for form in FORMS {
+        let page = &f.outline("crabs", form)[0];
+        assert_eq!(page["truncated"], true);
+        assert!(page.get("files_edited").is_none());
+        // The latest request is cut like in its own entry, and says so.
+        assert_eq!(page["latest_request_cut"], true);
+        assert_eq!(
+            form.print(page).contains("Lists left out"),
+            form != Form::Json
+        );
+        for command in page["pages"].as_array().unwrap() {
+            assert!(form.print(page).contains(command.as_str().unwrap()));
+        }
+    }
+    Ok(())
+}
+
+// policy: outline.pages, outline.checkpoints
+#[test]
+fn the_listed_pages_show_every_entry_once() -> Result<()> {
+    let within = [600, 650, 700].map(listed_pages);
+    // Some first page ends within a turn, or this would show nothing.
+    assert!(within.contains(&true));
+    Ok(())
+}
+
+/// Whether a first page ended within a turn.
+fn listed_pages(size: usize) -> bool {
+    let f = Fixture::new(false);
+    let mut within = false;
+    let mut revision = 0;
+    for turn in 1..=40 {
+        f.submit(turn, &"x".repeat(size));
+        for _ in 0..4 {
+            let edit = Save {
+                task: "retries".into(),
+                expect: revision,
+                goal: (revision == 0).then(|| "Fix retries".into()),
+                progress: format!("{revision} {}", "p".repeat(380)),
+                next_step: Some("Deploy".into()),
+                source: Some("codex:sender".into()),
+                ..Save::default()
+            };
+            checkpoint(&f.store, &f.p, edit, None).unwrap();
+            revision += 1;
+        }
+        f.event("sender", "Stop", turn, "Fine");
+    }
+    let of = |pages: &[Value]| {
+        let all = pages.iter().flat_map(entries);
+        all.map(|e| (e["turn"].as_u64(), e["revision"].as_u64()))
+            .collect::<Vec<_>>()
+    };
+    for form in FORMS {
+        let read = f.outline("retries", form);
+        let listed = read[0]["pages"].as_array().unwrap();
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|command| {
+                let words = shell_words::split(command.as_str().unwrap()).unwrap();
+                let at = words.iter().position(|w| w == "--turns").unwrap() + 1;
+                let range = Range::parse(&words[at]).unwrap();
+                past(
+                    &f.store,
+                    &f.p,
+                    "retries",
+                    &Past::Timeline(Some(range)),
+                    form,
+                )
+                .unwrap()
+            })
+            .collect();
+        assert_eq!(of(&listed), of(&read), "{form:?}");
+        assert_eq!(listed[0], read[0]);
+        let all = of(&listed);
+        assert_eq!(all.len(), 40 + 160);
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), all.len());
+        within |= read[0]["rest_turns"].as_str().unwrap().contains('+');
+    }
+    within
+}
+
+// policy: outline.range, outline.commands
+#[test]
+fn turns_that_never_were_are_not_called_dropped() -> Result<()> {
+    let f = Fixture::new(false);
+    for turn in 1..=45 {
+        f.submit(turn, "Go");
+        f.event("sender", "Stop", turn, "Went");
+    }
+    let page = f.past(&f.draft(), Past::Timeline(Some(Range::parse("40-99")?)));
+    assert_eq!(numbers(&entries(&page)), (40..=45).collect::<Vec<_>>());
+    assert_eq!(entries(&page).len(), 6);
+    assert!(page.get("rest").is_none());
+    Ok(())
+}
+
+// policy: outline.shorter
+#[test]
+fn eight_pages_are_not_too_many() {
+    let f = Fixture::new(false);
+    let mut most = 0;
+    for turn in 1..=200 {
+        f.submit(turn, &"x".repeat(900));
+        f.event("sender", "Stop", turn, &"y".repeat(400));
+        if turn >= 90 {
+            let page = f.past(&f.draft(), Past::Timeline(None));
+            let reply = entries(&page)[0]["reply"].as_str().unwrap().to_owned();
+            if reply.ends_with("…]") {
+                break;
+            }
+            most = page["page_count"].as_u64().unwrap();
+        }
+    }
+    assert_eq!(most as usize, policy::OUTLINE_PAGES);
+}
+
+// policy: outline.pages
+#[test]
+fn an_entry_that_is_longer_than_a_page_still_says_what_it_is() -> Result<()> {
+    let mut f = Fixture::new(false);
+    // Each command on a page has the path of the journal, and a quote takes five
+    // characters there.
+    let room = 480 - f._dir.path().as_os_str().len();
+    let part = "'".repeat(room / 2);
+    let deep = f._dir.path().join(&part).join(&part);
+    fs::create_dir_all(&deep)?;
+    f.store = Store::resolve(deep.join("db").to_str())?;
+    f.store.enroll(&f.p, true)?;
+    for turn in 1..=12 {
+        f.submit(turn, &"🦀".repeat(1024));
+        if turn == 12 {
+            let edit = Save {
+                task: "crabs".into(),
+                goal: Some("🦀".repeat(policy::GOAL_LIMIT)),
+                progress: "🦀".repeat(policy::PROGRESS_LIMIT),
+                evidence: Some("🦀".repeat(policy::EVIDENCE_LIMIT)),
+                next_step: Some("🦀".repeat(policy::NEXT_LIMIT)),
+                ..Save::default()
+            };
+            checkpoint(&f.store, &f.p, edit, f.get("sender")["turn"].as_str())?;
+        }
+        f.event("sender", "Stop", turn, &"🦀".repeat(512));
+    }
+    let pages = f.outline("crabs", Form::Json);
+    let all: Vec<_> = pages.iter().flat_map(entries).collect();
+    assert_eq!(numbers(&all), (1..=12).collect::<Vec<_>>());
+    let cut: Vec<_> = pages
+        .iter()
+        .filter(|p| entries(p).iter().any(|e| e["truncated"] == true))
+        .collect();
+    assert!(!cut.is_empty());
+    assert!(
+        cut.iter()
+            .all(|p| Form::Text.print(p).contains(" · truncated"))
+    );
+    Ok(())
+}
+
+// policy: history.numbers
+#[test]
+fn a_task_that_expired_counts_its_turns_from_one_again() -> Result<()> {
+    let f = Fixture::new(true);
+    f.first();
+    f.event("sender", "Stop", 1, "Ready");
+    // As in a task whose first turns had no request and were dropped.
+    let changed = f.lock().execute(
+        "UPDATE handoffs SET data=json_set(data,'$.first',7,'$.dropped',6)",
+        [],
+    )?;
+    assert_eq!(changed, 1);
+    f.age(8)?;
+    f.submit(2, "Again");
+    assert_eq!(numbers(&f.pages("retries", "1-9")), [1]);
+    Ok(())
+}
+
+// policy: trail.lifetime, history.joined
+#[test]
+fn choosing_a_task_that_just_expired_leaves_none_of_its_old_calls() -> Result<()> {
+    let f = Fixture::new(true);
+    f.event("sender", "SessionStart", 0, "");
+    f.save(0, None)?;
+    f.open("early");
+    f.tool("early", "PostToolUse", 1, "a", "Bash", "make old");
+    f.event("other", "UserPromptSubmit", 1, "What is a tombstone?");
+    let menu = f.menu("reader");
+    f.event("reader", "UserPromptSubmit", 2, "The first one");
+    // No event has cleaned up since.
+    f.lock().execute(
+        "UPDATE handoffs SET updated=?1,data=json_set(data,'$.updated',?1) WHERE handle='retries'",
+        [now() - 8 * 24 * 3_600_000],
+    )?;
+    assert!(f.traces().contains("make old"));
+    f.pick("reader", &menu, "retries").unwrap();
+    assert_eq!(f.note("retries").turns(), 1);
+    assert!(!f.traces().contains("make old"));
+    Ok(())
+}
+
+// policy: history.commit
+#[test]
+fn an_event_works_through_a_part_of_the_lists() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Go");
+    let batch = policy::CLEANUP_BATCH as usize;
+    for i in 0..batch + 5 {
+        let path = f.store.history_of(f.p.key(), &format!("{i:016x}"));
+        fs::write(format!("{}.gone", path.display()), "")?;
+    }
+    let lists = || f.histories().iter().filter(|p| is_list(p)).count();
+    assert_eq!(lists(), batch + 5);
+    f.elsewhere();
+    assert_eq!(lists(), 5);
+    f.event("someone", "Stop", 1, "Fine");
+    assert_eq!(lists(), 0);
+    Ok(())
+}
+
+// policy: history.commit, history.transcripts
+#[test]
+fn erasing_what_was_done_keeps_the_list_of_another_deletion() -> Result<()> {
+    let f = Fixture::new(false);
+    f.submit(1, "Go");
+    f.event("sender", "Stop", 1, "Fine");
+    let path = f.history();
+    let list = PathBuf::from(format!("{}.gone", path.display()));
+    fs::write(&list, "{}")?;
+    Erase::Calls.files(&f.store, f.p.key())?;
+    assert!(list.exists() && path.exists());
     Ok(())
 }

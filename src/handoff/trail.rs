@@ -579,6 +579,9 @@ pub(super) struct Did {
     /// There were more commands or files than fit.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shortened: bool,
+    /// A file outside the checkout was edited. Its name is not stored.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -613,6 +616,7 @@ impl Did {
             edits: edits().count(),
             files_more: edits().map(|e| e.unnamed).sum(),
             incomplete,
+            outside: edits().any(|e| e.outside),
             ..Self::default()
         };
         // Names get half of the room, so that a wide edit cannot hide a failure.
@@ -674,6 +678,12 @@ impl Did {
 
     pub fn calls(&self) -> usize {
         self.commands + self.edits
+    }
+
+    /// Some text of a command or some name of a file is not here.
+    pub fn partial(&self) -> bool {
+        let mut ran = self.failed.iter().chain(&self.last);
+        self.outside || self.files_more > 0 || ran.any(|r| r.shortened || r.omitted)
     }
 }
 
@@ -749,6 +759,12 @@ impl Trail {
         let event = &self.calls[call].1;
         let command = event.command.iter().map(|c| ("command", c));
         command.chain(event.files.iter().map(|f| ("file", f)))
+    }
+
+    /// That text is not all there was.
+    pub fn partial(&self, call: usize) -> bool {
+        let event = &self.calls[call].1;
+        event.shortened || event.omitted || event.outside
     }
 
     pub fn is_empty(&self) -> bool {

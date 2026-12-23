@@ -189,14 +189,15 @@ Automatic notes expire after 7 days without activity. The text of your requests,
 the agents' replies, their shell commands and the names of the files they edited
 stay on disk for seven days after a task's last change, and then until the next
 captured event or checkpoint cleans them up. Completing the task or
-`brain uninstall --here` deletes them at once.
+`brain uninstall --here` deletes them at once. Only a hook that was killed while it
+saved can leave text in an unused part of the journal file for longer.
 
 Brain keeps up to 4 KiB of a request and 2 KiB of a reply. A longer one loses its
 middle, not its end. The journal has the first
 and the latest turns of a task, up to 32 KiB. A private file beside it has
 all of them, each with up to 2 KiB about what the agent did in that turn. That file
-takes up to about 1 MiB per task. That is at least the latest 55 turns if all have
-the longest texts, and several hundred ordinary ones. Beyond that the oldest turns go, never the first
+takes up to about 1 MiB per task. That is several hundred ordinary turns, or at least
+the latest 30 if each has the longest texts and they are full of quotes. Beyond that the oldest turns go, never the first
 request, and Brain says which. The file goes with the task's notes, as described
 above.
 

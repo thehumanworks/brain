@@ -359,8 +359,7 @@ impl Candidate {
         let history = command(store, &["resume", &self.handle, "--timeline", "--json"]);
         let earlier = self.earlier(store, p);
         let out = compact(out, earlier, !self.trail.is_empty(), history)?;
-        let asked = self.past.asked;
-        admit(out, |out| not_shown(asked, out))
+        admit(out, self.past.asked)
     }
 
     /// The task has more text than the record shows.
@@ -378,7 +377,7 @@ impl Candidate {
         if let Some(command) = more.then(|| command(store, &args)).flatten() {
             out["history"] = json!(command);
         }
-        if let Some((text, _)) = not_shown(self.past.asked, out) {
+        if let Some([text, ..]) = not_shown(self.past.asked, out) {
             out["not_shown"] = json!(text);
         }
     }
@@ -541,12 +540,12 @@ pub(super) fn compact(
     if let Some(command) = history {
         out["history"] = json!(command);
     }
-    withhold(out, |_| ())
+    withhold(out)
 }
 
 /// Never cut in the middle of an instruction or silently drop a warning.
 /// Suppress actions and send the user to the explicit read for full text.
-fn withhold(mut out: Value, update: impl Fn(&mut Value)) -> Result<Value> {
+fn withhold(mut out: Value) -> Result<Value> {
     out["kind"] = json!("review");
     out["next_step"] = Value::Null;
     out["truncated"] = json!(true);
@@ -558,7 +557,6 @@ fn withhold(mut out: Value, update: impl Fn(&mut Value)) -> Result<Value> {
             out["trail_omitted"] = json!(true);
         }
     }
-    update(&mut out);
     if fits(&out)? {
         return Ok(out);
     }
@@ -574,7 +572,6 @@ fn withhold(mut out: Value, update: impl Fn(&mut Value)) -> Result<Value> {
         "latest_request",
     ] {
         remove(&mut out, field);
-        update(&mut out);
         if fits(&out)? {
             return Ok(out);
         }
@@ -582,45 +579,31 @@ fn withhold(mut out: Value, update: impl Fn(&mut Value)) -> Result<Value> {
     anyhow::bail!("cannot fit handover safely")
 }
 
-/// How many requests a reader of this record does not see, in a long and in a
-/// short form.
-fn not_shown(asked: usize, out: &Value) -> Option<(String, String)> {
+/// How many requests a reader of this record does not see, in ever shorter forms.
+fn not_shown(asked: usize, out: &Value) -> Option<[String; 3]> {
     let shown: HashSet<_> = ["first_request", "previous_request", "latest_request"]
         .iter()
         .filter_map(|field| out[*field].as_str())
         .collect();
-    let n = asked.saturating_sub(shown.len());
-    let short = match n {
+    let (count, verb) = match asked.saturating_sub(shown.len()) {
         0 => return None,
-        1 => "1 request of the user is not shown here.".to_owned(),
-        n => format!("{n} requests of the user are not shown here."),
+        1 => ("1 request".to_owned(), "is"),
+        n => (format!("{n} requests"), "are"),
     };
-    Some((format!("{short} {NOT_SHOWN}"), short))
+    let short = format!("{count} of the user {verb} not shown here.");
+    Some([format!("{short} {NOT_SHOWN}"), short, count])
 }
 
-/// Say in the record what it does not show. A record must not look complete, so
-/// everything that is only a hint makes room for it.
-fn admit(mut out: Value, missing: impl Fn(&Value) -> Option<(String, String)>) -> Result<Value> {
-    let Some((long, short)) = missing(&out) else {
-        return Ok(out);
-    };
-    for text in [long, short] {
+/// Say in the record what it does not show, as far as there is room. It is only a
+/// hint, so it never costs the reader a field or the next step. `turns` and
+/// `history` tell of the other turns as well.
+fn admit(mut out: Value, asked: usize) -> Result<Value> {
+    for text in not_shown(asked, &out).into_iter().flatten() {
         out["not_shown"] = json!(text);
         if fits(&out)? {
             return Ok(out);
         }
     }
-    for field in TRAIL.iter().chain(&TRAIL_NOTES) {
-        if remove(&mut out, field) {
-            out["trail_omitted"] = json!(true);
-            if fits(&out)? {
-                return Ok(out);
-            }
-        }
-    }
-    withhold(out, |out| {
-        if let Some((_, short)) = missing(out) {
-            out["not_shown"] = json!(short);
-        }
-    })
+    remove(&mut out, "not_shown");
+    Ok(out)
 }

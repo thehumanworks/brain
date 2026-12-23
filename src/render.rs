@@ -135,6 +135,9 @@ fn show(out: &mut String, v: &Value, md: bool) {
         ("changed_files", "Changed files"),
         ("files_from_trail", "Edited, not named"),
         ("head_changed", "HEAD changed"),
+        ("truncated", "Lists left out"),
+        ("not_shown", "Not shown"),
+        ("history", "Full history"),
     ] {
         let val = match &v[key] {
             Value::String(s) => s.clone(),
@@ -164,12 +167,9 @@ fn show(out: &mut String, v: &Value, md: bool) {
             line!(out, "  {field:<19} {val}");
         }
     }
-    for (key, field) in [
-        ("not_shown", "Not shown"),
-        ("history", "Full history"),
-        ("turn", "Turn"),
-        ("transcript", "Client transcripts"),
-    ] {
+    // A turn token belongs to its session, and an exported file is no place for a
+    // way to other people's session files.
+    for (key, field) in [("turn", "Turn"), ("transcript", "Client transcripts")] {
         if !md && let Some(text) = v[key].as_str() {
             line!(out, "  {field:<19} {text}");
         }
@@ -444,8 +444,10 @@ fn moment(out: &mut String, v: &Value, md: bool) {
             .into_iter()
             .filter_map(text),
     );
-    if v["shortened"] == true {
-        title.push("shortened".into());
+    for key in ["shortened", "truncated"] {
+        if v[key] == true {
+            title.push(key.into());
+        }
     }
     let title = title.join(" · ");
     line!(out, "{}", if md { format!("### {title}\n") } else { title });

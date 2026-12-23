@@ -52,11 +52,14 @@ pub const SOURCE_AGENT_LIMIT: usize = 32;
 pub const SOURCE_SESSION_LIMIT: usize = 128;
 pub const DRAFT_LABEL: usize = 100;
 pub const MENU_LABEL: usize = 100;
-/// A request in an outline that is longer than the first number shows so much of
-/// its start and of its end. The second row is for a task with very many turns.
-pub const OUTLINE_REQUESTS: [(usize, usize, usize); 2] = [(1000, 700, 300), (400, 300, 100)];
+/// How much an outline shows of the start and of the end of a long request. The
+/// second row is for a task with very many turns.
+pub const OUTLINE_REQUESTS: [(usize, usize); 2] = [(700, 300), (300, 100)];
 /// Of the start and of the end of a reply.
 pub const OUTLINE_REPLY: usize = 160;
+/// A text that is only so much longer stays whole. The mark for what is left out
+/// would take that room.
+pub const OUTLINE_SLACK: usize = 24;
 pub const OUTLINE_COMMAND: usize = 160;
 /// The names of edited files in one entry of an outline, in bytes.
 pub const OUTLINE_FILES: usize = 400;
@@ -589,7 +592,8 @@ pub fn clauses() -> Vec<Clause> {
             the oldest leave it, except the first request, and stay in the history file described below. `turns` counts all \
             of them. `dropped` counts those that nobody can read any more.";
         "timeline.not-shown" Checked "If the user asked more than a record shows, `not_shown` says how many requests are \
-            missing. Whatever is only a hint makes room for it.";
+            missing. An opened record says it in fewer words, or not at all, if it would not fit. It never costs the record another \
+            field or the next step, and `turns` counts the requests as well.";
         "timeline.lifetime" Checked "The turns expire with their note. An active task keeps older turns until \
             {note_life} pass without a change. Completing the task deletes them.";
         "timeline.read" Checked "`brain resume ID --timeline` shows the turns, the checkpoints and the tool calls in time \
@@ -762,10 +766,10 @@ pub fn clauses() -> Vec<Clause> {
     let history_limit = bytes(HISTORY_LIMIT as u64);
     let digest_limit = bytes(TURN_DIGEST_LIMIT as u64);
     let read_limit = bytes(TIMELINE_LIMIT as u64);
-    let [
-        (request, request_first, request_last),
-        (short, short_first, short_last),
-    ] = OUTLINE_REQUESTS;
+    let [(request_first, request_last), (short_first, short_last)] = OUTLINE_REQUESTS;
+    let request = request_first + request_last + OUTLINE_SLACK;
+    let short = short_first + short_last + OUTLINE_SLACK;
+    let reply = 2 * OUTLINE_REPLY + OUTLINE_SLACK;
     clauses! { all, HISTORY;
         "history.file" Checked "Every turn is saved when it begins and when it ends, without a model call. A task \
             has one private file for them beside the journal, and only commands and hooks that hold the journal's lock write to it.";
@@ -808,7 +812,7 @@ pub fn clauses() -> Vec<Clause> {
         "outline.words" Checked "A longer one becomes an outline, marked `outline`: every turn in order with the request in \
             full, the start and the end of the reply, how the turn ended, the edited files, how many commands ran \
             and the last {OUTLINE_FAILED} that failed. A request of more than {request} characters shows its first \
-            {request_first} and its last {request_last}, a longer reply {OUTLINE_REPLY} of each.";
+            {request_first} and its last {request_last}, and a reply of more than {reply} characters its first and its last {OUTLINE_REPLY}.";
         "outline.pages" Checked "The outline comes in pages that each fit in the same limit. The first one describes \
             the task and lists the commands for all of them in `pages`. `page_count` says how many there are if the \
             path of the journal makes the list too long. The `rest` of each page is the command for the next. \
@@ -829,12 +833,15 @@ pub fn clauses() -> Vec<Clause> {
             for what did not fit. `--turns 0` shows what was done before the first turn, if anything was.";
         "search.scope" Checked "`brain resume ID --search TEXT` looks for the text in the requests, \
             replies, commands and edited files of this task. It uses no patterns, and it finds no other task, no transcript path \
-            and no next step of a checkpoint. Case, the kind of quotes and the amount of white space make no difference.";
+            and no next step of a checkpoint. Case, the kind of quotes and the amount of white space make no difference. \
+            Letters that Unicode can write in more than one way do: `é` as one character does not find `é` as two, and `ss` \
+            does not find `ß`.";
         "search.hits" Checked "Each turn with the text has one entry with the number of `places`, up to {SNIPPET_LIMIT} \
             characters around the first and the command that shows the turn. After {SEARCH_TURNS} turns, or fewer if they do not fit in {read_limit}, \
             `more_turns` counts the others and `rest` has the command that goes on with them. `--turns 13-24` limits a search to these.";
         "search.missing" Checked "A search says in `not_searched` that it leaves out checkpoints, how many turns have shortened \
-            text and for how many the list of commands or files is not complete.";
+            text, for how many the list of commands or files is not complete, and how many have a command or a file name that is \
+            cut or left out, such as a command with a password or a file outside the checkout.";
         "outline.clients" Declared "The limit is what the clients show a model. By default Claude Code shows 30,000 \
             characters of a command's output and cuts the middle out of a longer one. Pi shows 50 KB or 2,000 lines. \
             Codex shows about 10,000 tokens, and its older versions about 10 KiB or 256 lines. A client that shows \

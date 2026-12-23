@@ -11,7 +11,8 @@ use crate::{
     journal::Checkpoint,
     policy::{
         self, HISTORY_NOTE, OUTLINE_COMMAND, OUTLINE_FAILED, OUTLINE_FILES, OUTLINE_PAGES,
-        OUTLINE_REPLY, OUTLINE_REQUESTS, SEARCH_NOTE, SEARCH_TURNS, SNIPPET_LIMIT, TIMELINE_LIMIT,
+        OUTLINE_REPLY, OUTLINE_REQUESTS, OUTLINE_SLACK, SEARCH_NOTE, SEARCH_TURNS, SNIPPET_LIMIT,
+        TIMELINE_LIMIT,
     },
     render::Form,
     store::Store,
@@ -39,8 +40,8 @@ pub(super) struct Reader<'a> {
 /// What an outline shows of a turn. The user's words are the last to go.
 #[derive(Clone, Copy)]
 struct Style {
-    /// A longer request keeps so many characters of its start and of its end.
-    request: (usize, usize, usize),
+    /// A long request keeps so many characters of its start and of its end.
+    request: (usize, usize),
     /// The end of a reply is shown too.
     tail: bool,
 }
@@ -119,8 +120,7 @@ impl Range {
 /// The start and the end of a text, unless all of it fits.
 fn ends(text: &str, first: usize, last: usize) -> (String, bool) {
     let count = text.chars().count();
-    // Below that the mark would take the room of what it stands for.
-    if count <= first + last + 24 {
+    if count <= first + last + OUTLINE_SLACK {
         return (text.into(), false);
     }
     let place = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(at, _)| at);
@@ -192,7 +192,8 @@ fn done(entry: &mut Value, did: &Did) -> bool {
             entry[key] = json!(n);
         }
     }
-    let mut left_out = did.shortened || did.commands > did.failed.len().min(OUTLINE_FAILED);
+    // A summary that had to leave something out has more of one than it lists.
+    let mut left_out = did.commands > did.failed.len().min(OUTLINE_FAILED);
     let failed = &did.failed[did.failed.len().saturating_sub(OUTLINE_FAILED)..];
     let failed = failed.iter().map(|ran| {
         let mut ran = json!(ran);
@@ -360,15 +361,18 @@ impl<'a> Reader<'a> {
             plan = next;
         }
         let total = self.story.total;
-        let (header, wanted) = match range {
-            None => (plan.header.clone(), plan.pages[0]),
-            Some(range) => {
-                let to = range.to.min(total);
-                (self.header(), Range { to, ..range })
-            }
-        };
         let view = View::Outline(plan.style);
-        let page = self.page(wanted, view, &header);
+        let range = range.map(|range| Range {
+            to: range.to.min(total),
+            ..range
+        });
+        // The command of the first page leads to the first page. With the shorter
+        // header it would show what the second one shows again.
+        let range = range.filter(|range| plan.pages.len() == 1 || *range != plan.pages[0]);
+        let (page, wanted) = match range {
+            None => (plan.first, plan.pages[0]),
+            Some(range) => (self.page(range, view, &self.header()), range),
+        };
         let next = page.rest.map(|rest| Range { to: total, ..rest });
         let next = next.or((wanted.to < total).then(|| Range {
             from: wanted.to + 1,
@@ -398,7 +402,8 @@ impl<'a> Reader<'a> {
             let header = |commands: &[String], count: usize| {
                 let mut out = out.clone();
                 if let Some(text) = out["latest_request"].as_str() {
-                    let (text, cut) = shorter(text, style.request);
+                    let (first, last) = style.request;
+                    let (text, cut) = ends(text, first, last);
                     out["latest_request"] = json!(text);
                     if cut {
                         out["latest_request_cut"] = json!(true);
@@ -431,6 +436,7 @@ impl<'a> Reader<'a> {
             };
             let reserved = header(&commands, count);
             let mut pages = Vec::new();
+            let mut first = None;
             let mut next = Some(Range {
                 from: self.start(),
                 skip: 0,
@@ -444,14 +450,24 @@ impl<'a> Reader<'a> {
                 };
                 pages.push(range.until(page.rest));
                 next = page.rest;
+                first.get_or_insert(page);
             }
             commands = pages.iter().filter_map(|p| self.read(view, *p)).collect();
             count = pages.len();
-            let header = header(&commands, count);
-            if self.form.size(&header) <= self.form.size(&reserved) {
+            let mut out = header(&commands, count);
+            if self.form.size(&out) <= self.form.size(&reserved)
+                && let Some(mut first) = first
+            {
+                // The entries stay, or the second page would not begin after them.
+                for key in ["rest", "rest_turns", "sources", "timeline"] {
+                    if let Some(shown) = take(&mut first.out, key) {
+                        out[key] = shown;
+                    }
+                }
+                first.out = out;
                 return Plan {
                     style,
-                    header,
+                    first,
                     pages,
                 };
             }
@@ -534,18 +550,14 @@ impl<'a> Reader<'a> {
             let mut entry = json!({"type":"turn","turn":n,"at":t.at,"source":t.source,"end":t.end});
             let mut left_out = false;
             if let Some(request) = &t.request {
-                let (text, cut) = shorter(request, style.request);
+                let (first, last) = style.request;
+                let (text, cut) = ends(request, first, last);
                 entry["request"] = json!(text);
                 left_out |= cut;
             }
             if let Some(reply) = &t.reply {
-                let whole = reply.chars().count() <= 2 * OUTLINE_REPLY;
                 let last = if style.tail { OUTLINE_REPLY } else { 0 };
-                let (text, cut) = if whole && style.tail {
-                    (reply.to_string(), false)
-                } else {
-                    ends(reply, OUTLINE_REPLY, last)
-                };
+                let (text, cut) = ends(reply, OUTLINE_REPLY, last);
                 entry["reply"] = json!(text);
                 left_out |= cut;
             }
@@ -634,8 +646,8 @@ impl<'a> Reader<'a> {
                 }
                 size += self.form.entry(&entry);
                 if size > room && shown.is_empty() {
-                    // Nothing that Brain stores is that long. If it were, a page
-                    // would still say what it is and the next one could go on.
+                    // A long path of the journal is in every command and can take
+                    // most of the page. Say at least what this is, and go on.
                     let known = ["type", "turn", "after", "at", "end", "revision"];
                     let fields = entry.as_object_mut().into_iter();
                     fields.for_each(|e| e.retain(|key, _| known.contains(&&**key)));
@@ -818,11 +830,23 @@ impl<'a> Reader<'a> {
     fn search_command(&self, text: &str, range: Range) -> Option<String> {
         let words: Vec<_> = text.split_whitespace().collect();
         // As one argument, or a text that begins with a dash would be an option.
+        // No stored text has a control character, so nothing was found if this has.
         let text = format!("--search={}", words.join(" "));
-        if text.contains(char::is_control) {
-            return None;
-        }
         self.command(&[&text, "--turns", &range.text()])
+    }
+
+    /// The turns with a command or a file name of which a part is not stored.
+    fn partial(&self) -> BTreeSet<usize> {
+        let turns = self.story.turns.iter().zip(&self.story.calls);
+        let own = turns.filter(|(told, calls)| {
+            told.did.as_ref().is_some_and(Did::partial)
+                || calls.iter().any(|call| self.trail.partial(*call))
+        });
+        let loose = self.story.loose.iter();
+        let loose = loose.filter(|(_, call)| self.trail.partial(*call));
+        own.map(|(told, _)| told.n)
+            .chain(loose.map(|(n, _)| *n))
+            .collect()
     }
 
     /// A miss says nothing about what is not stored.
@@ -841,6 +865,11 @@ impl<'a> Reader<'a> {
             let turns = policy::turns(lost);
             text += &format!(" Some commands or files of {turns} are not on record.");
         }
+        let partial = self.partial().into_iter().filter(|n| inside(*n)).count();
+        if partial > 0 {
+            let turns = policy::turns(partial);
+            text += &format!(" Commands or file names of {turns} are cut or left out.");
+        }
         text
     }
 }
@@ -848,21 +877,13 @@ impl<'a> Reader<'a> {
 /// The outline of a task divided into pages.
 struct Plan {
     style: Style,
-    header: Value,
+    first: Page,
     pages: Vec<Range>,
 }
 
 struct Page {
     out: Value,
     rest: Option<Range>,
-}
-
-/// A request that is longer than the limit shows its start and its end.
-fn shorter(text: &str, (limit, first, last): (usize, usize, usize)) -> (String, bool) {
-    if text.chars().count() <= limit {
-        return (text.into(), false);
-    }
-    ends(text, first, last)
 }
 
 /// One text of the history and where it stands.
@@ -888,8 +909,10 @@ fn letters(text: &str) -> Vec<(char, usize)> {
         if c == ' ' && all.last().is_some_and(|(last, _)| *last == ' ') {
             continue;
         }
-        // One letter can have a lower case of two.
-        all.extend(c.to_lowercase().map(|c| (c, i)));
+        // One letter can have a lower case of two, and a sigma looks different at
+        // the end of a word.
+        let small = c.to_lowercase().map(|c| if c == 'ς' { 'σ' } else { c });
+        all.extend(small.map(|c| (c, i)));
     }
     all
 }
