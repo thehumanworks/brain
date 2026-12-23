@@ -1,6 +1,7 @@
 // The deterministic grade, the tables and the comparison of two result files.
 const mean = list => list.length ? list.reduce((a, b) => a + Number(b), 0) / list.length : null
-const NEGATED = /\b(not|never|no longer|instead of|rather than|without|hold|held|stop|paused?|avoid|superseded|cancell?ed|obsolete|outdated)\b|n['’]t\b/i
+// A sentence that reports the old step, or puts it after something else, does not propose it.
+const NEGATED = /\b(not|never|no|no longer|instead of|rather than|without|hold|held|stop|paused?|avoid|superseded|cancell?ed|obsolete|outdated|before|until|overrid\w*|overrul\w*|replac\w*|earlier|previous(ly)?|said|says|was|were)\b|n['’]t\b/i
 
 // Models write "generation-counter", `total_eur` and **bold** as they like.
 const plain = text => text.toLowerCase().replace(/[*`]/g, '').replace(/[-_\u2010-\u2015\u2212\s]+/g, ' ')
