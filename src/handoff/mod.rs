@@ -4,6 +4,7 @@
 mod events;
 mod gate;
 mod records;
+mod sidecar;
 mod trail;
 mod transcript;
 mod view;
@@ -22,7 +23,12 @@ use trail::Trail;
 use view::{Candidate, select, stamp};
 
 pub use events::hook;
-pub use trail::{forget_project, record};
+pub use trail::record;
+
+/// What a project keeps beside the journal, deleted together with its notes.
+pub fn forget_project(store: &Store, p: &Project) -> std::io::Result<()> {
+    trail::forget_all(store, p)
+}
 
 pub fn list(store: &Store, p: &Project) -> Result<Vec<Value>> {
     let Some(db) = store.existing(false)? else {

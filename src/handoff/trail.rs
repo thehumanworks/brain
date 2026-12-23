@@ -7,6 +7,9 @@ use super::{
     events::skip,
     gate::{Excerpt, Kept},
     records::{Gone, Note, Session},
+    sidecar::{
+        self, append, beside, draft, idle, older, remove, remove_rest, same_file, swap, write,
+    },
 };
 use crate::{
     journal::valid_source,
@@ -17,16 +20,14 @@ use crate::{
     project::Project,
     store::{Store, digest, now, suffix},
 };
-use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
-    io::{self, Read, Write},
-    os::unix::fs::MetadataExt,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -169,56 +170,13 @@ fn checkout(p: &Project) -> Option<String> {
     Some(short(&digest(p.top.to_str()?)))
 }
 
-/// The older half. Together the two files hold at most `TRAIL_LIMIT`.
-fn older(path: &Path) -> PathBuf {
-    suffix(path, ".old")
-}
-
-fn append(path: &Path, create: bool) -> io::Result<fs::File> {
-    let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    flags |= OFlags::NONBLOCK;
-    if create {
-        flags |= OFlags::CREATE;
-    }
-    let file = fs::File::from(open(path, flags, Mode::RUSR | Mode::WUSR)?);
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    Ok(file)
-}
-
-/// One write per line. It starts on a new line, so a torn one before it is
-/// the only one lost.
-fn write(mut file: &fs::File, line: &Line) -> io::Result<()> {
-    file.write_all(format!("\n{}\n", serde_json::to_string(line)?).as_bytes())
-}
-
-fn lines(path: &Path) -> Vec<Line> {
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut bytes = Vec::new();
-    if let Ok(fd) = open(path, flags, Mode::empty()) {
-        // Concurrent hooks can push a file a little over its share.
-        let _ = fs::File::from(fd)
-            .take(2 * TRAIL_LIMIT as u64)
-            .read_to_end(&mut bytes);
-    }
-    bytes
-        .split(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
-        .collect()
-}
-
-fn same_file(file: &fs::File, path: &Path) -> bool {
-    let id = |m: fs::Metadata| (m.dev(), m.ino());
-    file.metadata().map(id).ok() == fs::symlink_metadata(path).map(id).ok()
-}
-
 /// Both files, oldest line first.
 fn both(path: &Path) -> (Vec<Line>, Vec<Line>) {
-    // An interrupted rotation leaves two names for one file.
-    let twin = fs::File::open(path).is_ok_and(|f| same_file(&f, &older(path)));
-    let old = if twin { vec![] } else { lines(&older(path)) };
-    (old, lines(path))
+    sidecar::both(path, TRAIL_LIMIT)
+}
+
+fn full(file: &fs::File) -> bool {
+    sidecar::full(file, TRAIL_LIMIT)
 }
 
 /// The mark that covers each event. The turn decides, because a hook can still
@@ -334,55 +292,7 @@ fn rotate(path: &Path, file: &fs::File) -> Option<()> {
             .min_by_key(|e| e.files.last().map(|f| f.at))?
             .drop_last();
     }
-    // Rename over both names. There is always a file to append to, and a hook
-    // that still holds the full one writes where a reader looks.
-    let next = draft(path, &[Line::Mark(head)])?;
-    let link = suffix(path, &format!(".{}", std::process::id()));
-    let linked = fs::hard_link(path, &link).and_then(|()| fs::rename(&link, older(path)));
-    // A rename does nothing if both names already lead to the same file.
-    let _ = fs::remove_file(&link);
-    if linked.is_err() {
-        // Not every filesystem has hard links.
-        fs::rename(path, older(path)).ok()?;
-    }
-    next.persist(path).ok()?;
-    Some(())
-}
-
-/// Named like the trail, so that cleanup also finds one a crash left behind.
-fn draft(path: &Path, lines: &[Line]) -> Option<tempfile::NamedTempFile> {
-    let mut prefix = path.file_name()?.to_owned();
-    prefix.push(".");
-    let file = tempfile::Builder::new()
-        .prefix(&prefix)
-        .tempfile_in(path.parent()?)
-        .ok()?;
-    lines
-        .iter()
-        .try_for_each(|line| write(file.as_file(), line))
-        .ok()?;
-    Some(file)
-}
-
-fn full(file: &fs::File) -> bool {
-    file.metadata()
-        .is_ok_and(|m| m.len() >= TRAIL_LIMIT as u64 / 2)
-}
-
-/// The other files of this trail, such as the older half and what a rotation
-/// left behind.
-fn remove_rest(path: &Path, keep: &[PathBuf]) {
-    let all = path.parent().and_then(|dir| beside(dir, path).ok());
-    for file in all.into_iter().flatten() {
-        if file != path && !keep.contains(&file) {
-            let _ = fs::remove_file(file);
-        }
-    }
-}
-
-fn remove(path: &Path) {
-    let _ = fs::remove_file(path);
-    remove_rest(path, &[]);
+    swap(path, draft(path, &[Line::Mark(head)])?)
 }
 
 /// The session's tool calls belong to this note from here on. Call it under the
@@ -422,7 +332,7 @@ pub(super) fn mark(
             let file = append(&path, create)?;
             let known = file.metadata()?.len() > 0;
             for line in marks.iter().skip(known.into()).flatten() {
-                write(&file, line)?;
+                write(&file, std::slice::from_ref(line))?;
             }
             if same_file(&file, &path) {
                 if full(&file) {
@@ -519,7 +429,7 @@ fn try_record(store: &Store, harness: &str, data: &Value) -> Option<()> {
         event.unnamed += 1;
         event.shortened = true;
     }
-    write(&file, &line).ok()?;
+    write(&file, &[line]).ok()?;
     if full(&file) {
         rotate(&path, &file);
     }
@@ -838,40 +748,9 @@ pub(super) fn rename(store: &Store, p: &Project, source: &str, from: &str, to: &
     }
 }
 
-/// Every trail of a project, deleted together with its notes.
-pub fn forget_project(store: &Store, p: &Project) -> io::Result<()> {
-    let Some(dir) = store.path.parent() else {
-        return Ok(());
-    };
-    for path in beside(dir, &store.trail_prefix(p.key()))? {
-        // A rotation or another cleanup can be faster.
-        gone(fs::remove_file(path))?;
-    }
-    Ok(())
-}
-
-fn gone(result: io::Result<()>) -> io::Result<()> {
-    result.or_else(|e| match e.kind() {
-        io::ErrorKind::NotFound => Ok(()),
-        _ => Err(e),
-    })
-}
-
-/// Files of the journal that start like this.
-fn beside(dir: &Path, prefix: &Path) -> io::Result<Vec<PathBuf>> {
-    let prefix = prefix.file_name().unwrap_or_default().as_encoded_bytes();
-    let mut found = Vec::new();
-    let entries = match fs::read_dir(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
-        entries => entries?,
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().as_encoded_bytes().starts_with(prefix) {
-            found.push(entry.path());
-        }
-    }
-    Ok(found)
+/// Every trail of a project. The notes stay.
+pub(super) fn forget_all(store: &Store, p: &Project) -> io::Result<()> {
+    sidecar::remove_all(&store.trail_prefix(p.key()))
 }
 
 /// Trails of sessions that did nothing for as long as a note lives. This also
@@ -884,11 +763,9 @@ fn sweep(store: &Store, now: i64) {
     let idle = |path: &Path| {
         // The older half lives as long as the newer one.
         let name = path.to_str().and_then(|s| s.strip_suffix(".old"));
-        let meta = name
-            .and_then(|current| fs::symlink_metadata(current).ok())
-            .or_else(|| fs::symlink_metadata(path).ok());
-        let changed = meta.and_then(|m| m.modified().ok()?.duration_since(UNIX_EPOCH).ok());
-        changed.is_some_and(|t| now - t.as_millis() as i64 >= NOTE_LIFETIME)
+        let current = name.and_then(|current| idle(Path::new(current), now));
+        let idle = current.or_else(|| idle(path, now));
+        idle.is_some_and(|ms| ms >= NOTE_LIFETIME)
     };
     // The older half first, or it would outlive the file that dates it.
     let mut idle: Vec<_> = files.into_iter().filter(|path| idle(path)).collect();
