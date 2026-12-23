@@ -534,8 +534,8 @@ fn digest(did: &Value) -> Vec<String> {
     if let Some(n) = number("checkpoints") {
         all.push(format!("{n} checkpoints"));
     }
-    if let Some(n) = number("unanswered") {
-        all.push(format!("{n} calls without an answer yet"));
+    if let Some(n) = number("between") {
+        all.push(format!("{n} calls between turns"));
     }
     if !did["incomplete"].is_null() {
         all.push("some calls are gone".into());
@@ -571,7 +571,7 @@ fn other(v: &Value) -> Option<(Vec<String>, Vec<String>)> {
             (vec![time("at"), title, format!("{count} in all")], vec![])
         }
         "tools" => {
-            let mut title = vec![format!("After turn {}, no answer yet", v["after"])];
+            let mut title = vec![format!("After turn {}, in no turn on record", v["after"])];
             title.extend(source);
             (title, vec![])
         }

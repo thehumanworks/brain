@@ -721,8 +721,9 @@ pub fn clauses() -> Vec<Clause> {
         "history.older-notes" Checked "The turns in a note of Brain 0.4.0 or 0.5.0 start the file at the next event.";
         "outline.exact" Checked "A timeline that fits in {read_limit} is shown as it is.";
         "outline.fit" Checked "A longer one becomes an outline, marked `outline`, that fits in the same limit. It \
-            has the first turn and the latest ones in full, and one short entry for every other turn. If those \
-            do not fit either, their texts get shorter, and then the oldest turns share an entry for each range.";
+            has the first turn and the latest ones in full, up to about half of it, and one short entry for \
+            every other turn. If those do not fit, their texts get shorter, then fewer turns are shown in full. \
+            Only then do the oldest turns share an entry for each range.";
         "outline.commands" Checked "Wherever an outline leaves something out, `read` has the exact command that \
             shows it. Turns that are gone have an entry that says so.";
         "outline.checkpoints" Checked "A checkpoint in an outline says after which turn it was saved. Its next \
@@ -739,7 +740,7 @@ pub fn clauses() -> Vec<Clause> {
         "history.evidence" Declared "The history says what was said and done. It does not permit an action, and it \
             has no part in the decision to hand over or withhold a next step.";
         "history.credit" Declared "Tool calls count towards a turn by session and time. One that ran after its \
-            turn ended is listed after that turn. The summaries of turns copied from an older note can count a \
+            turn ended, or in a turn that is gone, is listed after the turn before it. The summaries of turns copied from an older note can count a \
             neighbour's calls.";
         "history.older-brain" Declared "Brain 0.4.0 and 0.5.0 can use the same journal and ignore this file. If one of \
             them deletes a note, or 0.4.0 changes one, which drops its turns, the file stays until it has been unused for \

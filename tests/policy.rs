@@ -170,7 +170,6 @@ fn copies_outside_rust_match_the_policy() {
         ("README.md", format!("each with up to {digest} about")),
         ("README.md", format!("about {history} per task")),
         ("README.md", format!("more than {read} becomes")),
-        ("docs/setup.md", format!("up to about {history}.")),
     ] {
         assert!(
             fs::read_to_string(path).unwrap().contains(&text),

@@ -40,8 +40,8 @@ struct Level {
     /// How many of the oldest turns share entries, and how many share one.
     grouped: usize,
     size: usize,
-    /// Only the latest checkpoint has an entry of its own.
-    merged: bool,
+    /// So many of the latest checkpoints have an entry of their own.
+    saves: usize,
 }
 
 /// Part of a history. `skip` leaves out what an earlier read of the first turn
@@ -212,7 +212,15 @@ impl Reader<'_> {
         let count = self.story.turns.len();
         // The first and the last turn are always whole.
         let last = count.saturating_sub(1).max(1);
-        for share in [2, 4, usize::MAX] {
+        // An entry of its own for every turn is worth more than one more turn in
+        // full, so old turns share entries only when nothing else is left.
+        for (share, grouped) in [
+            (2, false),
+            (4, false),
+            (8, false),
+            (4, true),
+            (usize::MAX, true),
+        ] {
             let mut room = TIMELINE_LIMIT / share;
             let mut recent = last;
             for i in (1..count).rev() {
@@ -222,7 +230,8 @@ impl Reader<'_> {
                 }
                 recent = i;
             }
-            if let Some(entries) = self.fit(&mut out, recent) {
+            let mut out = out.clone();
+            if let Some(entries) = self.fit(&mut out, recent, grouped) {
                 out["timeline"] = json!(entries);
                 return Ok(out);
             }
@@ -230,9 +239,8 @@ impl Reader<'_> {
         anyhow::bail!("cannot fit the outline of {} safely", self.task)
     }
 
-    /// The most detailed outline that fits. Shorter texts for all turns come
-    /// before fewer entries.
-    fn fit(&self, out: &mut Value, recent: usize) -> Option<Vec<Value>> {
+    /// The most detailed outline that fits, with these turns in full.
+    fn fit(&self, out: &mut Value, recent: usize, grouped: bool) -> Option<Vec<Value>> {
         self.no_repeats(out, recent);
         out["timeline"] = json!([]);
         let room = TIMELINE_LIMIT.checked_sub(size(out))?;
@@ -242,21 +250,22 @@ impl Reader<'_> {
         };
         let mut level = Level {
             recent,
-            width: OUTLINE_TEXT,
+            width: SHORTEST,
             saved: usize::MAX,
             grouped: 0,
             size: RANGE,
-            merged: false,
+            saves: usize::MAX,
         };
-        for width in (SHORTEST..=OUTLINE_TEXT).rev().step_by(20) {
-            level.width = width;
-            if let Some(entries) = build(level) {
-                return Some(entries);
-            }
+        if !grouped {
+            let mut widths = (SHORTEST..=OUTLINE_TEXT).rev().step_by(20);
+            return widths.find_map(|width| build(Level { width, ..level }));
         }
         // The author's own summaries are cut only after the turns around them.
-        for (saved, merged) in [(usize::MAX, false), (OUTLINE_TEXT, false), (SHORTEST, true)] {
-            (level.saved, level.merged) = (saved, merged);
+        let half = |n: &usize| Some(n / 2).filter(|n| *n > 0);
+        let fewer = std::iter::successors(Some(self.saves.len()), half);
+        let all = [usize::MAX, OUTLINE_TEXT].map(|width| (width, usize::MAX));
+        for (saved, saves) in all.into_iter().chain(fewer.map(|n| (SHORTEST, n))) {
+            (level.saved, level.saves) = (saved, saves);
             let old = recent.saturating_sub(1);
             for doubled in 0.. {
                 level.size = RANGE << doubled;
@@ -403,7 +412,7 @@ impl Reader<'_> {
             ("failed", did().map(|d| d.failed).sum()),
             ("files_more", more),
             ("checkpoints", self.saved(from, to).count()),
-            ("unanswered", loose),
+            ("between", loose),
         ];
         counted(&mut entry, &numbers, &files);
         self.point(&mut entry, "read", from, to);
@@ -420,10 +429,11 @@ impl Reader<'_> {
     /// What came after a turn and is not part of one.
     fn follows(&self, n: usize, level: Level) -> Vec<Value> {
         let mut all = Vec::new();
-        let latest = self.saves.last().map(|c| c.revision);
+        let old = self.saves.len().saturating_sub(level.saves);
+        let own = self.saves.get(old).map(|c| c.revision);
         let (own, merged): (Vec<_>, Vec<_>) = self
             .saved(n, n)
-            .partition(|c| !level.merged || Some(c.revision) == latest);
+            .partition(|c| own.is_some_and(|own| c.revision >= own));
         if let (Some(first), Some(last)) = (merged.first(), merged.last()) {
             let mut entry = json!({"type":"checkpoints","at":first.recorded_at,"after":n,
                 "revisions":format!("{}-{}", first.revision, last.revision),"count":merged.len()});
@@ -456,7 +466,7 @@ impl Reader<'_> {
         all
     }
 
-    /// What each session did after this turn without an answer so far.
+    /// What each session did after this turn and in none that is on record.
     fn unreported(&self, n: usize) -> Vec<(String, Did)> {
         let mut calls: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for (_, call) in self.story.loose.iter().filter(|(after, _)| *after == n) {

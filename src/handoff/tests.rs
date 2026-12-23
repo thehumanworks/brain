@@ -3633,6 +3633,7 @@ fn entries(read: &Value) -> Vec<Value> {
 #[test]
 fn every_turn_of_a_long_session_can_be_found_and_read() -> Result<()> {
     let f = Fixture::new(true);
+    // The path of the journal is in every command and takes room.
     let filler = "look again at the timer and its fallback ".repeat(80);
     for turn in 1..=60u8 {
         let start = match turn {
@@ -3795,6 +3796,37 @@ fn an_outline_of_very_many_turns_groups_the_oldest() -> Result<()> {
         next += count;
     }
     assert_eq!(next, 251);
+    Ok(())
+}
+
+// policy: outline.fit, outline.commands
+#[test]
+fn an_outline_of_many_checkpoints_lists_the_latest() -> Result<()> {
+    let f = Fixture::new(true);
+    for revision in 0..200 {
+        let edit = Save {
+            task: "retries".into(),
+            expect: revision,
+            goal: (revision == 0).then(|| "Fix retries".into()),
+            progress: format!("P{revision} {}", "\"".repeat(390)),
+            next_step: Some(format!("HIDDEN {revision}")),
+            ..Save::default()
+        };
+        checkpoint(&f.store, &f.p, edit, None)?;
+    }
+    let read = timeline(&f.store, &f.p, "retries")?;
+    assert!(read.to_string().len() < policy::TIMELINE_LIMIT);
+    let all = entries(&read);
+    let own = named(&all, "checkpoint");
+    assert!(own.len() >= 50, "{}", own.len());
+    assert_eq!(own.last().unwrap()["revision"], 200);
+    let merged = &all[0];
+    assert_eq!(merged["type"], "checkpoints");
+    assert_eq!(merged["count"].as_u64().unwrap() + own.len() as u64, 200);
+    let first = &entries(&f.follow(&merged["read"]))[0];
+    assert_eq!(first["revision"], 1);
+    assert!(!json!(all).to_string().contains("HIDDEN"));
+    assert_eq!(named(&f.pages("retries", "0"), "checkpoint").len(), 200);
     Ok(())
 }
 

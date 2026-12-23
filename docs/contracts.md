@@ -200,14 +200,14 @@ assumption, a disclosure, a known limit or advice.
 - Turning transcript pointers off also erases the summaries of what was done, for the same reason as the tool calls. The turns stay. `history.transcripts` *checked*
 - The turns in a note of Brain 0.4.0 or 0.5.0 start the file at the next event. `history.older-notes` *checked*
 - A timeline that fits in 48 KiB is shown as it is. `outline.exact` *checked*
-- A longer one becomes an outline, marked `outline`, that fits in the same limit. It has the first turn and the latest ones in full, and one short entry for every other turn. If those do not fit either, their texts get shorter, and then the oldest turns share an entry for each range. `outline.fit` *checked*
+- A longer one becomes an outline, marked `outline`, that fits in the same limit. It has the first turn and the latest ones in full, up to about half of it, and one short entry for every other turn. If those do not fit, their texts get shorter, then fewer turns are shown in full. Only then do the oldest turns share an entry for each range. `outline.fit` *checked*
 - Wherever an outline leaves something out, `read` has the exact command that shows it. Turns that are gone have an entry that says so. `outline.commands` *checked*
 - A checkpoint in an outline says after which turn it was saved. Its next step is left out. `outline.checkpoints` *checked*
 - `brain resume ID --turns 13-24` shows these turns in full with their tool calls, or the summary where those are gone. It keeps to the same limit, and `rest` has the command for what did not fit. `outline.turns` *checked*
 - `brain resume ID --search TEXT` looks for the text, whatever its case, in the requests, replies, commands and edited files of this task. It uses no patterns, and it finds no other task, no transcript path and no next step of a checkpoint. `search.scope` *checked*
 - A hit has the number of its turn, up to 200 characters around the text and the command that shows the turn. After 20 hits the rest are only counted, and `rest` has the command for their turns. `search.hits` *checked*
 - The history says what was said and done. It does not permit an action, and it has no part in the decision to hand over or withhold a next step. `history.evidence` *declared*
-- Tool calls count towards a turn by session and time. One that ran after its turn ended is listed after that turn. The summaries of turns copied from an older note can count a neighbour's calls. `history.credit` *declared*
+- Tool calls count towards a turn by session and time. One that ran after its turn ended, or in a turn that is gone, is listed after the turn before it. The summaries of turns copied from an older note can count a neighbour's calls. `history.credit` *declared*
 - Brain 0.4.0 and 0.5.0 can use the same journal and ignore this file. If one of them deletes a note, or 0.4.0 changes one, which drops its turns, the file stays until it has been unused for 7 days and a newer Brain cleans up, or until `brain uninstall --here`. `history.older-brain` *declared*
 - A turn whose file write was lost together with the journal's is gone. The file is not forced to disk. `history.crash` *declared*
 
